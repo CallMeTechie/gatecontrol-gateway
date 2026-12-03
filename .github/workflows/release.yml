@@ -32,7 +32,9 @@ jobs:
           pk="poppler-utils tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui"
           sudo apt-get install -y --no-install-recommends $pk || (sudo apt-get update && sudo apt-get install -y --no-install-recommends $pk)
       - name: Tests
-        run: node --test --test-force-exit tests/
+        # Glob in einfachen Anführungszeichen: Node löst es selbst auf (Node 22/24 nehmen
+        # kein Verzeichnis als Argument mehr, `tests/` → „Cannot find module“).
+        run: node --test --test-force-exit 'tests/**/*.test.js'
 
       - name: Determine version
         id: v

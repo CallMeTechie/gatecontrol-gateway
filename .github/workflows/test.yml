@@ -203,12 +203,14 @@ jobs:
           pk="poppler-utils tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui"
           sudo apt-get install -y --no-install-recommends $pk || (sudo apt-get update && sudo apt-get install -y --no-install-recommends $pk)
       - name: Tests
-        # Explizite Dateiliste: Node 22 nimmt `tests/` als Modul statt als Ordner und
-        # führt dann gar nichts aus. pipefail: sonst verschluckt `tee` den Fehlercode.
+        # Glob in einfachen Anführungszeichen, Node löst es selbst auf: Node 22/24 nehmen
+        # `tests/` als Modul statt als Ordner („Cannot find module“). Gleicher Aufruf wie
+        # `npm test`, release.yml und stryker.conf.json. pipefail: sonst verschluckt `tee`
+        # den Fehlercode.
         shell: bash
         run: |
           set -o pipefail
-          node --test --experimental-test-coverage --test-force-exit $(find tests -name '*.test.js' | sort) | tee test-output.txt
+          node --test --experimental-test-coverage --test-force-exit 'tests/**/*.test.js' | tee test-output.txt
       - name: Check coverage
         run: |
           # Extract "all files" line coverage pct from node --test coverage block
