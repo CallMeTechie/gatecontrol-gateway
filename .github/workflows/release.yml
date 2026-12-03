@@ -21,7 +21,7 @@ jobs:
 
       - name: Setup Node
         uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
 
       - name: Install deps
         run: npm ci

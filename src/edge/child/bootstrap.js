@@ -3,7 +3,7 @@
 // Startdatei eines Edge-Plugin-Prozesses (docs/edge.md "Isolation").
 //
 // Gestartet vom Edge-Host (src/edge/pluginProcess.js) mit child_process.fork
-// und Nodes Permission-Model: --permission (Node 20: --experimental-
+// und Nodes Permission-Model: --permission (ältere Node: --experimental-
 // permission), --allow-fs-read = diese Datei + der Code-Ordner des Plugins,
 // KEIN --allow-fs-write, keine Kindprozesse, Worker, Addons, Inspector oder
 // WASI; --max-old-space-size = memoryMb; leere Umgebung.

@@ -318,8 +318,8 @@ apt-get install -y -q \
   wireguard-tools iproute2 iptables \
   openresolv
 
-step '2/4' 'installing Node.js 20 (~60 s)'
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+step '2/4' 'installing Node.js 24 (~60 s)'
+curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
 apt-get install -y -q nodejs
 
 if [ -z "$LATEST_TAG" ]; then
