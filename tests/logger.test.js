@@ -22,7 +22,7 @@ describe('logger', () => {
     const lines = [];
     const sink = { write: (l) => lines.push(l) };
     const log = pino({ redact: logger.redactPaths }, sink);
-    const SECRET = 'c2VjcmV0LWtleS1tYXRlcmlhbC0xMjM0NTY3ODkwYWI=';
+    const SECRET = 'DUMMY-not-a-real-key'; // Platzhalter, kein echter Schlüssel
     log.info({
       privateKey: SECRET,
       wg: { privateKey: SECRET, presharedKey: SECRET, publicKey: 'pub' },

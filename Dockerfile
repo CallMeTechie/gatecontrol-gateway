@@ -4,10 +4,10 @@
 ARG NODE_VERSION=24
 # Für linux/arm/v7 gibt es kein offizielles node:24-alpine – dort Node 22
 # (ab 22.20 ebenfalls OpenSSL 3.5 mit X25519MLKEM768). Auswahl über TARGETARCH
-# in den Stages node-base-* unten; CI prüft alle drei Plattformen (test.yml, node-base).
+# (automatisches BuildKit-ARG, NICHT global neu deklarieren – das leert es) in den
+# Stages node-base-* unten; CI prüft alle drei Plattformen (test.yml, node-base).
 ARG NODE_VERSION_ARMV7=22
 ARG ALPINE_VERSION=3.22
-ARG TARGETARCH
 # Dienst umwandeln (docs/transcode.md): woher ffmpeg kommt – die EINE Stelle zum Umschalten.
 #   debian   = Debian 13 + ffmpeg und intel-media-va-driver-non-free aus Debian (ohne libfdk-aac) – Standard
 #   jellyfin = Debian 12 + offizielles Paket jellyfin-ffmpeg8 (gepinnt, siehe Stage umwandeln-jellyfin; enthält libfdk-aac)
