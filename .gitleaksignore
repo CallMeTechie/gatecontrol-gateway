@@ -9,3 +9,6 @@
 c2c92dd4ae00faaa683e983f8817ab29bb908676:tests/radio.test.js:generic-api-key:369
 c2c92dd4ae00faaa683e983f8817ab29bb908676:tests/radio.test.js:generic-api-key:370
 c2c92dd4ae00faaa683e983f8817ab29bb908676:tests/radio_stacks.test.js:generic-api-key:278
+# Dummy-Testwert (Base64 von „secret-key-material-…“) im Logger-Redact-Test aus Commit f9c368c –
+# im Folge-Commit durch den Platzhalter 'DUMMY-not-a-real-key' ersetzt.
+f9c368cd147ba602f5a3fcc1e7713e29629fa2a8:tests/logger.test.js:generic-api-key:25
