@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 24 }
       - run: |
           find src tests -name "*.js" -exec node --check {} +
       - name: gc-blescan (Funk, natives Hilfsprogramm) übersetzen
@@ -65,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
       - run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
       - name: Edge-Host im leeren Netz-Namespace
@@ -80,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
       - run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
       - name: Mosquitto (nur das Programm, der Dienst des Pakets bleibt aus)
@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 24 }
       - name: nftables + iptables-legacy
         run: |
           sudo apt-get install -y nftables iptables
@@ -134,7 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
       - run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
       - run: npm run lint
@@ -153,7 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 24 }
       - run: npx jscpd src || true
       - run: npx knip || true
 
@@ -170,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
       - run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
       - run: npm audit --audit-level=high
@@ -182,7 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 24 }
       - uses: github/codeql-action/init@v3
         with: { languages: javascript }
       - uses: github/codeql-action/analyze@v3
@@ -191,7 +191,7 @@ jobs:
   unit:
     runs-on: ubuntu-latest
     strategy:
-      matrix: { node: [20, 22] }
+      matrix: { node: [22, 24] }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -230,6 +230,27 @@ jobs:
         run: docker build --target office -t gc-office-test .
       - name: soffice --version
         run: docker run --rm --entrypoint soffice gc-office-test --version
+
+  node-base:
+    # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei
+    # Release-Plattformen: amd64/arm64 = Node 24, arm/v7 = Node 22 (kein node:24-alpine
+    # für armv7). Beide müssen OpenSSL >= 3.5 mitbringen, damit TLS beim Koppeln
+    # hybrides X25519MLKEM768 anbietet.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: node-base je Plattform bauen und prüfen
+        run: |
+          for p in linux/amd64 linux/arm64 linux/arm/v7; do
+            docker buildx build --platform "$p" --target node-base --load -t gc-node-base-test .
+            docker run --rm --platform "$p" gc-node-base-test node -e '
+              const [a, b] = process.versions.openssl.split(".").map(Number);
+              console.log(process.arch, process.version, "OpenSSL", process.versions.openssl);
+              if (a < 3 || (a === 3 && b < 5)) { console.error("OpenSSL < 3.5: kein X25519MLKEM768"); process.exit(1); }'
+          done
 
   umwandeln-image:
     # Dienst umwandeln (Dockerfile, target umwandeln, docs/transcode.md): Image bauen und im
@@ -280,7 +301,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
       - run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
       - name: poppler-utils, tesseract, LibreOffice (Drucken & Scannen, tests/print_*.test.js – wie im Image)

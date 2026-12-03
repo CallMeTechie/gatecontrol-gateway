@@ -46,7 +46,7 @@ See [Deployment Docs](docs/deployment/) for platform-specific instructions:
 ## Proxmox VE LXC Installer
 
 For Proxmox hosts, an installer script creates an unprivileged Debian 12
-LXC container, provisions Node.js + WireGuard, drops in your `gateway.env`
+LXC container, provisions Node.js 24 + WireGuard, drops in your `gateway.env`
 and starts the gateway as a systemd service. **Run on the Proxmox host
 shell**, not inside any container.
 

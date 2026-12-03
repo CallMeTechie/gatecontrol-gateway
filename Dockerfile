@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1.7
-ARG NODE_VERSION=20
+# Node 24 (OpenSSL 3.5): TLS bietet hybrides X25519MLKEM768 an – wichtig beim
+# Koppeln (src/setup/pairing.js holt die gateway.env mit WG-Schlüsseln per HTTPS).
+ARG NODE_VERSION=24
+# Für linux/arm/v7 gibt es kein offizielles node:24-alpine – dort Node 22
+# (ab 22.20 ebenfalls OpenSSL 3.5 mit X25519MLKEM768). Auswahl über TARGETARCH
+# (automatisches BuildKit-ARG, NICHT global neu deklarieren – das leert es) in den
+# Stages node-base-* unten; CI prüft alle drei Plattformen (test.yml, node-base).
+ARG NODE_VERSION_ARMV7=22
 ARG ALPINE_VERSION=3.22
 # Dienst umwandeln (docs/transcode.md): woher ffmpeg kommt – die EINE Stelle zum Umschalten.
 #   debian   = Debian 13 + ffmpeg und intel-media-va-driver-non-free aus Debian (ohne libfdk-aac) – Standard
@@ -15,8 +22,15 @@ WORKDIR /src
 RUN git clone --depth 1 --branch ${WG_GO_REF} https://git.zx2c4.com/wireguard-go . && \
     make && cp wireguard-go /wireguard-go
 
+# --- Node-Basis je Zielarchitektur (BuildKit baut nur die benötigte) ---
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node-base-amd64
+FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node-base-arm64
+FROM node:${NODE_VERSION_ARMV7}-alpine${ALPINE_VERSION} AS node-base-arm
+# hadolint ignore=DL3006
+FROM node-base-${TARGETARCH} AS node-base
+
 # --- Stage 2: npm install ---
-FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node-build
+FROM node-base AS node-build
 WORKDIR /build
 COPY package.json package-lock.json .npmrc ./
 # Default empty — fails explicitly if private packages are actually required
@@ -136,7 +150,7 @@ ENTRYPOINT ["/bin/sh", "-c", "while [ ! -s /gc-umw/umwandeln.sh ]; do sleep 2; d
 FROM umwandeln-${UMW_FFMPEG} AS umwandeln
 
 # --- Stage 3: runtime ---
-FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION}
+FROM node-base
 # poppler-utils + font-liberation (≈ 23 MB): „Drucken & Scannen“ wandelt PDF für
 # Drucker ohne PDF in PWG-Raster/URF/PCLm/JPEG um (src/print/convert.js, docs/print.md);
 # Liberation ersetzt die nicht eingebetteten Standardschriften (Helvetica, Times, Courier).

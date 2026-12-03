@@ -164,7 +164,7 @@ Jeder Edge-Teil läuft als eigener Kindprozess des Edge-Hosts
 (`child_process.fork` von `src/edge/child/bootstrap.js`) – Ansatz und
 Sperrliste wie am Server (`docs/plugins.md` „Isolation“), nur strenger:
 
-* Nodes Permission-Model (`--permission`, auf Node 20
+* Nodes Permission-Model (`--permission`; ältere Node-Versionen:
   `--experimental-permission`): lesen nur die Bootstrap-Datei und den
   Code-Ordner des Plugins, **kein Schreibrecht** (gc.store schreibt der Host),
   keine Kindprozesse, Worker, Addons (`--no-addons`), kein Inspector, kein
@@ -186,7 +186,7 @@ Sperrliste wie am Server (`docs/plugins.md` „Isolation“), nur strenger:
   (nach 10 min stabilem Lauf wieder von vorn); ein Prozess, der 75 s nicht auf
   Pings antwortet, wird beendet und neu gestartet.
 
-Das Permission-Model hat auf Node 20/22 keine Netzwerk-Sperre; die
+Das Permission-Model hat auf Node 22/24 keine Netzwerk-Sperre; die
 JavaScript-Sperre ist Verteidigung in der Tiefe. Die eigentliche Grenze nach
 außen ist, dass der **Edge-Container gar kein Netz hat** und jede Anfrage im
 Gateway-Container geprüft wird (nächster Abschnitt). Fail closed: ein
