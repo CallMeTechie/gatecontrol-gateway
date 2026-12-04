@@ -84,6 +84,12 @@ startet seinen Prozess neu (`restart: unless-stopped` bzw. systemd), Routen
 und Einstellungen bleiben. Sonst öffnet sich die Eingabe nur, wenn die
 `gateway.env` gelöscht und der Container neu gestartet wird.
 
+„Schlüssel erneuern“ in GateControl geht bei Gateways, deren Ordner `config`
+beschreibbar ist, ohne diesen Zustand: das Gateway holt die neuen Schlüssel
+selbst ab, ersetzt die `gateway.env` und startet neu
+([key-rotation.md](key-rotation.md)). Nur der Rückfallweg („Neu koppeln mit
+neuen Schlüsseln“) oder ein Fehler nach der Umstellung führt hierher.
+
 ## Sicherheit
 
 - **Nur Heimnetz.** Verbindungen von Adressen, die nicht privat (RFC 1918,

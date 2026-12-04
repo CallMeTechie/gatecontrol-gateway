@@ -63,4 +63,42 @@ class Poller {
   }
 }
 
-module.exports = { Poller, computeBackoff };
+/**
+ * Abruf der Konfiguration für den Poller: erst Config-Check (Hash), nur bei
+ * Änderung der volle Pull. Beide Antworten können `rekey: true` tragen
+ * (Schlüssel warten, docs/key-rotation.md) – dann `onRekey(source)`; das Feld
+ * gehört nicht zur Konfiguration und nicht in den Hash.
+ *
+ * @param {{ store: object, getConfig: () => { serverUrl: string, apiToken: string },
+ *   checkHash: Function, fetchConfig: Function, computeHash: (body: object) => string,
+ *   onRekey?: (source: string) => unknown }} deps
+ */
+function createConfigFetcher({ store, getConfig, checkHash, fetchConfig, computeHash, onRekey = null }) {
+  const rekeySignal = (source) => {
+    if (!onRekey) return;
+    try {
+      Promise.resolve(onRekey(source)).catch((err) => logger.warn({ err: err?.message }, 'Key rotation signal failed'));
+    } catch (err) {
+      logger.warn({ err: err?.message }, 'Key rotation signal failed');
+    }
+  };
+  return async () => {
+    const { serverUrl, apiToken } = getConfig();
+    if (store.currentHash) {
+      const hc = await checkHash({ serverUrl, apiToken, hash: store.currentHash });
+      if (hc.rekey) rekeySignal('config_check');
+      if (!hc.changed) return { changed: false };
+    }
+    const data = await fetchConfig({ serverUrl, apiToken });
+    const { config_hash, rekey, ...cfgBody } = data || {};
+    if (rekey === true) rekeySignal('config');
+    const recomputed = computeHash(cfgBody);
+    if (config_hash && config_hash !== recomputed) {
+      logger.warn({ server_hash: config_hash, our_hash: recomputed }, 'Hash mismatch — this should not happen if shared library is correct');
+    }
+    store.replaceConfig(cfgBody, config_hash || recomputed);
+    return { changed: true };
+  };
+}
+
+module.exports = { Poller, computeBackoff, createConfigFetcher };

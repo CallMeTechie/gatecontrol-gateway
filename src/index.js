@@ -59,7 +59,7 @@ function startSetupPage() {
 }
 
 let shutdownFn = null;
-/** Zustand F: neue gateway.env geschrieben → sauber beenden, der Dienst (Docker/systemd) startet mit ihr neu. */
+/** Zustand F / Schlüssel erneuern: neue gateway.env geschrieben → sauber beenden, der Dienst (Docker/systemd) startet mit ihr neu. */
 function restartForNewAccess() {
   logger.info('New access data stored — restarting the gateway process');
   if (shutdownFn) shutdownFn('new-access', 1); else process.exit(1);
@@ -83,7 +83,13 @@ async function main() {
     }
   }
   try {
-    ctx = await bootstrap({ config: config || undefined, hooks: setup ? setup.controller.hooks : undefined });
+    ctx = await bootstrap({
+      config: config || undefined,
+      hooks: setup ? setup.controller.hooks : undefined,
+      envPath: ENV_PATH,
+      // Schlüssel erneuern (docs/key-rotation.md): neue gateway.env geschrieben → wie Zustand F neu starten
+      onRestart: () => restartForNewAccess(),
+    });
     logger.info('Gateway running');
   } catch (err) {
     logger.fatal({ err: err.message, stack: err.stack }, 'Bootstrap failed — exiting');
@@ -102,6 +108,8 @@ async function main() {
     try {
       if (setup) await setup.server.stop();
       ctx?.hb?.stop();
+      // nach „Schlüssel erneuern“ noch nicht geschriebene gateway.env: letzter Versuch
+      ctx?.rekey?.stop();
       // Tell the server first (≤ 2 s): it shows "Update läuft" / "startet neu"
       // right away instead of "online" until the heartbeat goes stale.
       await require('./shutdownNotice').notifyGoingDown(ctx?.config);

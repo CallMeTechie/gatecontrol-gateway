@@ -41,6 +41,20 @@ describe('logger', () => {
     assert.equal(out.env.WG_PRESHARED_KEY, '[Redacted]');
   });
 
+  it('redacts the gateway tokens (pairing and key rotation)', () => {
+    const pino = require('pino');
+    const lines = [];
+    const log = pino({ redact: logger.redactPaths }, { write: (l) => lines.push(l) });
+    const SECRET = 'DUMMY-not-a-real-token'; // Platzhalter
+    log.info({
+      apiToken: SECRET,
+      config: { apiToken: SECRET, gatewayToken: SECRET },
+      env: { GC_API_TOKEN: SECRET, GC_GATEWAY_TOKEN: SECRET },
+      req: { headers: { Authorization: `Bearer ${SECRET}` } },
+    }, 'rekey');
+    assert.ok(!lines[0].includes(SECRET), lines[0]);
+  });
+
   it('keeps the previously redacted fields', () => {
     for (const p of ['*.password', '*.token', '*.api_token', '*.push_token', '*.authorization']) {
       assert.ok(logger.redactPaths.includes(p), p);

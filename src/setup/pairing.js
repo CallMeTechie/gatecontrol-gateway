@@ -25,12 +25,17 @@ class PairError extends Error {
   }
 }
 
-function post({ host, port, body, tls = {}, timeoutMs = PAIR_TIMEOUT_MS }) {
+/**
+ * JSON per HTTPS-POST (auch für „Schlüssel erneuern“, src/setup/rekey.js): eigener
+ * Socket je Anfrage, TLS normal geprüft (Node 24/OpenSSL 3.5: hybrides
+ * X25519MLKEM768), keine Weiterleitungen, Antwort höchstens 64 KiB.
+ */
+function post({ host, port, path: reqPath = PAIR_PATH, body, headers = {}, tls = {}, timeoutMs = PAIR_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(JSON.stringify(body));
     const req = https.request({
-      host, port, method: 'POST', path: PAIR_PATH, agent: false, timeout: timeoutMs,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length, Accept: 'application/json' },
+      host, port, method: 'POST', path: reqPath, agent: false, timeout: timeoutMs,
+      headers: { ...headers, 'Content-Type': 'application/json', 'Content-Length': payload.length, Accept: 'application/json' },
       ...tls,
     }, (res) => {
       const chunks = [];
@@ -107,4 +112,4 @@ function writeEnvAtomic(envPath, content) {
   try { const d = fs.openSync(dir, 'r'); fs.fsyncSync(d); fs.closeSync(d); } catch { /* nicht jedes Dateisystem */ }
 }
 
-module.exports = { redeem, writeEnvAtomic, peerNameFromEnv, PairError, PAIR_PATH };
+module.exports = { redeem, writeEnvAtomic, peerNameFromEnv, PairError, PAIR_PATH, postJson: post, parseJson };

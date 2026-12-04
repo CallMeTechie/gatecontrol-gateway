@@ -95,4 +95,4 @@ function isTunnelIpValid(ip) {
   return ip !== '0.0.0.0' && /^\d+\.\d+\.\d+\.\d+$/.test(ip);
 }
 
-module.exports = { loadConfig, parseConfig, isRfc1918, isTunnelIpValid };
+module.exports = { loadConfig, parseConfig, parseEnvFile, isRfc1918, isTunnelIpValid };
