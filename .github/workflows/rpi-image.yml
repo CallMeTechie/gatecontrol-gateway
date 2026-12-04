@@ -135,6 +135,22 @@ jobs:
             echo "- SHA-256: \`$(cut -d' ' -f1 "$BASE/out/$NAME.img.xz.sha256")\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # <datei>.sha256 auch für .info und die Imager-Datei, im selben Format wie
+      # die .sha256 des Images aus rpi/build-image.sh („<hex>  <name>\n“).
+      - name: SHA-256-Dateien für .info und Imager-Datei
+        env:
+          BASE: ${{ steps.disk.outputs.base }}
+          NAME: ${{ steps.v.outputs.name }}
+        run: |
+          set -euo pipefail
+          cd "$BASE/out"
+          grep -qE "^[0-9a-f]{64}  $NAME\.img\.xz\$" "$NAME.img.xz.sha256"
+          for f in "$NAME.img.xz.info" gatecontrol-rpi-imager.json; do
+            [ -f "$f" ] || { echo "$f fehlt, keine .sha256"; continue; }
+            sha256sum -- "$f" > "$f.sha256"
+            cat "$f.sha256"
+          done
+
       - name: An Release anhängen
         if: inputs.upload && inputs.tag != ''
         env:
@@ -142,9 +158,14 @@ jobs:
           BASE: ${{ steps.disk.outputs.base }}
           NAME: ${{ steps.v.outputs.name }}
         run: |
+          SUMS=()
+          for f in "$NAME.img.xz.info.sha256" gatecontrol-rpi-imager.json.sha256; do
+            if [ -f "$BASE/out/$f" ]; then SUMS+=("$BASE/out/$f"); fi
+          done
           gh release upload "$TAG" --clobber --repo "$GITHUB_REPOSITORY" \
             "$BASE/out/$NAME.img.xz" "$BASE/out/$NAME.img.xz.sha256" \
-            "$BASE/out/$NAME.img.xz.info" "$BASE/out/gatecontrol-rpi-imager.json"
+            "$BASE/out/$NAME.img.xz.info" "$BASE/out/gatecontrol-rpi-imager.json" \
+            "${SUMS[@]}"
 
       - name: Probe-Bau als Workflow-Artefakt (3 Tage)
         if: inputs.tag == ''

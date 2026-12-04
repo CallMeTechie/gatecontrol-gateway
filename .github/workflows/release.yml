@@ -162,6 +162,20 @@ jobs:
           format: cyclonedx-json
           output-file: sbom.cdx.json
 
+      # <asset>.sha256 je Release-Datei im sha256sum-Format („<hex>  <name>\n“,
+      # Name ohne Pfad), wie beim Raspberry-Pi-Image. SBOM und sarif nur, wenn
+      # ihre (optionalen) Schritte sie erzeugt haben; das Bundle muss da sein.
+      - name: SHA-256-Dateien der Release-Dateien
+        run: |
+          set -euo pipefail
+          test -f gateway-bundle.tar.gz
+          for f in gateway-bundle.tar.gz sbom.cdx.json trivy-results.sarif; do
+            [ -f "$f" ] || { echo "$f fehlt, keine .sha256"; continue; }
+            sha256sum -- "$f" > "$f.sha256"
+            grep -qE "^[0-9a-f]{64}  $f\$" "$f.sha256"
+            cat "$f.sha256"
+          done
+
       - name: GitHub Release
         id: release
         uses: softprops/action-gh-release@v2
@@ -173,6 +187,9 @@ jobs:
             sbom.cdx.json
             trivy-results.sarif
             gateway-bundle.tar.gz
+            gateway-bundle.tar.gz.sha256
+            sbom.cdx.json.sha256
+            trivy-results.sarif.sha256
 
   smoke-multiarch:
     runs-on: ubuntu-latest
