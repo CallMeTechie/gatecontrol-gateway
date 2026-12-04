@@ -122,7 +122,10 @@ jobs:
           NAME: ${{ steps.v.outputs.name }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG:-v$VERSION}/$NAME.img.xz"
+          # Download über ACTIV.8 (fester Link je Version, 302 auf die Release-Datei;
+          # der Imager folgt Weiterleitungen) – dieselbe Adresse wie files[].url in
+          # dl.activ8.dev/callmetechie/gatecontrol-gateway/stable/latest.json.
+          URL="https://dl.activ8.dev/callmetechie/gatecontrol-gateway/$VERSION/$NAME.img.xz"
           python3 rpi/make-imager-repo.py --version "$VERSION" \
             --image "$BASE/out/$NAME.img.xz" --extract "$BASE/out/$NAME.img.extract" \
             --url "$URL" --release-date "$(date -u +%F)" --out "$BASE/out/gatecontrol-rpi-imager.json"

@@ -30,7 +30,7 @@ class ImagerRepoTest(unittest.TestCase):
 
     def test_document(self):
         mkrepo.main(["--version", "1.17.0", "--image", self.image, "--extract", self.extract,
-                     "--url", "https://github.com/x/y/releases/download/v1.17.0/x.img.xz",
+                     "--url", "https://dl.activ8.dev/callmetechie/gatecontrol-gateway/1.17.0/x.img.xz",
                      "--release-date", "2026-11-04", "--out", self.out])
         with open(self.out, encoding="utf-8") as fh:
             doc = json.load(fh)

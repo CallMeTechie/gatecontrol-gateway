@@ -57,8 +57,16 @@ shell**, not inside any container.
 # By hand: copy a gateway.env to the Proxmox host (e.g. /root/gateway.env),
 # then on the Proxmox shell:
 
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/CallMeTechie/gatecontrol-gateway/main/scripts/install-pve.sh)"
+bash -c "$(curl -fsSL https://dl.activ8.dev/callmetechie/gatecontrol-gateway/latest/install-pve.sh)"
 ```
+
+The script and everything it downloads come from ACTIV.8, the vendor's
+delivery service: `install-pve.sh` (with `install-pve.sh.sha256`) is a file of
+every release, the newest version is read from
+`https://dl.activ8.dev/callmetechie/gatecontrol-gateway/stable/latest.json`, the
+bundle is `…/gatecontrol-gateway/<version>/gateway-bundle.tar.gz` (a redirect
+to the release file). The container needs to reach `dl.activ8.dev` and the
+GitHub release storage it redirects to.
 
 The installer is interactive (whiptail) by default and asks for CT-ID,
 hostname, storage, network bridge, and the path to `gateway.env`. All
@@ -68,7 +76,7 @@ prompts have sensible defaults.
 the script and call it locally):
 
 ```bash
-install-pve.sh update <ctid>     # pull latest release tag, restart
+install-pve.sh update <ctid>     # pull latest release (ACTIV.8), restart
 install-pve.sh remove <ctid>     # stop + destroy the LXC
 install-pve.sh --help            # full option reference
 ```

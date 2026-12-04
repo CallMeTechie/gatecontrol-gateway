@@ -162,14 +162,26 @@ jobs:
           format: cyclonedx-json
           output-file: sbom.cdx.json
 
+      # Proxmox-Installer als Release-Datei: GateControl bietet ihn über den festen
+      # Link der Update-Quelle an (dl.activ8.dev/callmetechie/gatecontrol-gateway/
+      # latest/install-pve.sh). Erst nach dem Bundle kopiert, damit er nicht im
+      # Tarball landet.
+      - name: install-pve.sh als Release-Datei
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-pve.sh
+          cp scripts/install-pve.sh install-pve.sh
+
       # <asset>.sha256 je Release-Datei im sha256sum-Format („<hex>  <name>\n“,
       # Name ohne Pfad), wie beim Raspberry-Pi-Image. SBOM und sarif nur, wenn
-      # ihre (optionalen) Schritte sie erzeugt haben; das Bundle muss da sein.
+      # ihre (optionalen) Schritte sie erzeugt haben; Bundle und install-pve.sh
+      # müssen da sein.
       - name: SHA-256-Dateien der Release-Dateien
         run: |
           set -euo pipefail
           test -f gateway-bundle.tar.gz
-          for f in gateway-bundle.tar.gz sbom.cdx.json trivy-results.sarif; do
+          test -f install-pve.sh
+          for f in gateway-bundle.tar.gz install-pve.sh sbom.cdx.json trivy-results.sarif; do
             [ -f "$f" ] || { echo "$f fehlt, keine .sha256"; continue; }
             sha256sum -- "$f" > "$f.sha256"
             grep -qE "^[0-9a-f]{64}  $f\$" "$f.sha256"
@@ -188,6 +200,8 @@ jobs:
             trivy-results.sarif
             gateway-bundle.tar.gz
             gateway-bundle.tar.gz.sha256
+            install-pve.sh
+            install-pve.sh.sha256
             sbom.cdx.json.sha256
             trivy-results.sarif.sha256
 
