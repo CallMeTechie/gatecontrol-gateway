@@ -94,7 +94,7 @@ describe('rekey: validation of the new gateway.env', () => {
     const merged = mergeLocalEntries(env(OLD, { extra: ['GC_HOSTNAME=gw-keller', 'GC_LAN_PROBE_TARGET=192.168.1.1:80'] }), env(NEW));
     assert.match(merged, /^GC_HOSTNAME=gw-keller$/m);
     assert.match(merged, /^GC_LAN_PROBE_TARGET=192\.168\.1\.1:80$/m);
-    assert.match(merged, new RegExp(`^WG_PRIVATE_KEY=${NEW.priv.replace(/[+/=]/g, '\\$&')}$`, 'm'));
+    assert.ok(merged.split('\n').includes(`WG_PRIVATE_KEY=${NEW.priv}`));
     assert.ok(!merged.includes(OLD.priv), 'old key not kept');
     assert.equal(mergeLocalEntries(env(OLD), env(NEW)), env(NEW));
   });
@@ -356,7 +356,7 @@ describe('rekey: manager', () => {
       const m = mgr({ getConfig: () => ({ serverUrl: `https://127.0.0.1:${srv.port}`, apiToken: OLD.api }), tls: srv.tls });
       assert.deepEqual(await m.signal('push'), { ok: true });
       assert.equal(srv.requests.at(-1).url, REKEY_PATH);
-      assert.match(fs.readFileSync(envPath, 'utf8'), new RegExp(`^GC_API_TOKEN=${NEW.api}$`, 'm'));
+      assert.ok(fs.readFileSync(envPath, 'utf8').split('\n').includes(`GC_API_TOKEN=${NEW.api}`));
       assert.equal(restarts, 1);
       assertNoSecrets(log);
     } finally { await srv.close(); }
