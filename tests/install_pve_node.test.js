@@ -44,14 +44,25 @@ exit 0
 `,
 };
 
+// Inhalt von build_node_script: das Here-Document mit <<'SCRIPT' (in
+// Anführungszeichen, also wörtlich) direkt aus dem Quelltext – ohne Shell.
+function nodeScriptText() {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  const fn = src.indexOf('build_node_script() {');
+  assert.ok(fn >= 0, 'build_node_script() in install-pve.sh');
+  const open = `cat >"$out" <<'SCRIPT'\n`;
+  const start = src.indexOf(open, fn);
+  assert.ok(start >= 0, 'Here-Document in build_node_script');
+  const body = start + open.length;
+  const end = src.indexOf('\nSCRIPT\n', body);
+  assert.ok(end >= 0, 'Ende des Here-Documents');
+  return src.slice(body, end + 1);
+}
+
 function nodeScript() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-pve-node-'));
   const out = path.join(dir, 'gatecontrol-node.sh');
-  const r = spawnSync('bash', ['-c', 'source "$1"; build_node_script "$2"', 'x', SCRIPT, out], {
-    encoding: 'utf8',
-    env: { ...process.env, GC_INSTALL_PVE_NO_MAIN: '1' },
-  });
-  assert.equal(r.status, 0, r.stderr);
+  fs.writeFileSync(out, nodeScriptText(), { mode: 0o755 });
   return { dir, out };
 }
 
@@ -183,7 +194,9 @@ pct() {
 }
 cmd_update 101
 `;
-  const r = spawnSync('bash', ['-c', harness], {
+  const harnessFile = path.join(dir, 'harness.sh');
+  fs.writeFileSync(harnessFile, harness);
+  const r = spawnSync('bash', [harnessFile], {
     encoding: 'utf8',
     env: {
       ...process.env,
