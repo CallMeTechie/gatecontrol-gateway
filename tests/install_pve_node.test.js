@@ -179,7 +179,7 @@ source "$SCRIPT"
 preflight() { :; }
 whiptail() { echo "whiptail $*" >>"$CALLS"; return 0; }
 sleep() { :; }
-curl() { echo "curl $*" >>"$CALLS"; printf '{"tag_name":"%s"}\\n' "$LATEST"; }
+curl() { echo "curl $*" >>"$CALLS"; printf '{"version":"%s"}\\n' "\${LATEST#v}"; }
 pct() {
   echo "pct $*" >>"$CALLS"
   case "$*" in
@@ -221,7 +221,7 @@ describe('install-pve.sh update: Node.js vor dem Gateway', () => {
     const push = idx(calls, /^pct push 101 .* \/root\/gatecontrol-node\.sh/);
     const ensure = idx(calls, /gatecontrol-node\.sh ensure$/);
     const backup = idx(calls, /mv \/opt\/gatecontrol-gateway \/opt\/gatecontrol-gateway\.previous/);
-    const install = idx(calls, /releases\/download\/v1\.51\.0\/gateway-bundle/);
+    const install = idx(calls, /curl -fsSL 'https:\/\/dl\.activ8\.dev\/callmetechie\/gatecontrol-gateway\/1\.51\.0\/gateway-bundle\.tar\.gz'/);
     assert.ok(push >= 0 && ensure > push, calls.join('\n'));
     assert.ok(backup > ensure, 'Sicherung erst nach dem Node-Upgrade');
     assert.ok(install > backup);
@@ -232,7 +232,7 @@ describe('install-pve.sh update: Node.js vor dem Gateway', () => {
     const { r, calls } = update({ ensureRc: 1 });
     assert.notEqual(r.status, 0);
     assert.equal(idx(calls, /mv \/opt\/gatecontrol-gateway/), -1, calls.join('\n'));
-    assert.equal(idx(calls, /releases\/download/), -1);
+    assert.equal(idx(calls, /gateway-bundle/), -1);
     assert.equal(idx(calls, /systemctl restart/), -1);
     assert.match(r.stderr, /gateway update was NOT applied/);
     assert.match(r.stderr, /unchanged and keeps running/);
@@ -242,7 +242,7 @@ describe('install-pve.sh update: Node.js vor dem Gateway', () => {
     const { r, calls } = update({ checkRc: 0 });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(idx(calls, /gatecontrol-node\.sh ensure/), -1);
-    assert.ok(idx(calls, /releases\/download\/v1\.51\.0/) >= 0);
+    assert.ok(idx(calls, /dl\.activ8\.dev\/callmetechie\/gatecontrol-gateway\/1\.51\.0\/gateway-bundle/) >= 0);
   });
 
   it('Gateway schon aktuell, Node aktuell: nichts zu tun (zweiter Lauf)', () => {
@@ -259,13 +259,40 @@ describe('install-pve.sh update: Node.js vor dem Gateway', () => {
     const ensure = idx(calls, /gatecontrol-node\.sh ensure$/);
     const restart = idx(calls, /systemctl restart gatecontrol-gateway\.service/);
     assert.ok(ensure >= 0 && restart > ensure, calls.join('\n'));
-    assert.equal(idx(calls, /mv \/opt\/gatecontrol-gateway|releases\/download/), -1);
+    assert.equal(idx(calls, /mv \/opt\/gatecontrol-gateway|gateway-bundle/), -1);
   });
 
   it('Prüfung selbst scheitert (z. B. Container gestoppt): Abbruch, nichts geändert', () => {
     const { r, calls } = update({ checkRc: 255 });
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /Could not check the Node\.js version/);
-    assert.equal(idx(calls, /ensure|gatecontrol-gateway\.previous|releases\/download/), -1);
+    assert.equal(idx(calls, /ensure|gatecontrol-gateway\.previous|gateway-bundle/), -1);
+  });
+
+  it('neueste Version von ACTIV.8 (stable/latest.json), nicht von GitHub', () => {
+    const { r, calls } = update({ checkRc: 0 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(idx(calls, /^curl -fsSL https:\/\/dl\.activ8\.dev\/callmetechie\/gatecontrol-gateway\/stable\/latest\.json$/) >= 0, calls.join('\n'));
+    assert.equal(idx(calls, /github/), -1, calls.join('\n'));
+    assert.ok(idx(calls, /echo 'v1\.51\.0' > \/opt\/gatecontrol-gateway\/\.installed_version/) >= 0, 'Tag-Format wie bisher');
+  });
+
+  it('ungültige Version in latest.json: Abbruch vor jeder Änderung', () => {
+    const { r, calls } = update({ latest: "v1.51.0';reboot;'" });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Could not resolve the latest version/);
+    assert.equal(idx(calls, /^whiptail|gatecontrol-node\.sh|gateway-bundle|reboot/), -1, calls.join('\n'));
+  });
+});
+
+describe('install-pve.sh: Downloads über ACTIV.8', () => {
+  const src = fs.readFileSync(SCRIPT, 'utf8');
+  it('keine Adresse von GitHub für Version, Bundle oder das Skript selbst', () => {
+    assert.doesNotMatch(src, /api\.github\.com|raw\.githubusercontent\.com|releases\/download/);
+  });
+  it('Setup im Container: latest.json und Bundle von dl.activ8.dev', () => {
+    assert.match(src, /\$\{DELIVERY_URL\}\/stable\/latest\.json/);
+    assert.match(src, /BUNDLE_URL="\$\{DELIVERY_URL\}\/\$\{LATEST_TAG#v\}\/gateway-bundle\.tar\.gz"/);
+    assert.match(src, /curl -fsSL \$\{DELIVERY_URL\}\/latest\/install-pve\.sh/);
   });
 });

@@ -64,8 +64,11 @@ Der 3 B+ reicht für Gateway + deCONZ, hat aber Grenzen:
 
 ## 1. Image schreiben
 
-Jedes Gateway-Release enthält unter
-[Releases](https://github.com/CallMeTechie/gatecontrol-gateway/releases/latest):
+Jedes Gateway-Release enthält – zum Herunterladen über ACTIV.8, den
+Auslieferungsdienst des Herstellers, unter
+`https://dl.activ8.dev/callmetechie/gatecontrol-gateway/<version>/<datei>`
+(`latest` statt `<version>` = neueste Version; Liste aller Dateien in
+[`stable/latest.json`](https://dl.activ8.dev/callmetechie/gatecontrol-gateway/stable/latest.json)):
 
 | Datei | Inhalt |
 |---|---|
@@ -87,9 +90,11 @@ Zeitzone und Hostname** einstellen. Für eine einfach ausgewählte Image-Datei
 1. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 2.x starten.
 2. **App-Optionen** (Zahnrad) → **Content Repository** → **Use custom URL**:
    ```
-   https://github.com/CallMeTechie/gatecontrol-gateway/releases/latest/download/gatecontrol-rpi-imager.json
+   https://dl.activ8.dev/callmetechie/gatecontrol-gateway/latest/gatecontrol-rpi-imager.json
    ```
-   → **Apply & Restart**.
+   → **Apply & Restart**. Auch das Image selbst lädt der Imager über ACTIV.8
+   (`…/gatecontrol-gateway/<version>/gatecontrol-gateway-<version>-rpi-arm64.img.xz`,
+   eine Weiterleitung auf die Release-Datei).
 3. Gerät wählen (z. B. Raspberry Pi 3), Betriebssystem **GateControl Gateway <version>**,
    Speicherkarte wählen.
 4. In den Einstellungen mindestens einen **Benutzer mit Passwort** anlegen. Für

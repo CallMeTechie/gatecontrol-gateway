@@ -9,7 +9,7 @@ Release zusätzlich gatecontrol-rpi-imager.json an; im Imager unter
 das Gateway-Image mit allen Imager-Einstellungen.
 
     make-imager-repo.py --version 1.17.0 --image X.img.xz --extract X.img.extract \
-        --url https://github.com/…/X.img.xz --release-date 2026-11-04 --out gatecontrol-rpi-imager.json
+        --url https://dl.activ8.dev/callmetechie/gatecontrol-gateway/1.17.0/X.img.xz --release-date 2026-11-04 --out gatecontrol-rpi-imager.json
 """
 
 import argparse

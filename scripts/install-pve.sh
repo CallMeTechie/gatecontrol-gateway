@@ -4,7 +4,12 @@
 #
 # Run on the Proxmox host shell:
 #
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/CallMeTechie/gatecontrol-gateway/main/scripts/install-pve.sh)"
+#   bash -c "$(curl -fsSL https://dl.activ8.dev/callmetechie/gatecontrol-gateway/latest/install-pve.sh)"
+#
+# Downloads come from ACTIV.8, the vendor's delivery service: the newest
+# version from <DELIVERY_URL>/stable/latest.json, the bundle from
+# <DELIVERY_URL>/<version>/gateway-bundle.tar.gz (a 302 to the release
+# storage, so curl needs -L). This script itself is a release file, too.
 #
 # Subcommands:
 #   install (default)        Create + provision a new LXC
@@ -27,7 +32,7 @@
 
 set -euo pipefail
 
-readonly REPO="CallMeTechie/gatecontrol-gateway"
+readonly DELIVERY_URL="https://dl.activ8.dev/callmetechie/gatecontrol-gateway"
 readonly DEFAULT_HOSTNAME="gatecontrol-gateway"
 readonly DEFAULT_RAM=512
 readonly DEFAULT_CORES=1
@@ -271,7 +276,7 @@ wait_for_network() {
   msg_info "Waiting for container network..."
   local attempt=0
   while [ "$attempt" -lt 30 ]; do
-    if pct exec "$ctid" -- sh -c 'getent hosts github.com >/dev/null 2>&1'; then
+    if pct exec "$ctid" -- sh -c 'getent hosts dl.activ8.dev >/dev/null 2>&1'; then
       msg_ok "Network ready"
       return 0
     fi
@@ -391,7 +396,7 @@ export LC_ALL=C LANG=C
 unset LC_CTYPE LC_MESSAGES LANGUAGE
 export DEBIAN_FRONTEND=noninteractive
 
-REPO="CallMeTechie/gatecontrol-gateway"
+DELIVERY_URL="https://dl.activ8.dev/callmetechie/gatecontrol-gateway"
 LATEST_TAG="${LATEST_TAG:-}"
 
 step() { printf '\n\033[1;34m[setup %s]\033[0m %s\n' "$1" "$2"; }
@@ -415,11 +420,12 @@ step '2/4' 'installing Node.js 24 (~60 s)'
 bash /root/gatecontrol-node.sh ensure
 
 if [ -z "$LATEST_TAG" ]; then
-  LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-               | jq -r .tag_name)
+  LATEST_VERSION=$(curl -fsSL "${DELIVERY_URL}/stable/latest.json" | jq -r .version) || LATEST_VERSION=""
+  LATEST_TAG="v${LATEST_VERSION}"
 fi
-[ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "null" ] || {
-  echo "[setup] FAILED to resolve latest release tag" >&2
+# The tag ends up in a URL and in .installed_version: vX.Y.Z[-suffix] only.
+[[ "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+  echo "[setup] FAILED to resolve the latest version from ${DELIVERY_URL}/stable/latest.json" >&2
   exit 1
 }
 
@@ -430,7 +436,7 @@ step '3/4' "downloading gateway bundle ${LATEST_TAG} (~30 MB)"
 # LXC has no such token, so npm ci on a bare source tarball would fail
 # at the auth step.
 mkdir -p /opt/gatecontrol-gateway
-BUNDLE_URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}/gateway-bundle.tar.gz"
+BUNDLE_URL="${DELIVERY_URL}/${LATEST_TAG#v}/gateway-bundle.tar.gz"
 if ! curl -fSL --progress-bar "$BUNDLE_URL" -o /tmp/gateway-bundle.tar.gz; then
   echo "[setup] FAILED to download gateway-bundle.tar.gz from $BUNDLE_URL" >&2
   echo "[setup] If this is a brand-new release, the bundle may not yet be uploaded — wait 2 min for the release workflow to finish and re-run." >&2
@@ -539,7 +545,7 @@ print_summary() {
   # 'bash' (or empty) and realpath/basename throw "missing operand" if
   # we hand them the raw value. Print the canonical curl-pipe-bash
   # invocation back to the user so they can copy-paste it directly.
-  local self_invocation="bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-pve.sh)\""
+  local self_invocation="bash -c \"\$(curl -fsSL ${DELIVERY_URL}/latest/install-pve.sh)\""
 
   cat <<EOF
 
@@ -638,6 +644,16 @@ EOF
   print_summary "$CTID"
 }
 
+# Newest stable version at ACTIV.8 as a tag (vX.Y.Z), the format of
+# .installed_version. Only digits, dots and a plain suffix pass: the value
+# goes into a URL and into the bash -c string of the update.
+latest_tag() {
+  local v
+  v=$(curl -fsSL "${DELIVERY_URL}/stable/latest.json" | jq -r .version) || return 1
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || return 1
+  printf 'v%s\n' "$v"
+}
+
 cmd_update() {
   preflight
   local CTID="${1:-}"
@@ -646,10 +662,7 @@ cmd_update() {
 
   local current latest
   current=$(pct exec "$CTID" -- cat /opt/gatecontrol-gateway/.installed_version 2>/dev/null || echo "unknown")
-  latest=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | jq -r .tag_name)
-  if [ -z "$latest" ] || [ "$latest" = "null" ]; then
-    die "Could not resolve latest release tag"
-  fi
+  latest=$(latest_tag) || die "Could not resolve the latest version from ${DELIVERY_URL}/stable/latest.json"
 
   msg_info "Current: $current   Latest: $latest"
 
@@ -720,7 +733,7 @@ the gateway?"
   pct exec "$CTID" -- bash -c "
     set -e
     mkdir -p /opt/gatecontrol-gateway
-    curl -fsSL 'https://github.com/${REPO}/releases/download/${latest}/gateway-bundle.tar.gz' \
+    curl -fsSL '${DELIVERY_URL}/${latest#v}/gateway-bundle.tar.gz' \
       | tar xz -C /opt/gatecontrol-gateway
     echo '${latest}' > /opt/gatecontrol-gateway/.installed_version
     systemctl restart gatecontrol-gateway.service
