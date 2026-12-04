@@ -3,7 +3,7 @@
 const { loadConfig } = require('./config');
 const wireguard = require('./wireguard');
 const { ConfigStore } = require('./sync/configStore');
-const { Poller } = require('./sync/poller');
+const { Poller, createConfigFetcher } = require('./sync/poller');
 const { fetchConfig, checkHash } = require('./sync/syncClient');
 const { Router } = require('./proxy/router');
 const { createHttpProxy } = require('./proxy/http');
@@ -42,6 +42,7 @@ const { createTranscodeRouter } = require('./api/routes/transcode');
 const { VpnCertManager } = require('./vpncert/vpnCert');
 const { createVpnStatusServer } = require('./setup/vpnHttps');
 const { createStatusPageRouter } = require('./api/routes/statusPage');
+const { createRekeyManager } = require('./setup/rekey');
 const path = require('node:path');
 
 const DEFAULT_ENV_PATH = process.env.GATEWAY_ENV_PATH || '/config/gateway.env';
@@ -59,20 +60,23 @@ function makeHostGuard(gwIp) {
   };
 }
 
-/**
- * @param {{ config?: object, hooks?: object }} [opts]  `config`: already loaded
- *   (index.js, after the setup page wrote gateway.env); `hooks`: feedback for
- *   the setup/status page (src/setup/controller.js) — all optional.
- */
 /** Port der Statusseite im VPN (GC_SETUP_VPN_PORT, Standard 8643). */
 function vpnStatusPort() {
   const n = Number(process.env.GC_SETUP_VPN_PORT);
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 8643;
 }
 
+/**
+ * @param {{ config?: object, hooks?: object, envPath?: string, onRestart?: Function }} [opts]
+ *   `config`: already loaded (index.js, after the setup page wrote gateway.env);
+ *   `hooks`: feedback for the setup/status page (src/setup/controller.js);
+ *   `envPath`/`onRestart`: where gateway.env lives and how to restart after
+ *   new keys were stored (docs/key-rotation.md) — all optional.
+ */
 async function bootstrap(opts = {}) {
   const hooks = opts.hooks || {};
-  const config = opts.config || loadConfig(DEFAULT_ENV_PATH);
+  const envPath = opts.envPath || DEFAULT_ENV_PATH;
+  const config = opts.config || loadConfig(envPath);
   logger.info({ tunnelIp: config.tunnelIp, apiPort: config.apiPort, proxyPort: config.proxyPort }, 'Starting GateControl Home Gateway');
 
   // 1. Bring up WireGuard
@@ -185,25 +189,28 @@ async function bootstrap(opts = {}) {
     await nearMgr.apply(cfg.egress_routes || []);
   });
 
+  // „Schlüssel erneuern“ (docs/key-rotation.md): Signal aus Config-Check/-Pull,
+  // Heartbeat-Antwort und config-changed-Push → neue gateway.env holen, neu starten.
+  const rekey = createRekeyManager({
+    envPath,
+    getConfig: () => config,
+    logger,
+    onRestart: typeof opts.onRestart === 'function' ? opts.onRestart : () => process.exit(1),
+  });
+
   // 4. Declare Poller (initial fetch runs LATER, after servers listen)
   const poller = new Poller({
     intervalMs: config.pollIntervalS * 1000,
     debounceMs: 500,
-    fetcher: async () => {
-      if (store.currentHash) {
-        const hc = await checkHash({ serverUrl: config.serverUrl, apiToken: config.apiToken, hash: store.currentHash });
-        if (!hc.changed) return { changed: false };
-      }
-      const data = await fetchConfig({ serverUrl: config.serverUrl, apiToken: config.apiToken });
-      const { config_hash, ...cfgBody } = data;
+    fetcher: createConfigFetcher({
+      store,
+      getConfig: () => config,
+      checkHash,
+      fetchConfig,
       // Mit `features` rechnet der Server den Hash wie configHash() (Vertrag Phase 3a).
-      const recomputed = configHash(cfgBody, libComputeHash);
-      if (config_hash && config_hash !== recomputed) {
-        logger.warn({ server_hash: config_hash, our_hash: recomputed }, 'Hash mismatch — this should not happen if shared library is correct');
-      }
-      store.replaceConfig(cfgBody, config_hash || recomputed);
-      return { changed: true };
-    },
+      computeHash: (cfgBody) => configHash(cfgBody, libComputeHash),
+      onRekey: (source) => rekey.signal(source),
+    }),
   });
 
   // 5. HTTP Proxy (listen BEFORE first poll — so config-change events during
@@ -286,7 +293,10 @@ async function bootstrap(opts = {}) {
     serverUrl: config.serverUrl,
     apiToken: config.apiToken,
     intervalMs: config.heartbeatIntervalS * 1000,
-    onResult: hooks.onHeartbeat,
+    onResult: (r) => {
+      try { hooks.onHeartbeat?.(r); } catch (err) { logger.warn({ err: err.message }, 'setup page: heartbeat result not applied'); }
+      if (r && r.ok && r.rekey) rekey.signal('heartbeat');
+    },
     getHealth: async () => {
       // reconcile=true: the heartbeat tick doubles as the self-heal driver —
       // a detected L4 listener deficit (bind failed, config hash unchanged →
@@ -346,12 +356,14 @@ async function bootstrap(opts = {}) {
           if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('setup-page');
         }
       } catch (_e) { /* best-effort */ }
+      // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
+      try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
       health.config_hash = store.currentHash || null;
       return health;
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus };
+  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey };
 }
 
 module.exports = { bootstrap };

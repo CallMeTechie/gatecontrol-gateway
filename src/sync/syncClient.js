@@ -30,7 +30,10 @@ async function checkHash({ serverUrl, apiToken, hash }) {
       httpAgent,
       httpsAgent,
     });
-    return { changed: res.status === 200, hash: res.data?.config_hash };
+    // `rekey: true` (Schlüssel warten, docs/key-rotation.md) kommt auch bei gleichem Hash mit 200
+    const rekey = res.status === 200 && res.data?.rekey === true;
+    const sameHash = rekey && res.data?.config_hash === hash;
+    return { changed: res.status === 200 && !sameHash, hash: res.data?.config_hash, rekey };
   } catch (err) {
     logger.warn({ err: err.message }, 'checkHash failed');
     throw err;

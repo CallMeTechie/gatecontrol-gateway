@@ -22,20 +22,22 @@ const httpsAgent = new https.Agent({ keepAlive: false });
 const DEFAULT_HEALTH_TIMEOUT_MS = 8_000;
 
 /**
- * Resolves { ok, status, error }: `status` is the HTTP status of the server
+ * Resolves { ok, status, error, rekey? }: `status` is the HTTP status of the server
  * (null on network/TLS errors and timeouts), `error` the `error` field of a
  * JSON answer. The setup page uses it to tell "the server refuses this access"
- * from "the server is not reachable" (docs/setup-page.md).
+ * from "the server is not reachable" (docs/setup-page.md). `rekey` is true
+ * while the server has new WireGuard keys waiting (docs/key-rotation.md).
  */
 async function sendHeartbeat({ serverUrl, apiToken, health }) {
   try {
-    await axios.post(`${serverUrl}/api/v1/gateway/heartbeat`, health, {
+    const res = await axios.post(`${serverUrl}/api/v1/gateway/heartbeat`, health, {
       headers: { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
       timeout: 10_000,
       httpAgent,
       httpsAgent,
     });
-    return { ok: true, status: 200, error: null };
+    // `rekey: true`: der Server hat neue Schlüssel bereitgelegt (docs/key-rotation.md)
+    return { ok: true, status: 200, error: null, rekey: res?.data?.rekey === true };
   } catch (err) {
     logger.warn({ err: err.message, status: err.response?.status }, 'Heartbeat failed');
     const data = err.response?.data;
