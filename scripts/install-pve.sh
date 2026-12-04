@@ -8,7 +8,8 @@
 #
 # Subcommands:
 #   install (default)        Create + provision a new LXC
-#   update <ctid>            Pull latest release into existing LXC + restart
+#   update <ctid>            Bring Node.js up to date (NodeSource 24.x), then
+#                            pull latest release into existing LXC + restart
 #   remove <ctid>            Stop and destroy the LXC
 #
 # Layout inside the container:
@@ -282,6 +283,96 @@ wait_for_network() {
 
 # ── In-container provisioning ─────────────────────────────────────────
 
+# Node.js inside the container. The gateway needs Node >= 22.20 (package.json
+# "engines") and Node 24 for post-quantum TLS when pairing (OpenSSL 3.5,
+# hybrid X25519MLKEM768). Containers created before that still run Node 20
+# from NodeSource — so the same script is used by a fresh install and by
+# 'update': it moves the NodeSource repo to the target line (setup_<N>.x,
+# which rewrites keyring + apt source) and upgrades the nodejs package.
+#
+#   bash gatecontrol-node.sh check    exit 0 = up to date, 3 = needs upgrade
+#   bash gatecontrol-node.sh ensure   upgrade if needed (no-op otherwise),
+#                                     verify 'node -v' afterwards
+#
+# Target per architecture, like the Docker image (Dockerfile NODE_VERSION /
+# NODE_VERSION_ARMV7): armhf → Node 22 (>= 22.20, no Node 24 for armv7),
+# everything else → Node 24.
+readonly NODE_SCRIPT_IN_CT="/root/gatecontrol-node.sh"
+
+build_node_script() {
+  local out="$1"
+  cat >"$out" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C LANG=C
+unset LC_CTYPE LC_MESSAGES LANGUAGE
+export DEBIAN_FRONTEND=noninteractive
+
+mode="${1:-ensure}"
+
+arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+case "$arch" in
+  armhf|armel|armv7l|armv6l) want_major=22; want_minor=20 ;;
+  *)                         want_major=24; want_minor=0 ;;
+esac
+
+# "v24.11.1" → ok if major > want, or major == want and minor >= want_minor
+node_ok() {
+  local v="${1#v}" ma mi
+  ma="${v%%.*}"; mi="${v#*.}"; mi="${mi%%.*}"
+  [[ "$ma" =~ ^[0-9]+$ && "$mi" =~ ^[0-9]+$ ]] || return 1
+  [ "$ma" -gt "$want_major" ] || { [ "$ma" -eq "$want_major" ] && [ "$mi" -ge "$want_minor" ]; }
+}
+
+current_node() { command -v node >/dev/null 2>&1 && node -v 2>/dev/null || true; }
+
+current=$(current_node)
+target="${want_major}.x"
+[ "$want_minor" -gt 0 ] && target=">= ${want_major}.${want_minor}"
+
+case "$mode" in
+  check)
+    echo "Node.js in container: ${current:-not installed} (arch ${arch}, needed: ${target})"
+    node_ok "$current" && exit 0
+    exit 3
+    ;;
+  ensure) ;;
+  *) echo "usage: $0 check|ensure" >&2; exit 2 ;;
+esac
+
+if node_ok "$current"; then
+  echo "Node.js ${current} already up to date (needed: ${target}) — nothing to do"
+else
+  echo "Node.js ${current:-not installed} → ${want_major}.x (NodeSource, arch ${arch})"
+  curl -fsSL "https://deb.nodesource.com/setup_${want_major}.x" | bash -
+  apt-get install -y -q nodejs
+  hash -r
+  current=$(current_node)
+  if ! node_ok "$current"; then
+    echo "node -v reports '${current:-nothing}' after the install, needed: ${target}" >&2
+    exit 1
+  fi
+fi
+
+ssl=$(node -p process.versions.openssl 2>/dev/null || echo unknown)
+echo "Node.js $(node -v), OpenSSL ${ssl}"
+ssl_ma="${ssl%%.*}"; ssl_mi="${ssl#*.}"; ssl_mi="${ssl_mi%%.*}"
+if ! [[ "$ssl_ma" =~ ^[0-9]+$ && "$ssl_mi" =~ ^[0-9]+$ ]] \
+   || [ "$ssl_ma" -lt 3 ] || { [ "$ssl_ma" -eq 3 ] && [ "$ssl_mi" -lt 5 ]; }; then
+  echo "WARNING: OpenSSL ${ssl} < 3.5 — TLS when pairing without X25519MLKEM768" >&2
+fi
+SCRIPT
+}
+
+push_node_script() {
+  local ctid="$1" tmp
+  tmp=$(mktemp)
+  build_node_script "$tmp"
+  pct push "$ctid" "$tmp" "$NODE_SCRIPT_IN_CT" --perms 0755
+  rm -f "$tmp"
+}
+
+
 # Generate the bootstrap script that runs INSIDE the new LXC. Kept as a
 # heredoc into a temp file so we can `pct push` it and execute — pct exec
 # with multi-line stdin via -- bash -c '<huge string>' is fragile.
@@ -319,8 +410,9 @@ apt-get install -y -q \
   openresolv
 
 step '2/4' 'installing Node.js 24 (~60 s)'
-curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
-apt-get install -y -q nodejs
+# gatecontrol-node.sh: pushed by the host script (build_node_script) —
+# the same code 'update' runs to move old containers off Node 20.
+bash /root/gatecontrol-node.sh ensure
 
 if [ -z "$LATEST_TAG" ]; then
   LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
@@ -405,10 +497,11 @@ install_inside_lxc() {
   build_setup_script "$setup_tmp"
   pct push "$ctid" "$setup_tmp" /root/gatecontrol-setup.sh --perms 0755
   rm -f "$setup_tmp"
+  push_node_script "$ctid"
 
   msg_info "Provisioning inside container (this can take 1–2 min)..."
   pct exec "$ctid" -- bash /root/gatecontrol-setup.sh
-  pct exec "$ctid" -- rm -f /root/gatecontrol-setup.sh
+  pct exec "$ctid" -- rm -f /root/gatecontrol-setup.sh "$NODE_SCRIPT_IN_CT"
 }
 
 # Wait for the gateway service to report active. The proxy/api ports bind
@@ -559,17 +652,62 @@ cmd_update() {
   fi
 
   msg_info "Current: $current   Latest: $latest"
-  if [ "$current" = "$latest" ]; then
+
+  # Node.js first: since v1.50.2 the gateway needs Node >= 22.20 (Node 24
+  # for post-quantum TLS). Containers from older installs still run Node 20
+  # — checked on every run, also when the gateway itself is already current.
+  push_node_script "$CTID"
+  local node_rc=0
+  pct exec "$CTID" -- bash "$NODE_SCRIPT_IN_CT" check || node_rc=$?
+  case "$node_rc" in
+    0) ;;
+    3) msg_warn "Node.js in LXC $CTID is too old for the gateway — it will be upgraded first" ;;
+    *) pct exec "$CTID" -- rm -f "$NODE_SCRIPT_IN_CT" || true
+       die "Could not check the Node.js version in LXC $CTID (exit $node_rc) — nothing changed" ;;
+  esac
+
+  if [ "$current" = "$latest" ] && [ "$node_rc" -eq 0 ]; then
+    pct exec "$CTID" -- rm -f "$NODE_SCRIPT_IN_CT" || true
     msg_ok "Already at latest"
     return 0
   fi
 
-  whiptail --title "Confirm update" --yesno \
-"Update LXC $CTID from $current to $latest?
-
+  local node_note=""
+  [ "$node_rc" -eq 3 ] && node_note="
+Node.js is upgraded first (NodeSource repository → current line).
+"
+  local confirm_text="Update LXC $CTID from $current to $latest?
+$node_note
 The current install will be moved to /opt/gatecontrol-gateway.previous
-so you can roll back manually if needed." 12 65 \
-    || die "Aborted by user"
+so you can roll back manually if needed."
+  [ "$current" = "$latest" ] && confirm_text="LXC $CTID is at $latest, but its Node.js is too old.
+
+Upgrade Node.js (NodeSource repository → current line) and restart
+the gateway?"
+
+  whiptail --title "Confirm update" --yesno "$confirm_text" 14 70 \
+    || { pct exec "$CTID" -- rm -f "$NODE_SCRIPT_IN_CT" || true; die "Aborted by user"; }
+
+  if [ "$node_rc" -eq 3 ]; then
+    msg_info "Upgrading Node.js in LXC $CTID (this can take 1–2 min)..."
+    if ! pct exec "$CTID" -- bash "$NODE_SCRIPT_IN_CT" ensure; then
+      pct exec "$CTID" -- rm -f "$NODE_SCRIPT_IN_CT" || true
+      msg_err "Node.js upgrade in LXC $CTID failed — the gateway update was NOT applied."
+      msg_err "The installed gateway ($current) is unchanged and keeps running."
+      msg_err "Check the apt output above (network, apt lock, NodeSource repository) and run 'update' again."
+      die "Update aborted"
+    fi
+    msg_ok "Node.js upgraded"
+  fi
+  pct exec "$CTID" -- rm -f "$NODE_SCRIPT_IN_CT" || true
+
+  if [ "$current" = "$latest" ]; then
+    msg_info "Restarting gateway on the new Node.js..."
+    pct exec "$CTID" -- systemctl restart gatecontrol-gateway.service
+    service_health_check "$CTID" || msg_warn "Service did not become active — check 'journalctl -u gatecontrol-gateway' inside the container"
+    msg_ok "Node.js upgraded, gateway $latest restarted"
+    return 0
+  fi
 
   msg_info "Backing up current install..."
   pct exec "$CTID" -- bash -c '
@@ -620,6 +758,8 @@ Usage:
   $(basename "$0")                                   Install (interactive)
   $(basename "$0") install [options]                 Install (non-interactive)
   $(basename "$0") update <ctid>                     Update to latest release
+                                                     (upgrades Node.js first if
+                                                     the container still runs < 24)
   $(basename "$0") remove <ctid>                     Stop and destroy LXC
   $(basename "$0") --help                            Show this help
 
@@ -676,4 +816,5 @@ main() {
   esac
 }
 
-main "$@"
+# GC_INSTALL_PVE_NO_MAIN=1: load the functions only (tests/install_pve_node.test.js).
+[ -n "${GC_INSTALL_PVE_NO_MAIN:-}" ] || main "$@"

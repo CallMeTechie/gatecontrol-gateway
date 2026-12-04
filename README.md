@@ -73,6 +73,19 @@ install-pve.sh remove <ctid>     # stop + destroy the LXC
 install-pve.sh --help            # full option reference
 ```
 
+**`update` and Node.js:** since v1.50.2 the gateway needs Node.js >= 22.20
+(Node 24 for post-quantum TLS when pairing). Containers set up before that
+still run Node 20 from NodeSource. `update` therefore checks the Node.js
+version inside the container on every run — also when the gateway itself is
+already current — and, if it is below 24, first switches the NodeSource
+repository to 24.x (`setup_24.x`, the same as a fresh install; armhf: 22.x),
+installs `nodejs` and verifies `node -v` (the OpenSSL version is logged).
+If that fails, `update` stops **before** the gateway is backed up or
+replaced: the installed gateway keeps running, fix the cause shown (network,
+apt lock, repository) and run `update` again. Once Node.js is current, a
+second run changes nothing. Because the command loads the script from
+`main`, existing containers get this without a new release.
+
 The container is created **unprivileged with TUN passthrough** so the
 host's WireGuard kernel module is used directly without giving the LXC
 host-root capabilities. See [`scripts/install-pve.sh`](scripts/install-pve.sh)
