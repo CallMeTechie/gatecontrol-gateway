@@ -17,6 +17,7 @@ const { normalizeRadio } = require('../radio/config');
 const { normalizeAi } = require('../ai/config');
 const { normalizeCameras } = require('../cameras/config');
 const { normalizeTranscode } = require('../transcode/config');
+const { normalizeWlanGuard } = require('../wlanguard/config');
 
 const DEFAULT_TARGETS = Object.freeze(['1.1.1.1', '9.9.9.9']);
 const SPEEDTEST_PLANS = new Set(['off', '4x', 'hourly']);
@@ -71,6 +72,9 @@ function normalizeFeatures(raw) {
   const cameras = normalizeCameras(f.cameras);
   // Videos umwandeln (docs/transcode.md; fehlt es: aus)
   const transcode = normalizeTranscode(f.transcode);
+  // WLAN-Wächter, Stufe 1 (docs/wlanguard.md; fehlt es: aus)
+  const wlanguard = normalizeWlanGuard(f.wlanguard);
+  wlanguard.enabled = present && wlanguard.enabled;
 
   const targets = Array.isArray(iq.targets)
     ? [...new Set(iq.targets.filter((t) => typeof t === 'string' && isUsableTarget(t)))].slice(0, MAX_TARGETS)
@@ -113,6 +117,7 @@ function normalizeFeatures(raw) {
     ai,
     cameras,
     transcode,
+    wlanguard,
   };
 }
 

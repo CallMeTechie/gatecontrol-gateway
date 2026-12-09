@@ -86,8 +86,8 @@ describe('integration: Phase-3a features against a fake server', () => {
   it('old server (no features): everything off, telemetry says so', () => {
     mgr.apply(undefined);
     const t = mgr.telemetry();
-    assert.deepEqual(t.capabilities, ['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw']);
-    for (const k of ['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache']) assert.equal(t.features[k].enabled, false, k);
+    assert.deepEqual(t.capabilities, ['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
+    for (const k of ['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'wlanguard']) assert.equal(t.features[k].enabled, false, k);
     assert.equal(t.ups, null);
     assert.equal(t.dns, null);
     assert.equal(t.cache, null);
