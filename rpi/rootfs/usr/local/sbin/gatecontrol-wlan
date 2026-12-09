@@ -1,0 +1,32 @@
+#!/bin/bash
+# GateControl Gateway (Raspberry-Pi-Image) — USB-WLAN-Stick für den Funk-Sensor des WLAN-Wächters
+# (Dienst wlanwache, docs/wlanguard.md „Stufe 2“).
+#
+# Gestartet von gatecontrol-wlan.service: per udev beim Einstecken eines USB-WLAN-Sticks
+# (/etc/udev/rules.d/90-gatecontrol-wlanwache.rules) oder über gatecontrol-wlan.path, wenn der
+# Gateway-Container gateway-state/wlan-start anlegt (Funk-Sensor in GateControl eingeschaltet, Dienst
+# läuft nicht). Ablauf: Flag verbrauchen, nur die WLAN-Erkennung wiederholen (hardware.json, die
+# serielle Erkennung für Zigbee bleibt unberührt), dann `docker compose up -d --no-deps wlanwache`,
+# wenn ein Stick steckt oder der Sensor gewünscht ist. Was der Sensor tut, steuert das Gateway.
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/common.sh"
+
+FLAG="$GC_DIR/gateway-state/wlan-start"
+HWDETECT="${GC_HWDETECT:-/usr/local/sbin/gatecontrol-hwdetect}"
+
+main() {
+  [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen" >&2; exit 1; }
+  # zuerst verbrauchen: ein neuer Wunsch des Gateways legt das Flag neu an
+  rm -f -- "$FLAG"
+  "$HWDETECT" --wlan || gc_log "WLAN-Erkennung fehlgeschlagen – weiter mit dem letzten Stand"
+  [ -s "$GC_DIR/config/gateway.env" ] || exit 0
+  gc_wlan_wanted || exit 0
+  local args=(-f docker-compose.yml)
+  [ -f "$GC_DIR/docker-compose.rollback.yml" ] && args+=(-f docker-compose.rollback.yml)
+  gc_log "USB-WLAN-Stick bzw. Funk-Sensor — Dienst wlanwache wird angelegt"
+  (cd "$GC_DIR" && docker compose "${args[@]}" up -d --no-deps wlanwache)
+}
+
+main "$@"

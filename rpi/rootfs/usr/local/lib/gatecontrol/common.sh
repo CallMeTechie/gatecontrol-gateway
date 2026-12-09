@@ -79,3 +79,16 @@ Ausführliches Protokoll: journalctl -u gatecontrol-gateway -u gatecontrol-setti
     fi
   fi
 }
+
+# gc_wlan_wanted — Funk-Sensor des WLAN-Wächters (Dienst wlanwache, docs/wlanguard.md) anlegen?
+# Ja, wenn gatecontrol-hwdetect einen USB-WLAN-Stick erkannt hat (hardware.json "wlan_stick": true)
+# oder der Funk-Sensor in GateControl an ist (gateway-state/wlan.json, vom Gateway: {"want":true} –
+# dann auch ohne Stick, damit der Watchdog „Funk-Sensor ausgefallen“ melden kann).
+gc_wlan_wanted() {
+  local f
+  for f in "$GC_DIR/gateway-state/wlan.json" "$GC_DIR/gateway-state/hardware.json"; do
+    [ -r "$f" ] && [ "$(stat -c %s "$f" 2>/dev/null || echo 99999)" -lt 16384 ] || continue
+    if grep -q '"want":true' "$f" || grep -qE '"wlan_stick": ?true' "$f"; then return 0; fi
+  done
+  return 1
+}

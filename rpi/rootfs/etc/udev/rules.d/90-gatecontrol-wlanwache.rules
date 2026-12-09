@@ -1,0 +1,7 @@
+# GateControl Gateway (Raspberry-Pi-Image): USB-WLAN-Sticks gehören dem Funk-Sensor des WLAN-Wächters
+# (Dienst wlanwache, docs/wlanguard.md „Stufe 2“), nicht dem NetworkManager – er würde den Stick sonst
+# für eine Verbindung beanspruchen und den Monitor-Modus zurücksetzen. Das eingebaute WLAN des Pi
+# (SDIO, kein USB) bleibt unberührt. Ein Gateway braucht für einen verlässlichen Alarm ohnehin Ethernet.
+ACTION!="remove", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", SUBSYSTEMS=="usb", ENV{NM_UNMANAGED}="1"
+# Einstecken im Betrieb: Stick erkennen (hardware.json) und den Dienst wlanwache anlegen
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", SUBSYSTEMS=="usb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gatecontrol-wlan.service"

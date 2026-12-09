@@ -46,6 +46,7 @@ mapfile -t sh_files < <(
   echo "$R/usr/local/sbin/gatecontrol-cameras"
   echo "src/cameras/kameras.sh"
   echo "$R/usr/local/sbin/gatecontrol-office"
+  echo "$R/usr/local/sbin/gatecontrol-wlan"
   echo "src/print/office.sh"
   echo "$R/usr/local/lib/gatecontrol/common.sh"
   echo "$R/etc/update-motd.d/60-gatecontrol"
@@ -71,6 +72,14 @@ if [ "$(id -u)" = 0 ]; then
 else
   echo "übersprungen (braucht root: sudo rpi/check-config.sh)"
 fi
+
+step "udev-Regeln (USB-WLAN-Stick: NetworkManager unmanaged, Dienst wlanwache)"
+if udevadm verify --help >/dev/null 2>&1; then
+  udevadm verify "$R"/etc/udev/rules.d/*.rules && echo ok || die "udev-Regeln"
+else
+  echo "übersprungen (udevadm verify fehlt)"
+fi
+grep -q 'ENV{NM_UNMANAGED}="1"' "$R/etc/udev/rules.d/90-gatecontrol-wlanwache.rules" || die "udev: USB-WLAN-Stick nicht unmanaged"
 
 step "systemd-analyze verify"
 VROOT="$(mktemp -d)"
@@ -189,6 +198,20 @@ echo "$b" | jq -e '.network_mode == "none" and .cap_drop == ["ALL"] and .cap_add
   || die "Dienst office: kein Netz, keine Capabilities, keine Geräte, kein Port, read_only"
 prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx office || true)"
 [ "$prof" = 0 ] || die "docker-compose.example.yml: office muss im Profil office stehen (sonst lädt jeder das ≈ 700-MB-Image)"
+# Funk-Sensor des WLAN-Wächters (docs/wlanguard.md „Stufe 2“): wie im Beispiel (dort mit Profil wlanwache),
+# nur NET_ADMIN/NET_RAW, Host-Netz, keine Geräte, nicht privilegiert, schreibgeschützt, no-new-privileges
+pick='.services.wlanwache | {image, entrypoint, network_mode, user, cap_drop, cap_add, security_opt, read_only, tmpfs, cpu_shares, oom_score_adj, mem_limit, pids_limit, devices, device_cgroup_rules, privileged, ports, healthcheck, volumes: [.volumes[] | {type, source, target, read_only}]}'
+a="$(cd "$CDIR" && docker compose -f example.yml --profile wlanwache config --format json | jq -S "$pick")"
+b="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -S "$pick")"
+if [ "$a" = "$b" ]; then echo "ok: Dienst wlanwache wie in docker-compose.example.yml"; else
+  diff <(echo "$a") <(echo "$b") || true; die "Dienst wlanwache weicht von docker-compose.example.yml ab"
+fi
+echo "$b" | jq -e '.network_mode == "host" and .cap_drop == ["ALL"] and (.cap_add | sort) == ["NET_ADMIN", "NET_RAW"] and .read_only == true
+  and (.security_opt | index("no-new-privileges:true")) != null and .devices == null and .device_cgroup_rules == null
+  and .privileged == null and .ports == null and (.volumes | length) == 1 and .volumes[0].source == "wlan-ctl"' >/dev/null \
+  || die "Dienst wlanwache: nur NET_ADMIN/NET_RAW, Host-Netz, keine Geräte, nicht privilegiert, read_only, nur wlan-ctl"
+prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx wlanwache || true)"
+[ "$prof" = 0 ] || die "docker-compose.example.yml: wlanwache muss im Profil wlanwache stehen (nur mit USB-WLAN-Stick)"
 # Videos umwandeln (docs/transcode.md): nur im Beispiel (amd64, Intel-Grafik), dort im Profil umwandeln –
 # ohne Netz, ohne Rechte, nicht root, nur das Render-Gerät
 u="$(cd "$CDIR" && docker compose -f example.yml --profile umwandeln config --format json | jq -S '.services.umwandeln')"
@@ -201,7 +224,7 @@ prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx
 [ "$(cd "$CDIR" && docker compose -f docker-compose.yml config --services | grep -cx umwandeln || true)" = 0 ] || die "Pi-Image: kein Dienst umwandeln (nur amd64)"
 vpick='.volumes | del(.["umw-ctl"]) | with_entries(.value |= {driver_opts})'
 # ki-models gehört nur dem Dienst ki (Profil ki im Beispiel), z2m-data/otbr-data den Funk-Diensten
-a="$(cd "$CDIR" && docker compose -f example.yml --profile ki --profile kameras --profile zigbee2mqtt --profile thread --profile office config --format json | jq -S "$vpick")"
+a="$(cd "$CDIR" && docker compose -f example.yml --profile ki --profile kameras --profile zigbee2mqtt --profile thread --profile office --profile wlanwache config --format json | jq -S "$vpick")"
 b="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -S "$vpick")"
 if [ "$a" = "$b" ]; then echo "ok: Volumes wie in docker-compose.example.yml"; else
   diff <(echo "$a") <(echo "$b") || true; die "Volumes weichen von docker-compose.example.yml ab"

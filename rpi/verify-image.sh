@@ -68,6 +68,7 @@ no_password_hashes() {  # Feld 2 von /etc/shadow beginnt bei echten Hashes mit "
 echo "== Dateien"
 for f in /opt/gatecontrol-gateway/docker-compose.yml /opt/gatecontrol-gateway/update.sh \
          /usr/local/sbin/gatecontrol-start /usr/local/sbin/gatecontrol-hwdetect /usr/local/sbin/gatecontrol-settings \
+         /usr/local/sbin/gatecontrol-wlan /etc/udev/rules.d/90-gatecontrol-wlanwache.rules \
          /usr/local/lib/gatecontrol/common.sh /etc/docker/daemon.json \
          /etc/rpi/swap.conf.d/80-gatecontrol.conf /etc/systemd/journald.conf.d/40-gatecontrol.conf \
          /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/52gatecontrol-unattended-upgrades \
@@ -100,13 +101,22 @@ check "NetworkManager (nmcli) installiert" test -x "$R/usr/bin/nmcli"
 check "raspi-config installiert (Funkland)" test -x "$R/usr/bin/raspi-config"
 check "ssh-keygen/sshd/visudo installiert" test -x "$R/usr/bin/ssh-keygen" -a -x "$R/usr/sbin/sshd" -a -x "$R/usr/sbin/visudo"
 check "zoneinfo + iso3166.tab" test -s "$R/usr/share/zoneinfo/Europe/Berlin" -a -s "$R/usr/share/zoneinfo/iso3166.tab"
+# Funk-Sensor des WLAN-Wächters (docs/wlanguard.md): iw und die Firmware der USB-WLAN-Sticks
+check "iw installiert (Monitor-Modus prüfen)" test -x "$R/usr/sbin/iw" -o -x "$R/usr/bin/iw"
+fw() { compgen -G "$R/usr/lib/firmware/$1*" >/dev/null || compgen -G "$R/lib/firmware/$1*" >/dev/null; }
+check "Firmware MT7601U (mt7601u.bin)" fw mt7601u.bin
+check "Firmware MT7610U/MT7612U (mediatek/)" fw mediatek/mt7610u.bin
+check "Firmware AR9271 (htc_9271.fw)" fw htc_9271.fw
+check "Firmware RT5370 (rt2870.bin)" fw rt2870.bin
+check "udev: USB-WLAN-Stick unmanaged + Dienst wlanwache" grep -q 'NM_UNMANAGED' "$R/etc/udev/rules.d/90-gatecontrol-wlanwache.rules"
+check "Dienst wlanwache in der Compose-Datei" grep -q 'src/wlanwache/main.js' "$R/opt/gatecontrol-gateway/docker-compose.yml"
 check "rpi-swap installiert (zram)" test -d "$R/usr/lib/systemd/zram-generator.conf.d" -o -e "$R/usr/lib/systemd/system-generators/rpi-swap-generator"
 grep -E '^(docker-ce|containerd\.io|docker-compose-plugin|cloud-init|unattended-upgrades|linux-image-rpi-v8) ' \
   <(awk '/^Package: /{p=$2} /^Version: /{print p, $2}' "$R/var/lib/dpkg/status") | sed 's/^/        /'
 
 echo "== systemd-Units aktiviert"
 for u in docker.service containerd.service gatecontrol-settings.service gatecontrol-hwdetect.service gatecontrol-gateway.service \
-         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-setup.path apt-daily-upgrade.timer; do
+         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-wlan.path gatecontrol-setup.path apt-daily-upgrade.timer; do
   check "$u" enabled "$u"
 done
 check "ssh NICHT aktiviert (nur über Imager oder SSH_AUTHORIZED_KEY)" not enabled ssh.service

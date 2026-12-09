@@ -105,6 +105,10 @@ services:
         source: umw-ctl
         target: /gc-umw
         volume: { nocopy: true }
+      - type: volume            # WLAN-Wächter (docs/wlanguard.md): Einstellungen für den Funk-Sensor wlanwache, Zustand zurück
+        source: wlan-ctl
+        target: /gc-wlan
+        volume: { nocopy: true }
       # Kameras: Clips und Vorschaubilder. Standard ist ein benanntes Volume; auf der
       # Synology z. B. GC_CAMERA_DIR=/volume1/kameras in .env für einen Ordner der NAS.
       - ${GC_CAMERA_DIR:-cam-recordings}:/recordings
@@ -763,6 +767,56 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Funk-Sensor des WLAN-Wächters (Hausalarm Stufe 2, docs/wlanguard.md) – nur mit einem
+  # USB-WLAN-Stick, der Monitor-Modus kann (empfohlen MediaTek MT7601U); Profil "wlanwache":
+  # `docker compose --profile wlanwache up -d`. Das Pi-Image bringt ihn ohne Profil mit und
+  # startet ihn, sobald ein Stick steckt. Auf der Synology gibt es keine WLAN-Treiber – dort nicht.
+  # Gleiches Image wie das Gateway, anderer Befehl. Lauscht passiv auf einem Kanal und zählt nur
+  # Deauth/Disassoc gegen die eigenen Netze; es werden keine Frames gespeichert. Den Stick im
+  # NetworkManager des Hosts auf „unmanaged“ setzen (das Pi-Image tut das per udev).
+  wlanwache:
+    profiles: ["wlanwache"]
+    image: ghcr.io/callmetechie/gatecontrol-gateway:latest
+    entrypoint: ["/sbin/tini", "--", "node", "src/wlanwache/main.js"]
+    restart: unless-stopped
+    network_mode: host        # der Stick ist eine Schnittstelle des Hosts (z. B. wlan1), kein Gerät unter /dev
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN             # Monitor-Modus und Kanal (nl80211: iw, ip link)
+      - NET_RAW               # mitlesen (AF_PACKET); es wird nichts gesendet
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    # Vorrang hat das Gateway: weniger CPU-Anteil, bei Speichermangel trifft es zuerst den Sensor
+    cpu_shares: 512
+    oom_score_adj: 300
+    mem_limit: 96m
+    pids_limit: 32
+    depends_on:
+      - gateway               # legt wlan-ctl an und schreibt die Einstellungen
+    volumes:
+      - type: volume            # Einstellungen vom Gateway, Zustand und Ereignisse zurück
+        source: wlan-ctl
+        target: /gc-wlan
+        volume: { nocopy: true }
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$(find /gc-wlan/state.json -mmin -1 2>/dev/null)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   # tmpfs, geteilt: der Gateway-Container (root) legt den Socket an, das
   # setgid-Bit gibt ihm die Gruppe 61001 → der Edge-Container kann ihn
@@ -828,3 +882,9 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=4m,uid=0,gid=61002,mode=2750"
+  # tmpfs, geteilt: Einstellungen des Gateways für den Funk-Sensor wlanwache, dessen Zustand und Ereignisse
+  wlan-ctl:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=0,gid=0,mode=0700"

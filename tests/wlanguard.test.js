@@ -283,6 +283,7 @@ describe('feature manager', () => {
     const w = applied.find((x) => Array.isArray(x) && x[0] === 'wlan')[1];
     assert.equal(w.enabled, true);
     assert.equal(w.devices.length, 2);
-    assert.deepEqual(m.telemetry().features.wlanguard, { enabled: true, watched: 2 });
+    assert.deepEqual(m.telemetry().features.wlanguard, { enabled: true, watched: 2, sensor: null });
+    assert.ok(!m.telemetry().capabilities.includes('wlanguard-sensor'), 'no stick, no sensor capability');
   });
 });

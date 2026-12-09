@@ -7,6 +7,8 @@
 # update the containers with an image of their own — office (:office,
 # docs/print.md) and umwandeln (:umwandeln, docs/transcode.md) — are renewed
 # as well, each only if it is in the compose file and in use on this host.
+# The radio sensor wlanwache (docs/wlanguard.md) runs the gateway image like
+# edge: if its container exists here it follows the update and the rollback.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd)"
@@ -22,6 +24,7 @@ OVERRIDE="$COMPOSE_DIR/docker-compose.rollback.yml"
 
 OFFICE_SERVICE="${GC_GW_OFFICE_SERVICE:-office}"
 UMW_SERVICE="${GC_GW_UMW_SERVICE:-umwandeln}"
+WLAN_SERVICE="${GC_GW_WLAN_SERVICE:-wlanwache}"
 
 log() { echo "[$(date -Iseconds)] $*" >>"$LOG"; }
 dc() { docker compose -f "$COMPOSE_DIR/docker-compose.yml" "$@"; }
@@ -89,6 +92,14 @@ log "container=$CID old_digest=${OLD_DIGEST:-none}"
 EDGE=""
 if dc config --services 2>/dev/null | grep -qx "${GC_GW_EDGE_SERVICE:-edge}"; then EDGE="${GC_GW_EDGE_SERVICE:-edge}"; fi
 
+# Funk-Sensor wlanwache (gleiches Image, docs/wlanguard.md; im Beispiel im Profil wlanwache): nur wenn
+# sein Container auf diesem Host angelegt ist (Pi mit USB-WLAN-Stick)
+WLAN=""
+if dcp "$WLAN_SERVICE" config --services 2>/dev/null | grep -qx "$WLAN_SERVICE" \
+  && [ -n "$(dcp "$WLAN_SERVICE" ps -a -q "$WLAN_SERVICE" 2>/dev/null | head -1)" ]; then
+  WLAN="$WLAN_SERVICE"
+fi
+
 dc pull "$SERVICE" >>"$LOG" 2>&1 || log "pull reported error (continuing)"
 # Guard against set -e: if recreate fails we must still reach the rollback +
 # last-pull steps below (don't let a non-zero exit abort the script).
@@ -123,7 +134,11 @@ YAML
     if [ -n "$EDGE" ]; then
       printf '  %s:\n    image: %s\n' "$EDGE" "$OLD_DIGEST" >>"$OVERRIDE"
     fi
-    docker compose -f "$COMPOSE_DIR/docker-compose.yml" -f "$OVERRIDE" up -d --force-recreate "$SERVICE" $EDGE >>"$LOG" 2>&1 || log "rollback up failed"
+    # ebenso der Funk-Sensor wlanwache
+    if [ -n "$WLAN" ]; then
+      printf '  %s:\n    image: %s\n' "$WLAN" "$OLD_DIGEST" >>"$OVERRIDE"
+    fi
+    docker compose ${WLAN:+--profile "$WLAN"} -f "$COMPOSE_DIR/docker-compose.yml" -f "$OVERRIDE" up -d --force-recreate "$SERVICE" $EDGE $WLAN >>"$LOG" 2>&1 || log "rollback up failed"
   else
     log "no old digest captured — cannot roll back (locally-built image?)"
   fi
@@ -132,6 +147,10 @@ else
   # Edge-Container (gleiches Image, docs/edge.md) auf das neue Image heben
   if [ -n "$EDGE" ]; then
     dc up -d --no-deps "$EDGE" >>"$LOG" 2>&1 || log "edge recreate failed"
+  fi
+  # Funk-Sensor wlanwache (gleiches Image) ebenso
+  if [ -n "$WLAN" ]; then
+    dcp "$WLAN" up -d --no-deps "$WLAN" >>"$LOG" 2>&1 || log "$WLAN recreate failed"
   fi
 fi
 

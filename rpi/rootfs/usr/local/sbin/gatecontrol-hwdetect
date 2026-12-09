@@ -17,6 +17,13 @@ Gerät, das darauf korrekt antwortet, gilt auf /dev/ttyAMA0 als erkannt –
 ein freier UART ohne Modul bleibt still. USB-Sticks werden zusätzlich am
 Namen in /dev/serial/by-id erkannt.
 
+USB-WLAN-Sticks (Funk-Sensor des WLAN-Wächters, docs/wlanguard.md): über
+/sys/class/ieee80211 (nur am USB, das eingebaute WLAN des Pi zählt nicht),
+Chip aus der USB-Kennung, Monitor-Modus und Bänder laut `iw phy … info`.
+Ergebnis in hardware.json (`wlan`, `wlan_stick`). `gatecontrol-hwdetect --wlan`
+wiederholt nur diesen Teil (udev beim Einstecken im Betrieb, gatecontrol-wlan)
+und lässt die serielle Schnittstelle in Ruhe.
+
 Einstellungen: /boot/firmware/gatecontrol/settings.txt
   ZIGBEE=auto|on|off   (Standard auto)
   ZIGBEE_DEVICE=/dev/… (optional, erzwingt das Gerät)
@@ -28,6 +35,7 @@ import os
 import platform
 import re
 import select
+import subprocess
 import sys
 import termios
 import time
@@ -235,6 +243,104 @@ def detect_zigbee(settings):
     return result
 
 
+# ─── USB-WLAN-Sticks (Funk-Sensor des WLAN-Wächters) ──────────────────────
+
+# USB-Kennung → Chip (wie src/wlanwache/radio.js); unbekannte heißen nach dem Treiber
+WLAN_CHIPS = {
+    "148f:7601": "MT7601U", "0e8d:7601": "MT7601U", "2a5f:1000": "MT7601U", "2955:0001": "MT7601U",
+    "2955:1001": "MT7601U", "2a5f:1001": "MT7601U",
+    "0e8d:7610": "MT7610U", "148f:7610": "MT7610U", "148f:761a": "MT7610U", "0e8d:7630": "MT7610U", "2357:0105": "MT7610U",
+    "0e8d:7612": "MT7612U", "0e8d:7632": "MT7612U", "0e8d:7662": "MT7612U", "2357:0137": "MT7612U", "0846:9053": "MT7612U",
+    "148f:5370": "RT5370", "148f:5372": "RT5372", "148f:3070": "RT3070", "148f:2870": "RT2870", "148f:3572": "RT3572",
+    "0cf3:9271": "AR9271", "0cf3:7015": "AR7010", "0846:9030": "AR9271", "13d3:3327": "AR9271",
+    "0e8d:7961": "MT7921AU", "0e8d:7925": "MT7925U",
+}
+PHY_RE = re.compile(r"^phy\d{1,4}$")
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+
+
+def parse_iw_phy(text):
+    """`iw phy <phy> info` → (monitor, bands) – bands '2.4' | '5' | '2.4+5' | None."""
+    monitor, modes, b24, b5 = False, False, False, False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("Supported interface modes:"):
+            modes = True
+            continue
+        if modes:
+            if line.startswith("* "):
+                if line[2:].strip().lower() == "monitor":
+                    monitor = True
+                continue
+            modes = False
+        m = re.match(r"^\* (\d{4})(?:\.\d+)? MHz\b(.*)$", line)
+        if m and "disabled" not in m.group(2):
+            f = int(m.group(1))
+            b24 = b24 or 2400 <= f < 2500
+            b5 = b5 or 5000 <= f < 5900
+    bands = "2.4+5" if b24 and b5 else "2.4" if b24 else "5" if b5 else None
+    return monitor, bands
+
+
+def _iw_phy(phy):
+    if not PHY_RE.match(phy):
+        return None
+    try:
+        r = subprocess.run(["iw", "phy", phy, "info"], capture_output=True, text=True, timeout=5, check=False)
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def detect_wlan(sys_root="/sys", iw=_iw_phy, limit=4):
+    """USB-WLAN-Sticks → [{phy, iface, chip, usb_id, driver, external, monitor, bands}]"""
+    base = os.path.join(sys_root, "class", "ieee80211")
+    try:
+        phys = sorted(p for p in os.listdir(base) if PHY_RE.match(p))
+    except OSError:
+        return []
+    out = []
+    for phy in phys:
+        dev = os.path.join(base, phy, "device")
+        real = os.path.realpath(dev)
+        if not re.search(r"/usb\d+/", real):
+            continue
+        drv_link = os.path.join(dev, "driver")
+        driver = os.path.basename(os.path.realpath(drv_link)) if os.path.islink(drv_link) else None
+        parent = os.path.dirname(real)
+        vid, pid = _read(os.path.join(parent, "idVendor"), 8), _read(os.path.join(parent, "idProduct"), 8)
+        usb_id = f"{vid}:{pid}" if vid and pid and re.match(r"^[0-9a-f]{4}$", vid) and re.match(r"^[0-9a-f]{4}$", pid) else None
+        try:
+            ifaces = sorted(n for n in os.listdir(os.path.join(dev, "net")) if IFACE_RE.match(n))
+        except OSError:
+            ifaces = []
+        taint = _read(os.path.join(sys_root, "module", driver, "taint"), 16) if driver else None
+        info = iw(phy)
+        monitor, bands = parse_iw_phy(info) if info is not None else (None, None)
+        out.append({
+            "phy": phy, "iface": ifaces[0] if ifaces else None,
+            "chip": WLAN_CHIPS.get(usb_id) or ((driver or "USB-WLAN").upper()[:24]),
+            "usb_id": usb_id, "driver": driver if driver and re.match(r"^[A-Za-z0-9_-]{1,32}$", driver) else None,
+            "external": bool(taint and "O" in taint), "monitor": monitor, "bands": bands,
+        })
+        if len(out) >= limit:
+            break
+    for w in out:
+        log(f"USB-WLAN-Stick erkannt: {w['chip']} ({w['iface'] or w['phy']}, Monitor-Modus: "
+            f"{'ja' if w['monitor'] else 'nein' if w['monitor'] is False else '?'})")
+    return out
+
+
+def wlan_part(sticks):
+    return {
+        "wlan": sticks,
+        "wlan_stick": bool(sticks),
+        # dieses Image legt den Dienst wlanwache auf Wunsch des Gateways an
+        # (gateway-state/wlan-start → gatecontrol-wlan.path, docs/wlanguard.md)
+        "wlan_start": True,
+    }
+
+
 # ─── Hardware profile ──────────────────────────────────────────────────────
 
 def _read(path, limit=256):
@@ -333,7 +439,7 @@ def disks(mounts="/proc/mounts", sys_block="/sys/class/block", limit=16):
     return out
 
 
-def hardware_profile(zigbee):
+def hardware_profile(zigbee, wlan=None):
     return {
         "schema": 1,
         "source": "rpi-image",
@@ -357,6 +463,7 @@ def hardware_profile(zigbee):
         "cameras_start": True,
         # ebenso den Dienst office (gateway-state/office-start → gatecontrol-office.path, docs/print.md)
         "office_start": True,
+        **wlan_part(wlan or []),
         "detected_at": int(time.time() * 1000),
     }
 
@@ -369,7 +476,35 @@ def write_atomic(path, text, mode=0o644):
     os.replace(tmp, path)
 
 
+def main_wlan(state_dir=os.path.join(GC_DIR, "gateway-state"), sys_root="/sys", iw=_iw_phy):
+    """Nur die WLAN-Sticks neu erkennen (Einstecken im Betrieb) und in hardware.json eintragen."""
+    path = os.path.join(state_dir, "hardware.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            prof = json.load(fh)
+        if not isinstance(prof, dict):
+            prof = {}
+    except (OSError, ValueError):
+        prof = {"schema": 1, "source": "rpi-image"}
+    try:
+        sticks = detect_wlan(sys_root, iw)
+    except Exception as err:  # Erkennung darf nichts verhindern
+        log(f"WLAN-Erkennung fehlgeschlagen: {err}")
+        sticks = []
+    if not sticks:
+        log("Kein USB-WLAN-Stick erkannt")
+    prof.update(wlan_part(sticks))
+    try:
+        os.makedirs(state_dir, mode=0o755, exist_ok=True)
+        write_atomic(path, json.dumps(prof, indent=1) + "\n")
+    except OSError as err:
+        log(f"hardware.json nicht geschrieben: {err}")
+    return 0
+
+
 def main():
+    if "--wlan" in sys.argv[1:]:
+        return main_wlan()
     settings = read_settings(os.path.join(boot_dir(), "gatecontrol", "settings.txt"))
     try:
         zigbee = detect_zigbee(settings)
@@ -387,8 +522,13 @@ def main():
     state_dir = os.path.join(GC_DIR, "gateway-state")
     try:
         os.makedirs(state_dir, mode=0o755, exist_ok=True)
+        try:
+            wlan = detect_wlan()
+        except Exception as err:  # Erkennung darf den Start nie verhindern
+            log(f"WLAN-Erkennung fehlgeschlagen: {err}")
+            wlan = []
         write_atomic(os.path.join(state_dir, "hardware.json"),
-                     json.dumps(hardware_profile(zigbee), indent=1) + "\n")
+                     json.dumps(hardware_profile(zigbee, wlan), indent=1) + "\n")
     except OSError as err:
         log(f"hardware.json nicht geschrieben: {err}")
     return 0

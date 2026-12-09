@@ -322,6 +322,43 @@ expect "Flag verbraucht" test ! -e "$T/opt/gateway-state/ai-start"
 expect "ki angelegt" grep -q 'compose -f docker-compose.yml up -d --no-deps ki$' "$T/docker.log"
 rm -rf "$T"
 
+echo "== gatecontrol-wlan: USB-WLAN-Stick (udev) bzw. Funk-Sensor auf Wunsch des Gateways"
+WLAN="$ROOTFS/usr/local/sbin/gatecontrol-wlan"
+run_wlan() {
+  PATH="$T/bin:$PATH" GC_LIB="$ROOTFS/usr/local/lib/gatecontrol" GC_DIR="$T/opt" GC_BOOT="$T/boot" GC_RUN="$T/run" \
+    GC_HWDETECT="$T/bin/hwdetect" bash "$WLAN" >"$T/out.log" 2>&1
+}
+setup
+mkdir -p "$T/opt/gateway-state" "$T/opt/config"
+printf '#!/bin/sh\necho "hwdetect $*" >>"%s/docker.log"\n' "$T" >"$T/bin/hwdetect"
+chmod +x "$T/bin/hwdetect"
+expect "ohne Stick und ohne Wunsch: Exit 0" run_wlan
+expect "nur die WLAN-Erkennung" test "$(cat "$T/docker.log")" = "hwdetect --wlan"
+valid_env >"$T/opt/config/gateway.env"
+: >"$T/docker.log"
+expect "mit gateway.env, ohne Stick: Exit 0" run_wlan
+expect "kein Dienst ohne Stick" not grep -q 'wlanwache' "$T/docker.log"
+printf '{\n "schema": 1,\n "wlan_stick": true\n}\n' >"$T/opt/gateway-state/hardware.json"
+echo '{"wlanwache":true}' >"$T/opt/gateway-state/wlan-start"
+: >"$T/docker.log"
+expect "Stick erkannt: Exit 0" run_wlan
+expect "Flag verbraucht" test ! -e "$T/opt/gateway-state/wlan-start"
+expect "wlanwache angelegt" grep -q 'compose -f docker-compose.yml up -d --no-deps wlanwache$' "$T/docker.log"
+echo "== gatecontrol-start: wlanwache mit Stick oder Wunsch, sonst entfernt"
+: >"$T/docker.log"
+expect "Exit 0" run_start
+expect "wlanwache gestartet" grep -q 'up -d --remove-orphans gateway edge mqtt.* wlanwache$' "$T/docker.log"
+rm -f "$T/opt/gateway-state/hardware.json"
+printf '{"want":true}\n' >"$T/opt/gateway-state/wlan.json"
+: >"$T/docker.log"
+expect "Exit 0" run_start
+expect "ohne Stick, aber gewünscht: gestartet (Watchdog meldet den fehlenden Stick)" grep -q 'wlanwache$' "$T/docker.log"
+printf '{"want":false}\n' >"$T/opt/gateway-state/wlan.json"
+: >"$T/docker.log"
+expect "Exit 0" run_start
+expect "wlanwache entfernt" grep -q 'compose -f docker-compose.yml rm -s -f wlanwache' "$T/docker.log"
+rm -rf "$T"
+
 echo "== gatecontrol-cameras: Dienst kameras auf Wunsch des Gateways"
 CAMS="$ROOTFS/usr/local/sbin/gatecontrol-cameras"
 run_cams() {
