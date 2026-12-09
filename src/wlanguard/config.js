@@ -72,6 +72,7 @@ function normalizeChannel(v) {
  *   sensitivity  'low' | 'medium' | 'high'
  *   stations     MACs der überwachten Geräte (für die Suche nach den eigenen Netzen, ≤ 16)
  *   scan         Kennung eines Suchlaufs (neu suchen, wenn sie sich ändert), 0 = keiner
+ *   restart      Kennung „Sensor neu starten“ (Portal), 0 = keine
  */
 function normalizeSensor(raw) {
   const s = isObj(raw) ? raw : {};
@@ -83,6 +84,7 @@ function normalizeSensor(raw) {
     sensitivity: SENSITIVITIES.has(s.sensitivity) ? s.sensitivity : 'medium',
     stations: macList(s.stations, MAX_DEVICES),
     scan: Number.isSafeInteger(s.scan) && s.scan > 0 ? s.scan : 0,
+    restart: Number.isSafeInteger(s.restart) && s.restart > 0 ? s.restart : 0,
   };
 }
 

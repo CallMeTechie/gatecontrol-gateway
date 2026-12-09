@@ -58,7 +58,7 @@ describe('Sensor-Verbindung im Gateway', () => {
     l.apply({ enabled: true, bssids: [AP.toUpperCase()], channel: 6, sensitivity: 'high', stations: [CAM1], scan: 3 });
     l.stop();
     const cfg = JSON.parse(fs.readFileSync(path.join(ctl, 'sensor.json'), 'utf8'));
-    assert.deepEqual(cfg, { enabled: true, iface: 'auto', bssids: [AP], channel: 6, sensitivity: 'high', stations: [CAM1], scan: 3 });
+    assert.deepEqual(cfg, { enabled: true, iface: 'auto', bssids: [AP], channel: 6, sensitivity: 'high', stations: [CAM1], scan: 3, restart: 0 });
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(st, 'wlan.json'), 'utf8')), { want: true });
   });
 

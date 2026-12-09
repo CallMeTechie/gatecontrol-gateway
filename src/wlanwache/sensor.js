@@ -81,6 +81,12 @@ class Sensor {
       this._setOwn(this.networks.filter((n) => n.devices > 0).map((n) => n.bssid));
     }
     if (before.channel !== cfg.channel && typeof cfg.channel === 'number' && this.cap) this._tune(channelToFreq(cfg.channel));
+    // „Sensor neu starten“ aus dem Portal: ein ausgefallener Sensor versucht es sofort, ein laufender startet neu
+    if (cfg.restart && cfg.restart !== this.restartDone) {
+      this.restartDone = cfg.restart;
+      if (this.fail) this.fail.nextAt = this.now();
+      else if (this.cap) this._stopCapture();
+    }
     if (!cfg.enabled && before.enabled) this._stopAll('off');
   }
 

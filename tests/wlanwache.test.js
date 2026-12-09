@@ -214,7 +214,7 @@ describe('Helfer', () => {
 
   it('Einstellungen werden geprüft', () => {
     const c = normalizeSensor({ enabled: true, iface: 'wlan1; rm', bssids: ['AA-BB-CC-00-00-01', 'x'], channel: 99, sensitivity: 'paranoid', scan: -1 });
-    assert.deepEqual(c, { enabled: true, iface: 'auto', bssids: [AP], channel: 'follow', sensitivity: 'medium', stations: [], scan: 0 });
+    assert.deepEqual(c, { enabled: true, iface: 'auto', bssids: [AP], channel: 'follow', sensitivity: 'medium', stations: [], scan: 0, restart: 0 });
     assert.equal(normalizeSensor({ channel: 11 }).channel, 11);
     assert.equal(normalizeSensor(undefined).enabled, false);
   });
@@ -488,6 +488,26 @@ describe('Funk-Sensor (Ablauf)', () => {
     assert.equal(b.s.state, 'unsuitable');
     assert.equal(b.s.snapshot().stick.monitor, false);
     assert.equal(b.events.length, 0);
+  });
+
+  it('„Sensor neu starten“ nach sensor_down: sofort ein neuer Versuch; ausschalten beendet den Alarm', async () => {
+    const { s, w, events } = world();
+    s.configure({ enabled: true, bssids: [AP], channel: 6 });
+    await w.run(5);
+    w.stickOn = false;
+    await w.run(60);
+    assert.equal(s.state, 'down');
+    w.stickOn = true;
+    s.configure({ enabled: true, bssids: [AP], channel: 6, restart: 5 });
+    await w.run(8);
+    assert.equal(events.filter((e) => e.kind === 'sensor_up').length, 1, 'ohne die Minute Wartezeit');
+    w.stickOn = false;
+    await w.run(60);
+    s.configure({ enabled: false });
+    await w.run(1);
+    const up = events.filter((e) => e.kind === 'sensor_up');
+    assert.equal(up.length, 2);
+    assert.equal(up[1].reason, 'off');
   });
 
   it('ausschalten beendet die Aufnahme', async () => {

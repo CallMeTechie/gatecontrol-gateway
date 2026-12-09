@@ -28,7 +28,7 @@ wlanguard: {
     intervalSec: 15,         // 10 … 60
     sensorGateway: null | { mac: 'aa:bb:cc:00:00:20' },   // Wächter auf der NAS: den Pi mit dem Sensor mitprüfen
   },
-  sensor: { enabled, iface, bssids, channel, sensitivity, stations, scan },  // Stufe 2, siehe unten
+  sensor: { enabled, iface, bssids, channel, sensitivity, stations, scan, restart },  // Stufe 2, siehe unten
 }
 ```
 
@@ -149,6 +149,7 @@ sensor: {
   sensitivity: 'medium',         // low | medium | high
   stations: ['aa:bb:cc:00:00:11'], // überwachte Geräte, nur für die Suche nach den eigenen Netzen
   scan: 1765400000000,           // neue Kennung = „Neu suchen“
+  restart: 0,                    // neue Kennung = „Sensor neu starten“ (ausgefallen: sofort ein neuer Versuch)
 }
 ```
 
