@@ -2,7 +2,7 @@
 
 // Hält die Funktionen des Gateways zusammen: Netzwerk-Wächter,
 // Internetqualität, Anwesenheit, USV (Phase 3a), DNS-Filter, Zwischenspeicher
-// und Zeitzone (Phase 3b), Drucken & Scannen, Funk, Lokale KI und Kameras (Phase 3c), Videos umwandeln. Schaltet sie nach `features` aus dem Config-Pull
+// und Zeitzone (Phase 3b), Drucken & Scannen, Funk, Lokale KI und Kameras (Phase 3c), Videos umwandeln, WLAN-Wächter. Schaltet sie nach `features` aus dem Config-Pull
 // (fehlt es → alles aus) und liefert ihren Zustand für die Telemetrie. Alles
 // läuft im Gateway-Prozess, Zustand in /state.
 
@@ -25,6 +25,8 @@ const { makeOuiLookup } = require('../netwatch/oui');
 const { Presence } = require('../presence/presence');
 const { InetQuality } = require('../inetq/inetq');
 const { UpsMonitor } = require('../ups/nut');
+const { WlanGuard } = require('../wlanguard/wlanguard');
+const { createPinger } = require('../inetq/probe');
 const { lanSubnets, isPrivateIpv4 } = require('../discovery/lanInterfaces');
 const { localIpForSubnet } = require('../discovery/scanEngine');
 const logger = require('../logger');
@@ -38,7 +40,8 @@ const logger = require('../logger');
 // transcode: Videos per Grafik-Hardware in H.264 8 Bit umwandeln, Dienst umwandeln (features.transcode, docs/transcode.md)
 // cache-withdraw: Zwischenspeicher löscht vom Server zurückgezogene Blobs sofort; POST /api/cache/sync auch während eines Laufs (202, bricht den Download ab und gleicht neu ab; docs/dns-cache.md)
 // speed-volume: Speedtests halten features.inetq.speedVolume ein (Tagesbudget im State-Verzeichnis, Deckel je Richtung)
-const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw']);
+// wlanguard: WLAN-Wächter Stufe 1, Ausfall-Wächter für die gewählten Geräte (features.wlanguard, docs/wlanguard.md)
+const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
 // DNS-Einstellung und Zeitzone überstehen den Neustart: Zeigt der Router auch
 // den Gateway-Host auf den Filter, braucht schon der erste Config-Pull ihn.
 const BOOT_FILE = 'features-boot.json';
@@ -48,6 +51,7 @@ const noopRadio = { ...noop, requestPair: async () => 'disabled', requestUnlock:
   requestThreadForm: async () => 'disabled', requestThreadJoin: async () => 'disabled', requestThreadDataset: async () => ({ outcome: 'disabled' }), attachMqtt() {}, status: async () => null };
 const noopCameras = { ...noop, cfg: { enabled: false } };
 const noopTranscode = { ...noop, cfg: { enabled: false } };
+const noopWlan = { apply() {}, stop() {}, telemetry: () => ({ enabled: false }) };
 const noopAi = { ...noop, cfg: { enabled: false }, requestPull: () => 'disabled', cancelPull: () => 'disabled', removeModel: async () => 'disabled', canChat: () => 'disabled', status: async () => null };
 
 /** Eigene private LAN-Subnetze mit der eigenen Adresse darin. */
@@ -58,8 +62,8 @@ function privateSubnets(defaultGatewayIp) {
 }
 
 class FeatureManager {
-  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, stateDir = null }) {
-    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, stateDir });
+  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, wlanguard = noopWlan, stateDir = null }) {
+    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, stateDir });
     this.features = normalizeFeatures(undefined);
     this.chain = Promise.resolve(); // DNS/Zwischenspeicher nacheinander anwenden
   }
@@ -100,6 +104,7 @@ class FeatureManager {
     this.inetq.apply(f.inetq);
     this.presence.apply(f.presence);
     this.ups.apply(f.ups);
+    this.wlanguard.apply(f.wlanguard);
     if (this.stateDir) {
       const on = f.dns.enabled && raw && raw.dns;
       writeJson(this.stateDir, BOOT_FILE, { timezone: f.timezone, dns: on ? raw.dns : null, internal_dns: on && f.dns.vpnNames ? raw.internal_dns : null });
@@ -108,7 +113,7 @@ class FeatureManager {
       netwatch: f.netwatch.enabled, portscan: f.netwatch.portscan, inetq: f.inetq.enabled,
       speedtest: f.inetq.speedtest, presence: f.presence.enabled, presenceMacs: f.presence.macs.length, ups: f.ups.enabled,
       dns: f.dns.enabled, dnsProfiles: f.dns.profiles.length, vpnNameZones: f.dns.vpnNames ? f.dns.vpnNames.domains.length : 0, vpnNamesForward: !!(f.dns.vpnNames && f.dns.vpnNames.forward), cache: f.cache.enabled, print: f.print.enabled,
-      zigbee: f.radio.zigbee, zigbeeStack: f.radio.stack, radioSticks: f.radio.sticks.length, ble: f.radio.ble, thread: f.radio.thread, ai: f.ai.enabled, aiSource: f.ai.source, cameras: f.cameras.enabled, cameraCount: f.cameras.cameras.length, transcode: f.transcode.enabled, timezone: f.timezone,
+      zigbee: f.radio.zigbee, zigbeeStack: f.radio.stack, radioSticks: f.radio.sticks.length, ble: f.radio.ble, thread: f.radio.thread, ai: f.ai.enabled, aiSource: f.ai.source, cameras: f.cameras.enabled, cameraCount: f.cameras.cameras.length, transcode: f.transcode.enabled, wlanguard: f.wlanguard.enabled, wlanguardDevices: f.wlanguard.devices.length, timezone: f.timezone,
     }, 'features applied');
     return this._serial(async () => {
       await this.dns.apply(f.dns);
@@ -122,7 +127,7 @@ class FeatureManager {
   }
 
   stop() {
-    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode]) {
+    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode, this.wlanguard]) {
       try { x.stop(); } catch (_e) { /* best effort */ }
     }
   }
@@ -144,6 +149,7 @@ class FeatureManager {
         ai: this.ai.featureTelemetry(),
         cameras: this.cameras.featureTelemetry(),
         transcode: this.transcode.featureTelemetry(),
+        wlanguard: this.wlanguard.telemetry(),
       },
       ups: this.ups.telemetry(),
       dns: this.dns.telemetry(),
@@ -188,7 +194,9 @@ function createFeatureManager({ config, defaultGatewayIp }) {
     reporter, serverUrl: config.serverUrl, apiToken: config.apiToken, stateDir: config.stateDir, getSubnets,
   });
   const transcode = new TranscodeService({ reporter, stateDir: config.stateDir });
-  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, stateDir: config.stateDir });
+  // WLAN-Wächter: dieselbe Nachbartabelle/ARP-Prüfung wie Anwesenheit, Ping wie die Internetqualität (NET_RAW)
+  const wlanguard = new WlanGuard({ scanner, pinger: createPinger(), reporter, routerIp: defaultGatewayIp, stateDir: config.stateDir });
+  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, stateDir: config.stateDir });
 }
 
 module.exports = { FeatureManager, createFeatureManager, privateSubnets, CAPABILITIES };
