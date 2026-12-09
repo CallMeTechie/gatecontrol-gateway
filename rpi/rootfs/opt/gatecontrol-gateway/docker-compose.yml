@@ -93,6 +93,10 @@ services:
         source: office-ctl
         target: /gc-office
         volume: { nocopy: true }
+      - type: volume            # WLAN-Wächter (docs/wlanguard.md): Einstellungen für den Funk-Sensor wlanwache, Zustand zurück
+        source: wlan-ctl
+        target: /gc-wlan
+        volume: { nocopy: true }
       - ${GC_CAMERA_DIR:-cam-recordings}:/recordings   # Clips der Kameras
     environment:
       - LOG_LEVEL=info
@@ -617,6 +621,52 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Funk-Sensor des WLAN-Wächters (docs/wlanguard.md „Stufe 2“) – wie in docker-compose.example.yml,
+  # nur ohne Profil. gatecontrol-start nimmt den Dienst mit, wenn ein USB-WLAN-Stick erkannt ist
+  # (hardware.json) oder der Funk-Sensor in GateControl an ist (gateway-state/wlan.json); steckt man
+  # den Stick im Betrieb ein, legt ihn gatecontrol-wlan.service (udev) an.
+  wlanwache:
+    image: ghcr.io/callmetechie/gatecontrol-gateway:latest
+    entrypoint: ["/sbin/tini", "--", "node", "src/wlanwache/main.js"]
+    restart: unless-stopped
+    network_mode: host        # der Stick ist eine Schnittstelle des Hosts (z. B. wlan1), kein Gerät unter /dev
+    user: "0:0"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN             # Monitor-Modus und Kanal (nl80211: iw, ip link)
+      - NET_RAW               # mitlesen (AF_PACKET); es wird nichts gesendet
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m
+    # Vorrang hat das Gateway: weniger CPU-Anteil, bei Speichermangel trifft es zuerst den Sensor
+    cpu_shares: 512
+    oom_score_adj: 300
+    mem_limit: 96m
+    pids_limit: 32
+    depends_on:
+      - gateway               # legt wlan-ctl an und schreibt die Einstellungen
+    volumes:
+      - type: volume            # Einstellungen vom Gateway, Zustand und Ereignisse zurück
+        source: wlan-ctl
+        target: /gc-wlan
+        volume: { nocopy: true }
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$(find /gc-wlan/state.json -mmin -1 2>/dev/null)\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   edge-run:
     driver_opts:
@@ -666,3 +716,9 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=160m,uid=0,gid=0,mode=0700"
+  # tmpfs, geteilt: Einstellungen des Gateways für den Funk-Sensor wlanwache, dessen Zustand und Ereignisse
+  wlan-ctl:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=0,gid=0,mode=0700"

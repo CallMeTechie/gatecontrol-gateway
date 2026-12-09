@@ -216,5 +216,76 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(hw._base_device("/dev/nvme0n1p1"), "nvme0n1")
 
 
+IW_MT7601U = """Wiphy phy1
+\tSupported interface modes:
+\t\t * IBSS
+\t\t * managed
+\t\t * monitor
+\tBand 1:
+\t\tFrequencies:
+\t\t\t* 2412.0 MHz [1] (20.0 dBm)
+\t\t\t* 2437.0 MHz [6] (20.0 dBm)
+\t\t\t* 2484.0 MHz [14] (disabled)
+\tSupported commands:
+\t\t * new_interface
+"""
+
+
+class WlanTest(unittest.TestCase):
+    """USB-WLAN-Sticks für den Funk-Sensor des WLAN-Wächters (erfundenes sysfs)."""
+
+    def _sysfs(self, d):
+        usb_dev = os.path.join(d, "devices", "platform", "usb1", "1-1", "1-1.3")
+        intf = os.path.join(usb_dev, "1-1.3:1.0")
+        os.makedirs(os.path.join(intf, "net", "wlan1"))
+        with open(os.path.join(usb_dev, "idVendor"), "w", encoding="ascii") as fh:
+            fh.write("148f\n")
+        with open(os.path.join(usb_dev, "idProduct"), "w", encoding="ascii") as fh:
+            fh.write("7601\n")
+        drv = os.path.join(d, "bus", "usb", "drivers", "mt7601u")
+        os.makedirs(drv)
+        os.symlink(drv, os.path.join(intf, "driver"))
+        sdio = os.path.join(d, "devices", "platform", "mmc1", "mmc1:0001")
+        os.makedirs(os.path.join(sdio, "net", "wlan0"))
+        for phy, target in (("phy0", sdio), ("phy1", intf)):
+            os.makedirs(os.path.join(d, "class", "ieee80211", phy))
+            os.symlink(target, os.path.join(d, "class", "ieee80211", phy, "device"))
+
+    def test_iw_parse(self):
+        self.assertEqual(hw.parse_iw_phy(IW_MT7601U), (True, "2.4"))
+        self.assertEqual(hw.parse_iw_phy(IW_MT7601U.replace("\t\t * monitor\n", "")), (False, "2.4"))
+        self.assertEqual(hw.parse_iw_phy(""), (False, None))
+
+    def test_detect_only_usb(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self._sysfs(d)
+            got = hw.detect_wlan(d, iw=lambda phy: IW_MT7601U)
+            self.assertEqual(got, [{"phy": "phy1", "iface": "wlan1", "chip": "MT7601U", "usb_id": "148f:7601",
+                                    "driver": "mt7601u", "external": False, "monitor": True, "bands": "2.4"}])
+            self.assertEqual(hw.detect_wlan(os.path.join(d, "fehlt")), [])
+            # ohne iw: Monitor-Modus unbekannt
+            self.assertIsNone(hw.detect_wlan(d, iw=lambda phy: None)[0]["monitor"])
+
+    def test_profile_and_wlan_only_mode(self):
+        import json
+        import tempfile
+        p = hw.hardware_profile({"kind": "zigbee", "device": None, "mode": "auto"}, [])
+        self.assertIs(p["wlan_stick"], False)
+        self.assertIs(p["wlan_start"], True)
+        with tempfile.TemporaryDirectory() as d:
+            self._sysfs(d)
+            state = os.path.join(d, "state")
+            os.makedirs(state)
+            with open(os.path.join(state, "hardware.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema": 1, "radios": [{"kind": "zigbee"}], "model": "Pi"}, fh)
+            self.assertEqual(hw.main_wlan(state, d, iw=lambda phy: IW_MT7601U), 0)
+            with open(os.path.join(state, "hardware.json"), encoding="utf-8") as fh:
+                got = json.load(fh)
+            self.assertEqual(got["radios"], [{"kind": "zigbee"}], "Zigbee-Erkennung bleibt")
+            self.assertIs(got["wlan_stick"], True)
+            self.assertEqual(got["wlan"][0]["chip"], "MT7601U")
+
+
 if __name__ == "__main__":
     unittest.main()

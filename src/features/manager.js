@@ -26,6 +26,8 @@ const { Presence } = require('../presence/presence');
 const { InetQuality } = require('../inetq/inetq');
 const { UpsMonitor } = require('../ups/nut');
 const { WlanGuard } = require('../wlanguard/wlanguard');
+const { SensorLink } = require('../wlanguard/sensorlink');
+const { readHostProfile } = require('../radio/radio');
 const { createPinger } = require('../inetq/probe');
 const { lanSubnets, isPrivateIpv4 } = require('../discovery/lanInterfaces');
 const { localIpForSubnet } = require('../discovery/scanEngine');
@@ -41,6 +43,8 @@ const logger = require('../logger');
 // cache-withdraw: Zwischenspeicher löscht vom Server zurückgezogene Blobs sofort; POST /api/cache/sync auch während eines Laufs (202, bricht den Download ab und gleicht neu ab; docs/dns-cache.md)
 // speed-volume: Speedtests halten features.inetq.speedVolume ein (Tagesbudget im State-Verzeichnis, Deckel je Richtung)
 // wlanguard: WLAN-Wächter Stufe 1, Ausfall-Wächter für die gewählten Geräte (features.wlanguard, docs/wlanguard.md)
+// wlanguard-sensor (nur gemeldet, solange ein USB-WLAN-Stick erkannt bzw. der Funk-Sensor eingeschaltet ist):
+//   Stufe 2, Funk-Sensor „wlanwache“ (features.wlanguard.sensor, telemetry.features.wlanguard.sensor)
 const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
 // DNS-Einstellung und Zeitzone überstehen den Neustart: Zeigt der Router auch
 // den Gateway-Host auf den Filter, braucht schon der erste Config-Pull ihn.
@@ -52,6 +56,7 @@ const noopRadio = { ...noop, requestPair: async () => 'disabled', requestUnlock:
 const noopCameras = { ...noop, cfg: { enabled: false } };
 const noopTranscode = { ...noop, cfg: { enabled: false } };
 const noopWlan = { apply() {}, stop() {}, telemetry: () => ({ enabled: false }) };
+const noopSensor = { apply() {}, stop() {}, telemetry: () => null, capable: () => false };
 const noopAi = { ...noop, cfg: { enabled: false }, requestPull: () => 'disabled', cancelPull: () => 'disabled', removeModel: async () => 'disabled', canChat: () => 'disabled', status: async () => null };
 
 /** Eigene private LAN-Subnetze mit der eigenen Adresse darin. */
@@ -62,8 +67,8 @@ function privateSubnets(defaultGatewayIp) {
 }
 
 class FeatureManager {
-  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, wlanguard = noopWlan, stateDir = null }) {
-    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, stateDir });
+  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, wlanguard = noopWlan, wlansensor = noopSensor, stateDir = null }) {
+    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, stateDir });
     this.features = normalizeFeatures(undefined);
     this.chain = Promise.resolve(); // DNS/Zwischenspeicher nacheinander anwenden
   }
@@ -105,6 +110,7 @@ class FeatureManager {
     this.presence.apply(f.presence);
     this.ups.apply(f.ups);
     this.wlanguard.apply(f.wlanguard);
+    this.wlansensor.apply(f.wlanguard.sensor);
     if (this.stateDir) {
       const on = f.dns.enabled && raw && raw.dns;
       writeJson(this.stateDir, BOOT_FILE, { timezone: f.timezone, dns: on ? raw.dns : null, internal_dns: on && f.dns.vpnNames ? raw.internal_dns : null });
@@ -127,7 +133,7 @@ class FeatureManager {
   }
 
   stop() {
-    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode, this.wlanguard]) {
+    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode, this.wlanguard, this.wlansensor]) {
       try { x.stop(); } catch (_e) { /* best effort */ }
     }
   }
@@ -136,7 +142,7 @@ class FeatureManager {
   telemetry() {
     const mem = process.memoryUsage();
     return {
-      capabilities: [...CAPABILITIES],
+      capabilities: this.wlansensor.capable() ? [...CAPABILITIES, 'wlanguard-sensor'] : [...CAPABILITIES],
       features: {
         netwatch: this.netwatch.telemetry(),
         inetq: this.inetq.telemetry(),
@@ -149,7 +155,7 @@ class FeatureManager {
         ai: this.ai.featureTelemetry(),
         cameras: this.cameras.featureTelemetry(),
         transcode: this.transcode.featureTelemetry(),
-        wlanguard: this.wlanguard.telemetry(),
+        wlanguard: { ...this.wlanguard.telemetry(), sensor: this.wlansensor.telemetry() },
       },
       ups: this.ups.telemetry(),
       dns: this.dns.telemetry(),
@@ -196,7 +202,9 @@ function createFeatureManager({ config, defaultGatewayIp }) {
   const transcode = new TranscodeService({ reporter, stateDir: config.stateDir });
   // WLAN-Wächter: dieselbe Nachbartabelle/ARP-Prüfung wie Anwesenheit, Ping wie die Internetqualität (NET_RAW)
   const wlanguard = new WlanGuard({ scanner, pinger: createPinger(), reporter, routerIp: defaultGatewayIp, stateDir: config.stateDir });
-  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, stateDir: config.stateDir });
+  // Funk-Sensor (Stufe 2): eigener Dienst wlanwache, hier nur Steuerdatei, Zustand und Bericht
+  const wlansensor = new SensorLink({ reporter, stateDir: config.stateDir, hostProfile: readHostProfile(config.stateDir) });
+  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, stateDir: config.stateDir });
 }
 
 module.exports = { FeatureManager, createFeatureManager, privateSubnets, CAPABILITIES };

@@ -1,0 +1,14 @@
+[Unit]
+Description=GateControl Gateway: USB-WLAN-Stick erkennen und Dienst wlanwache anlegen (Funk-Sensor)
+Documentation=https://github.com/CallMeTechie/gatecontrol-gateway/blob/main/docs/wlanguard.md
+Requires=docker.service
+After=docker.service gatecontrol-gateway.service gatecontrol-hwdetect.service
+ConditionPathExists=/opt/gatecontrol-gateway/config/gateway.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gatecontrol-wlan
+# erster Start lädt ggf. das Gateway-Image nach
+TimeoutStartSec=30min
+StandardOutput=journal
+StandardError=journal

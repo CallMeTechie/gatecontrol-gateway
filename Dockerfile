@@ -70,6 +70,15 @@ RUN apk add --no-cache build-base linux-headers
 COPY native/gc-blescan.c /src/gc-blescan.c
 RUN gcc -O2 -Wall -Wextra -static -o /gc-blescan /src/gc-blescan.c && strip /gc-blescan
 
+# --- Stage: gc-wlanwache (Funk-Sensor des WLAN-Wächters, Dienst wlanwache, docs/wlanguard.md) ---
+# Kleines statisches C-Programm: liest im Monitor-Modus nur Radiotap- und 802.11-Kopfzeilen und
+# zählt je Sekunde (keine Frames, keine Inhalte). Läuft im eigenen Container, nie im Gateway.
+FROM alpine:${ALPINE_VERSION} AS wlanwache
+# hadolint ignore=DL3018
+RUN apk add --no-cache build-base linux-headers
+COPY native/gc-wlanwache.c /src/gc-wlanwache.c
+RUN gcc -O2 -Wall -Wextra -static -o /gc-wlanwache /src/gc-wlanwache.c && strip /gc-wlanwache
+
 # --- Stage: Dienst office („Office-Dateien drucken“, docs/print.md) ---
 # Eigenes Image-Tag :office (Release-Workflow, target office): nur LibreOffice
 # ohne Oberfläche (-nogui) und Schriften (Liberation, Carlito/Caladea für
@@ -156,8 +165,9 @@ FROM node-base
 # Liberation ersetzt die nicht eingebetteten Standardschriften (Helvetica, Times, Courier).
 # tesseract-ocr + deu/eng (≈ 45 MB): Texterkennung für Scans (src/print/ocr.js), nur
 # genutzt, wenn „Texterkennung“ für das Gateway an ist.
+# iw (≈ 0,2 MB): nur der Dienst wlanwache (Funk-Sensor, docs/wlanguard.md) stellt damit Monitor-Modus und Kanal ein.
 # hadolint ignore=DL3018
-RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation \
+RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation iw \
       tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng && \
     addgroup -S gateway && adduser -S -G gateway -H -s /sbin/nologin gateway && \
     mkdir -p /config /var/log/gateway && \
@@ -174,6 +184,7 @@ RUN addgroup -g 61001 gcedge && \
 
 COPY --from=wg-build /wireguard-go /usr/local/bin/wireguard-go
 COPY --from=blescan /gc-blescan /usr/local/bin/gc-blescan
+COPY --from=wlanwache /gc-wlanwache /usr/local/bin/gc-wlanwache
 COPY --from=node-build /build/node_modules /app/node_modules
 COPY --from=node-build /build/src /app/src
 COPY --chown=gateway:gateway package.json /app/package.json

@@ -29,6 +29,9 @@
 #     eingeschaltet sind (gateway-state/cameras.json, vom Gateway geschrieben).
 #     office (Office-Dateien drucken, docs/print.md), wenn es in GateControl
 #     eingeschaltet ist (gateway-state/office.json, vom Gateway geschrieben).
+#     wlanwache (Funk-Sensor des WLAN-Wächters, docs/wlanguard.md), wenn
+#     gatecontrol-hwdetect einen USB-WLAN-Stick erkannt hat oder der Sensor in
+#     GateControl an ist (gateway-state/wlan.json).
 set -euo pipefail
 
 # shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
@@ -314,6 +317,15 @@ main() {
     # office eines früheren Starts entfernen (in GateControl aus)
     compose rm -s -f office >/dev/null 2>&1 || true
   fi
+  local wlan=0
+  if gc_wlan_wanted; then
+    wlan=1
+    gc_log "WLAN-Wächter: USB-WLAN-Stick bzw. Funk-Sensor — Dienst wlanwache wird gestartet"
+    svc+=(wlanwache)
+  else
+    # wlanwache eines früheren Starts entfernen (Stick abgezogen und in GateControl aus)
+    compose rm -s -f wlanwache >/dev/null 2>&1 || true
+  fi
   compose up -d --remove-orphans "${svc[@]}"
   if [ "$imported" = 1 ]; then
     compose up -d --force-recreate gateway
@@ -325,6 +337,7 @@ main() {
   [ "$ai" = 1 ] && msg="$msg Lokale KI: an."
   [ "$cams" = 1 ] && msg="$msg Kameras: an."
   [ "$office" = 1 ] && msg="$msg Office-Dateien drucken: an."
+  [ "$wlan" = 1 ] && msg="$msg Funk-Sensor (WLAN-Wächter): an."
   [ "$rc" = 2 ] && msg="$msg ACHTUNG: eine neue gateway.env war ungültig, die bisherige wird weiter verwendet."
   gc_status "OK" "$msg"
 }
