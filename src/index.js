@@ -115,6 +115,8 @@ async function main() {
       await require('./shutdownNotice').notifyGoingDown(ctx?.config);
       await ctx?.edgeLink?.stop();
       ctx?.featureMgr?.stop();
+      // Selbsttest: laufende Probe abbrechen, Rückbau abwarten (≤ 8 s)
+      await ctx?.platformCheck?.stop();
       ctx?.uplinkMgr?.stop();
       await ctx?.vpnStatus?.stop();
       ctx?.poller?.stop();

@@ -141,10 +141,11 @@ async function bootstrap(opts = {}) {
   // Standardmäßig aus; der Selbsttest läuft trotzdem, damit das Portal zeigen kann, ob es hier geht.
   const { UplinkManager } = require('./uplink/uplink');
   const { excludeAddresses } = require('./discovery/lanInterfaces');
+  // ohne Shell, mit Fehlertext (die Selbsttests unterscheiden daran die Gründe)
+  const netIo = { exec: (bin, args) => new Promise((r) => execFile(bin, args, { timeout: 6000 }, (e, so, se) => r({ ok: !e, stdout: so || '', stderr: se || (e ? e.message : ''), code: e ? (e.code ?? 1) : 0 }))) };
   const uplinkMgr = new UplinkManager({
     config,
-    // ohne Shell, mit Fehlertext (der Selbsttest unterscheidet daran die Gründe)
-    io: { exec: (bin, args) => new Promise((r) => execFile(bin, args, { timeout: 6000 }, (e, so, se) => r({ ok: !e, stdout: so || '', stderr: se || (e ? e.message : ''), code: e ? (e.code ?? 1) : 0 }))) },
+    io: netIo,
     reporter: require('./features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
     stateDir: config.stateDir,
     lan: () => {
@@ -157,6 +158,24 @@ async function bootstrap(opts = {}) {
     excludeAddresses,
   });
   uplinkMgr.runSelfTest().catch((err) => logger.warn({ err: err.message }, 'uplink: self-test failed'));
+
+  // Selbsttest „Was dieses Gateway kann“ (docs/platform-check.md): baut auf dem der Notleitung auf
+  // und prüft die Bausteine der späteren Heimnetz-Schritte (routing, vip, dhcp, wer vergibt heute
+  // Adressen). Ändert nichts dauerhaft; „Erneut prüfen“ kommt als features.platform_check.
+  const { PlatformCheck } = require('./platform/selftest');
+  const platformCheck = new PlatformCheck({
+    io: netIo,
+    uplink: uplinkMgr,
+    lan: () => {
+      const gwIp = defaultGatewayIp();
+      const s = lanSubnets(gwIp).find((x) => x.primary);
+      return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
+    },
+    homeRouter: defaultGatewayIp,
+    stateDir: config.stateDir,
+    oui: (() => { const o = require('./netwatch/oui').makeOuiLookup(); return (mac) => (mac ? o.lookup(mac) : null); })(),
+  });
+  platformCheck.start();
 
   // Zertifikat der VPN-Namen (docs/vpn-cert.md): nur, wenn der Server es diesem
   // Gateway weitergibt (`features.vpn_cert`); Abruf über den Tunnel.
@@ -198,6 +217,8 @@ async function bootstrap(opts = {}) {
     try { featureMgr.apply(cfg.features); } catch (err) { logger.warn({ err: err.message }, 'features: apply failed'); }
     // Notleitung: fehlt features.uplink (älterer Server, aus), bleibt das Netz unberührt
     try { uplinkMgr.apply(cfg.features && cfg.features.uplink); } catch (err) { logger.warn({ err: err.message }, 'uplink: apply failed'); }
+    // „Erneut prüfen“ (neue Kennung in features.platform_check.run)
+    try { platformCheck.apply(cfg.features && cfg.features.platform_check); } catch (err) { logger.warn({ err: err.message }, 'platform check: apply failed'); }
     try {
       const f = cfg.features || {};
       vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
@@ -385,6 +406,13 @@ async function bootstrap(opts = {}) {
         health.telemetry.platformCheck = { ...(health.telemetry.platformCheck || {}), ...uplinkMgr.platformCheck() };
         if (uplinkMgr.capable() && Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('failover-uplink');
       } catch (_e) { /* best-effort */ }
+      // Selbsttest „Was dieses Gateway kann“: routing, vip, dhcp, dhcpServers (nie Adressen) und der Lauf;
+      // `platform-check`: dieses Gateway meldet die Bausteine und kennt „Erneut prüfen“
+      try {
+        health.telemetry.platformCheck = { ...(health.telemetry.platformCheck || {}), ...platformCheck.platformCheck() };
+        health.telemetry.platformCheckRun = platformCheck.telemetry();
+        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('platform-check');
+      } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
       health.config_hash = store.currentHash || null;
@@ -392,7 +420,7 @@ async function bootstrap(opts = {}) {
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr };
+  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck };
 }
 
 module.exports = { bootstrap };

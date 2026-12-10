@@ -127,8 +127,10 @@ telemetry.uplink = { enabled, state, active, since, lostAt, cause, unstable, swi
 ```
 
 `platformCheck` ist die gemeinsame Grundlage der späteren Schritte (DHCP,
-Router-Adresse, Haus-Failover): weitere Prüfungen kommen dort mit eigenem
-Eintrag dazu.
+Router-Adresse, Haus-Failover). Schritt 2 ergänzt `routing`, `vip`, `dhcp`,
+`dhcpServers` und „Erneut prüfen“: [platform-check.md](platform-check.md).
+Prüfregel und Prüfroute werden in `try/finally` gelöscht, Reste eines
+Absturzes räumt der nächste Lauf weg.
 
 ## Plattformen
 

@@ -32,14 +32,30 @@ function classify(err) {
 async function selfTest({ io, lan, wgUp = true }) {
   if (!lan || !lan.iface) return { ok: false, reason: 'no_lan', counter: null, detail: null };
   if (!wgUp) return { ok: false, reason: 'no_tunnel', counter: null, detail: null };
-  const rule = await io.exec('ip', ['-4', 'rule', 'add', 'from', PROBE_SRC, 'lookup', String(TABLE), 'priority', PROBE_PRIO]);
-  if (!rule.ok) return { ok: false, reason: classify(rule.stderr || rule.code), counter: null, detail: String(rule.stderr || '').slice(0, 120) || null };
-  await io.exec('ip', ['-4', 'rule', 'del', 'from', PROBE_SRC, 'lookup', String(TABLE), 'priority', PROBE_PRIO]);
-  const route = await io.exec('ip', ['-4', 'route', 'add', 'unreachable', PROBE_DST, 'table', String(TABLE)]);
-  if (!route.ok && !/File exists/i.test(route.stderr || '')) return { ok: false, reason: classify(route.stderr || route.code), counter: null, detail: String(route.stderr || '').slice(0, 120) || null };
-  await io.exec('ip', ['-4', 'route', 'del', 'unreachable', PROBE_DST, 'table', String(TABLE)]);
+  const [ruleDel, routeDel] = leftovers().map((x) => x[1]);
+  // Prüfregel und Prüfroute werden in jedem Fall wieder gelöscht – auch wenn ein Schritt wirft
+  // (src/platform/guard.js gilt für die weiteren Proben; dieser Test ist der aus Schritt 1)
+  let rule = null;
+  let route = null;
+  try {
+    rule = await io.exec('ip', ['-4', 'rule', 'add', 'from', PROBE_SRC, 'lookup', String(TABLE), 'priority', PROBE_PRIO]);
+    if (!rule.ok) return { ok: false, reason: classify(rule.stderr || rule.code), counter: null, detail: String(rule.stderr || '').slice(0, 120) || null };
+    route = await io.exec('ip', ['-4', 'route', 'add', 'unreachable', PROBE_DST, 'table', String(TABLE)]);
+    if (!route.ok && !/File exists/i.test(route.stderr || '')) return { ok: false, reason: classify(route.stderr || route.code), counter: null, detail: String(route.stderr || '').slice(0, 120) || null };
+  } finally {
+    if (route && route.ok) await io.exec('ip', routeDel).catch(() => {});
+    if (rule && rule.ok) await io.exec('ip', ruleDel).catch(() => {});
+  }
   const ipt = await io.exec('iptables', ['-w', '-n', '-L', 'OUTPUT']);
   return { ok: true, reason: null, counter: ipt.ok ? 'iptables' : 'wireguard', detail: null };
 }
 
-module.exports = { selfTest, classify, PROBE_SRC, PROBE_DST };
+/** Rückbau der Prüfregel und Prüfroute – auch für Reste nach einem Absturz (src/platform/selftest.js). */
+function leftovers() {
+  return [
+    ['ip', ['-4', 'rule', 'del', 'from', PROBE_SRC, 'lookup', String(TABLE), 'priority', PROBE_PRIO]],
+    ['ip', ['-4', 'route', 'del', 'unreachable', PROBE_DST, 'table', String(TABLE)]],
+  ];
+}
+
+module.exports = { selfTest, classify, leftovers, PROBE_SRC, PROBE_DST };
