@@ -1,0 +1,29 @@
+#!/bin/bash
+# GateControl Gateway (Raspberry-Pi-Image) — Dienst dhcp (DHCP-Rolle, Adressvergabe im Heimnetz)
+# auf Wunsch des Gateways anlegen (docs/dhcp.md).
+#
+# Gibt GateControl diesem Gateway die DHCP-Rolle, während der Container dhcp nicht läuft, legt der
+# Gateway-Container gateway-state/dhcp-start an. gatecontrol-dhcp.path startet dann dieses Skript:
+# Flag entfernen, `docker compose up -d --no-deps dhcp`. Ob Kea läuft, steuert danach allein das
+# Gateway (Volume dhcp-data, want.json) – der Dienst startet Kea erst, wenn kein anderer DHCP-Server
+# mehr antwortet. Hier passiert nichts weiter.
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/common.sh"
+
+FLAG="$GC_DIR/gateway-state/dhcp-start"
+
+main() {
+  [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen" >&2; exit 1; }
+  [ -e "$FLAG" ] || exit 0
+  # zuerst verbrauchen: ein neuer Wunsch des Gateways legt das Flag neu an
+  rm -f -- "$FLAG"
+  [ -s "$GC_DIR/config/gateway.env" ] || exit 0
+  local args=(-f docker-compose.yml)
+  [ -f "$GC_DIR/docker-compose.rollback.yml" ] && args+=(-f docker-compose.rollback.yml)
+  gc_log "DHCP-Rolle in GateControl vergeben — Dienst dhcp wird angelegt"
+  (cd "$GC_DIR" && docker compose "${args[@]}" up -d --no-deps dhcp)
+}
+
+main "$@"

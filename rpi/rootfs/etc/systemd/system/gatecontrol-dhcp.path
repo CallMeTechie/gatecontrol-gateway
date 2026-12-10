@@ -1,0 +1,10 @@
+[Unit]
+Description=GateControl Gateway: Dienst dhcp (DHCP-Rolle) auf Wunsch des Gateways anlegen
+Documentation=https://github.com/CallMeTechie/gatecontrol-gateway/blob/main/docs/dhcp.md
+
+[Path]
+PathExists=/opt/gatecontrol-gateway/gateway-state/dhcp-start
+Unit=gatecontrol-dhcp.service
+
+[Install]
+WantedBy=multi-user.target

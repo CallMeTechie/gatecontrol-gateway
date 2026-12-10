@@ -162,6 +162,27 @@ async function bootstrap(opts = {}) {
   // Selbsttest „Was dieses Gateway kann“ (docs/platform-check.md): baut auf dem der Notleitung auf
   // und prüft die Bausteine der späteren Heimnetz-Schritte (routing, vip, dhcp, wer vergibt heute
   // Adressen). Ändert nichts dauerhaft; „Erneut prüfen“ kommt als features.platform_check.
+  // DHCP-Rolle (docs/dhcp.md, Schritt 3 „DHCP einfach“): standardmäßig aus; Kea läuft im eigenen Dienst
+  // dhcp (Volume /gc-dhcp) und startet nur, wenn der Server diesem Gateway die Rolle gibt.
+  const { DhcpManager } = require('./dhcp/manager');
+  const platformSys = require('./platform/sys');
+  const { runtimeKind } = require('./health/telemetry');
+  const gwRuntime = runtimeKind();
+  const lanOf = () => {
+    const gwIp = defaultGatewayIp();
+    const s = lanSubnets(gwIp).find((x) => x.primary);
+    return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
+  };
+  const dhcpMgr = new DhcpManager({
+    reporter: require('./features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
+    stateDir: config.stateDir,
+    lan: lanOf,
+    homeRouter: defaultGatewayIp,
+    macOf: (iface) => platformSys.macOf(iface),
+    addressCheck: () => require('./platform/address').addressMode({ exec: (b, a) => netIo.exec(b, a), sys: platformSys, lan: lanOf(), runtime: gwRuntime }),
+  });
+  dhcpMgr.start();
+
   const { PlatformCheck } = require('./platform/selftest');
   const platformCheck = new PlatformCheck({
     io: netIo,
@@ -174,6 +195,10 @@ async function bootstrap(opts = {}) {
     homeRouter: defaultGatewayIp,
     stateDir: config.stateDir,
     oui: (() => { const o = require('./netwatch/oui').makeOuiLookup(); return (mac) => (mac ? o.lookup(mac) : null); })(),
+    // DHCP-Rolle: läuft der eigene Kea, ist Port 67 von uns belegt; „feste Adresse“ geht an die Rolle
+    ownDhcp: () => dhcpMgr.ownKea(),
+    runtime: gwRuntime,
+    onAddress: (r) => dhcpMgr.setAddress(r),
   });
   platformCheck.start();
 
@@ -219,6 +244,8 @@ async function bootstrap(opts = {}) {
     try { uplinkMgr.apply(cfg.features && cfg.features.uplink); } catch (err) { logger.warn({ err: err.message }, 'uplink: apply failed'); }
     // „Erneut prüfen“ (neue Kennung in features.platform_check.run)
     try { platformCheck.apply(cfg.features && cfg.features.platform_check); } catch (err) { logger.warn({ err: err.message }, 'platform check: apply failed'); }
+    // DHCP-Rolle: fehlt features.dhcp (älterer Server, Rolle aus), bleibt Kea aus
+    try { dhcpMgr.apply(cfg.features && cfg.features.dhcp); } catch (err) { logger.warn({ err: err.message }, 'dhcp: apply failed'); }
     try {
       const f = cfg.features || {};
       vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
@@ -413,6 +440,12 @@ async function bootstrap(opts = {}) {
         health.telemetry.platformCheckRun = platformCheck.telemetry();
         if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('platform-check');
       } catch (_e) { /* best-effort */ }
+      // DHCP-Rolle: Zustand des Dienstes dhcp, Wächter, Leases (Anzahl), feste Adresse; `dhcp`: dieses Gateway
+      // kann die Rolle übernehmen (ob die Plattform es kann, sagen platformCheck.dhcp und .address)
+      try {
+        health.telemetry.dhcp = dhcpMgr.telemetry();
+        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('dhcp');
+      } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
       health.config_hash = store.currentHash || null;
@@ -420,7 +453,7 @@ async function bootstrap(opts = {}) {
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck };
+  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck, dhcpMgr };
 }
 
 module.exports = { bootstrap };

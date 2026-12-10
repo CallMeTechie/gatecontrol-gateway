@@ -7,6 +7,9 @@
 // Verfahren nutzt die Erkennung fremder DHCP-Server von Windows Server.
 //
 //   buildInform({ xid, ciaddr, mac })  → Buffer (300 Byte)
+//   buildDiscover({ xid, mac })        → Buffer (300 Byte) – nur der Wächter gegen fremde DHCP-Server
+//                                        der DHCP-Rolle (src/dhcp/guard.js): ein DISCOVER mit
+//                                        Broadcast-Bit; es folgt nie ein REQUEST, also keine Lease
 //   parseReply(buf)                    → { xid, type, serverId } | null (nur Antworten eines Servers)
 
 const MAGIC = 0x63825363;
@@ -44,6 +47,28 @@ function buildInform({ xid, ciaddr, mac }) {
   return b;
 }
 
+/**
+ * DHCPDISCOVER (RFC 2131 §4.4.1) mit gesetztem Broadcast-Bit: jeder DHCP-Server, der Adressen
+ * vergibt, antwortet mit einem OFFER an 255.255.255.255:68. Das Gateway schickt danach nie ein
+ * REQUEST – es entsteht keine Lease. So erkennt der Wächter auch Server, die auf INFORM schweigen.
+ */
+function buildDiscover({ xid, mac }) {
+  if (!Number.isInteger(xid) || xid < 0 || xid > 0xffffffff) throw new Error('bad xid');
+  const b = Buffer.alloc(300);
+  b[0] = 1;            // BOOTREQUEST
+  b[1] = 1;            // Ethernet
+  b[2] = 6;            // MAC-Länge
+  b.writeUInt32BE(xid >>> 0, 4);
+  b.writeUInt16BE(0x8000, 10);                                 // Broadcast-Bit: Antwort an alle
+  Buffer.from(macBytes(mac)).copy(b, 28);
+  b.writeUInt32BE(MAGIC, 236);
+  let o = 240;
+  b[o++] = 53; b[o++] = 1; b[o++] = 1;                         // DHCPDISCOVER
+  b[o++] = 55; b[o++] = 3; b[o++] = 1; b[o++] = 3; b[o++] = 54; // Maske, Router, Server-Kennung
+  b[o] = 255;
+  return b;
+}
+
 function parseOptions(buf, start) {
   const opts = new Map();
   let i = start;
@@ -75,4 +100,4 @@ function parseReply(buf) {
   return { xid: buf.readUInt32BE(4), type, serverId };
 }
 
-module.exports = { buildInform, parseReply, parseOptions, MAGIC };
+module.exports = { buildInform, buildDiscover, parseReply, parseOptions, MAGIC };

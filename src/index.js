@@ -118,6 +118,8 @@ async function main() {
       // Selbsttest: laufende Probe abbrechen, Rückbau abwarten (≤ 8 s)
       await ctx?.platformCheck?.stop();
       ctx?.uplinkMgr?.stop();
+      // DHCP-Rolle: nur den Takt; Kea im Dienst dhcp läuft weiter (Updates unterbrechen die Adressvergabe nicht)
+      ctx?.dhcpMgr?.stop();
       await ctx?.vpnStatus?.stop();
       ctx?.poller?.stop();
       if (ctx?.apiServer) await new Promise(r => ctx.apiServer.close(r));

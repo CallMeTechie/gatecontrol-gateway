@@ -1,0 +1,14 @@
+[Unit]
+Description=GateControl Gateway: Dienst dhcp anlegen (DHCP-Rolle in GateControl vergeben)
+Documentation=https://github.com/CallMeTechie/gatecontrol-gateway/blob/main/docs/dhcp.md
+Requires=docker.service
+After=docker.service gatecontrol-gateway.service
+ConditionPathExists=/opt/gatecontrol-gateway/config/gateway.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gatecontrol-dhcp
+# gleiches Image wie das Gateway: meist schon da
+TimeoutStartSec=30min
+StandardOutput=journal
+StandardError=journal

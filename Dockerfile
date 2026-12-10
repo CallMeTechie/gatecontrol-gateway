@@ -166,9 +166,11 @@ FROM node-base
 # tesseract-ocr + deu/eng (≈ 45 MB): Texterkennung für Scans (src/print/ocr.js), nur
 # genutzt, wenn „Texterkennung“ für das Gateway an ist.
 # iw (≈ 0,2 MB): nur der Dienst wlanwache (Funk-Sensor, docs/wlanguard.md) stellt damit Monitor-Modus und Kanal ein.
+# kea-dhcp4 (≈ 15 MB mit Bibliotheken): nur der Dienst dhcp (DHCP-Rolle, docs/dhcp.md) startet ihn – und nur,
+# wenn der Server diesem Gateway die Rolle gibt. Der Gateway-Container selbst ruft nur `kea-dhcp4 -V` (Selbsttest).
 # hadolint ignore=DL3018
 RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation iw \
-      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng && \
+      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 && \
     addgroup -S gateway && adduser -S -G gateway -H -s /sbin/nologin gateway && \
     mkdir -p /config /var/log/gateway && \
     chown -R gateway:gateway /var/log/gateway
@@ -181,6 +183,10 @@ RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils n
 RUN addgroup -g 61001 gcedge && \
     adduser -u 61001 -G gcedge -D -H -h /state-edge -s /sbin/nologin gcedge && \
     install -d -m 0700 -o gcedge -g gcedge /state-edge /gc-mqtt
+
+# DHCP-Rolle (docs/dhcp.md): Einhängepunkt des Volumes dhcp-data (Wunsch des Gateways, Kea-Konfiguration,
+# Zustand und Leases des Dienstes dhcp) – nur root (Gateway und Dienst dhcp laufen als root, ohne Rechte)
+RUN install -d -m 0700 /gc-dhcp
 
 COPY --from=wg-build /wireguard-go /usr/local/bin/wireguard-go
 COPY --from=blescan /gc-blescan /usr/local/bin/gc-blescan

@@ -157,6 +157,28 @@ jobs:
           sudo unshare -nm env GC_LIVE_NAT=absent "$(command -v node)" tests/live/platform-check-live.js
           sudo unshare -nm env GC_LIVE_NAT=absent GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/platform-check-live.js
 
+  dhcp:
+    # DHCP-Rolle (docs/dhcp.md) mit dem echten Kea (nur NET_RAW + NET_BIND_SERVICE) und einem echten
+    # DHCP-Client (udhcpc) in eigenen Netz-Namensräumen: Wächter, Start, Reservierung, Lease-Zeiten,
+    # fremder Server, Absturz, Neuladen, Rückfall.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+      - run: npm ci
+        env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+      - name: Kea DHCPv4 und busybox (udhcpc); der Dienst des Pakets bleibt aus
+        run: |
+          sudo apt-get install -y kea-dhcp4-server busybox iproute2 || (sudo apt-get update && sudo apt-get install -y kea-dhcp4-server busybox iproute2)
+          sudo systemctl disable --now kea-dhcp4-server || true
+          # das AppArmor-Profil des Pakets erlaubt nur dessen eigene Pfade – für den Test im Temp-Ordner entladen
+          for p in /etc/apparmor.d/usr.sbin.kea-dhcp4 /etc/apparmor.d/usr.sbin.kea-lfc; do [ -f "$p" ] && sudo apparmor_parser -R "$p" || true; done
+          kea-dhcp4 -v; busybox | head -1
+      - name: DHCP-Rolle im Netz-Namensraum
+        run: sudo unshare -nm "$(command -v node)" tests/live/dhcp-live.js
+
   lint:
     runs-on: ubuntu-latest
     steps:

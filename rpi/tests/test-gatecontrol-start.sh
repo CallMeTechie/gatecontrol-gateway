@@ -322,6 +322,26 @@ expect "Flag verbraucht" test ! -e "$T/opt/gateway-state/ai-start"
 expect "ki angelegt" grep -q 'compose -f docker-compose.yml up -d --no-deps ki$' "$T/docker.log"
 rm -rf "$T"
 
+echo "== gatecontrol-dhcp: Dienst dhcp (DHCP-Rolle) auf Wunsch des Gateways"
+DHCPS="$ROOTFS/usr/local/sbin/gatecontrol-dhcp"
+run_dhcp() {
+  PATH="$T/bin:$PATH" GC_LIB="$ROOTFS/usr/local/lib/gatecontrol" GC_DIR="$T/opt" GC_BOOT="$T/boot" GC_RUN="$T/run" \
+    bash "$DHCPS" >"$T/out.log" 2>&1
+}
+setup
+expect "ohne Flag: nichts" run_dhcp
+expect "ohne Flag: kein docker-Aufruf" test ! -s "$T/docker.log"
+mkdir -p "$T/opt/gateway-state" "$T/opt/config"
+echo 1 >"$T/opt/gateway-state/dhcp-start"
+expect "ohne gateway.env: Exit 0" run_dhcp
+expect "ohne gateway.env: Flag verbraucht, kein docker-Aufruf" test ! -e "$T/opt/gateway-state/dhcp-start" -a ! -s "$T/docker.log"
+valid_env >"$T/opt/config/gateway.env"
+echo 1 >"$T/opt/gateway-state/dhcp-start"
+expect "Exit 0" run_dhcp
+expect "Flag verbraucht" test ! -e "$T/opt/gateway-state/dhcp-start"
+expect "dhcp angelegt" grep -q 'compose -f docker-compose.yml up -d --no-deps dhcp$' "$T/docker.log"
+rm -rf "$T"
+
 echo "== gatecontrol-wlan: USB-WLAN-Stick (udev) bzw. Funk-Sensor auf Wunsch des Gateways"
 WLAN="$ROOTFS/usr/local/sbin/gatecontrol-wlan"
 run_wlan() {

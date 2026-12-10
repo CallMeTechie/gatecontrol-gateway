@@ -47,6 +47,7 @@ mapfile -t sh_files < <(
   echo "src/cameras/kameras.sh"
   echo "$R/usr/local/sbin/gatecontrol-office"
   echo "$R/usr/local/sbin/gatecontrol-wlan"
+  echo "$R/usr/local/sbin/gatecontrol-dhcp"
   echo "src/print/office.sh"
   echo "$R/usr/local/lib/gatecontrol/common.sh"
   echo "$R/etc/update-motd.d/60-gatecontrol"
@@ -212,6 +213,20 @@ echo "$b" | jq -e '.network_mode == "host" and .cap_drop == ["ALL"] and (.cap_ad
   || die "Dienst wlanwache: nur NET_ADMIN/NET_RAW, Host-Netz, keine Geräte, nicht privilegiert, read_only, nur wlan-ctl"
 prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx wlanwache || true)"
 [ "$prof" = 0 ] || die "docker-compose.example.yml: wlanwache muss im Profil wlanwache stehen (nur mit USB-WLAN-Stick)"
+# DHCP-Rolle (docs/dhcp.md): wie im Beispiel (dort mit Profil dhcp), nur NET_RAW/NET_BIND_SERVICE, Host-Netz,
+# keine Geräte, nicht privilegiert, schreibgeschützt, no-new-privileges, nur das Volume dhcp-data
+pick='.services.dhcp | {image, entrypoint, network_mode, user, cap_drop, cap_add, security_opt, read_only, tmpfs, cpu_shares, oom_score_adj, mem_limit, pids_limit, devices, device_cgroup_rules, privileged, ports, healthcheck, volumes: [.volumes[] | {type, source, target, read_only}]}'
+a="$(cd "$CDIR" && docker compose -f example.yml --profile dhcp config --format json | jq -S "$pick")"
+b="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -S "$pick")"
+if [ "$a" = "$b" ]; then echo "ok: Dienst dhcp wie in docker-compose.example.yml"; else
+  diff <(echo "$a") <(echo "$b") || true; die "Dienst dhcp weicht von docker-compose.example.yml ab"
+fi
+echo "$b" | jq -e '.network_mode == "host" and .cap_drop == ["ALL"] and (.cap_add | sort) == ["NET_BIND_SERVICE", "NET_RAW"] and .read_only == true
+  and (.security_opt | index("no-new-privileges:true")) != null and .devices == null and .device_cgroup_rules == null
+  and .privileged == null and .ports == null and (.volumes | length) == 1 and .volumes[0].source == "dhcp-data"' >/dev/null \
+  || die "Dienst dhcp: nur NET_RAW/NET_BIND_SERVICE, Host-Netz, keine Geräte, nicht privilegiert, read_only, nur dhcp-data"
+prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx dhcp || true)"
+[ "$prof" = 0 ] || die "docker-compose.example.yml: dhcp muss im Profil dhcp stehen (standardmäßig aus)"
 # Videos umwandeln (docs/transcode.md): nur im Beispiel (amd64, Intel-Grafik), dort im Profil umwandeln –
 # ohne Netz, ohne Rechte, nicht root, nur das Render-Gerät
 u="$(cd "$CDIR" && docker compose -f example.yml --profile umwandeln config --format json | jq -S '.services.umwandeln')"
@@ -224,7 +239,7 @@ prof="$(cd "$CDIR" && docker compose -f example.yml config --services | grep -cx
 [ "$(cd "$CDIR" && docker compose -f docker-compose.yml config --services | grep -cx umwandeln || true)" = 0 ] || die "Pi-Image: kein Dienst umwandeln (nur amd64)"
 vpick='.volumes | del(.["umw-ctl"]) | with_entries(.value |= {driver_opts})'
 # ki-models gehört nur dem Dienst ki (Profil ki im Beispiel), z2m-data/otbr-data den Funk-Diensten
-a="$(cd "$CDIR" && docker compose -f example.yml --profile ki --profile kameras --profile zigbee2mqtt --profile thread --profile office --profile wlanwache config --format json | jq -S "$vpick")"
+a="$(cd "$CDIR" && docker compose -f example.yml --profile ki --profile kameras --profile zigbee2mqtt --profile thread --profile office --profile wlanwache --profile dhcp config --format json | jq -S "$vpick")"
 b="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -S "$vpick")"
 if [ "$a" = "$b" ]; then echo "ok: Volumes wie in docker-compose.example.yml"; else
   diff <(echo "$a") <(echo "$b") || true; die "Volumes weichen von docker-compose.example.yml ab"
