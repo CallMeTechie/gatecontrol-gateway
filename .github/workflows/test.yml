@@ -131,6 +131,32 @@ jobs:
             GC_FENCE_IP6TABLES=ip6tables-legacy GC_FENCE_IP6TABLES_RESTORE=ip6tables-legacy-restore \
             "$(command -v node)" tests/live/edge-fence-live.js
 
+  platform-check:
+    # Selbsttest „Was dieses Gateway kann“ (docs/platform-check.md) gegen den echten Kernel, je
+    # Backend in eigenem Netz- und Mount-Namensraum: jeder Lauf hinterlässt das Netz unverändert,
+    # auch mit einem DHCP-Dienst im Netz und bei Abbruch zu verschiedenen Zeitpunkten.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+      - run: npm ci
+        env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+      - name: nftables + iptables-legacy
+        run: |
+          sudo apt-get install -y nftables iptables iproute2
+          sudo modprobe -a nf_tables ip_tables iptable_nat nft_masq veth || true
+          nft --version; iptables --version; iptables-legacy --version
+      - name: iptables (nf_tables) mit nat-Tabelle
+        run: sudo unshare -nm "$(command -v node)" tests/live/platform-check-live.js
+      - name: iptables-legacy mit nat-Tabelle
+        run: sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/platform-check-live.js
+      - name: ohne nat-Tabelle (nf_tables und legacy)
+        run: |
+          sudo unshare -nm env GC_LIVE_NAT=absent "$(command -v node)" tests/live/platform-check-live.js
+          sudo unshare -nm env GC_LIVE_NAT=absent GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/platform-check-live.js
+
   lint:
     runs-on: ubuntu-latest
     steps:
