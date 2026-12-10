@@ -206,6 +206,8 @@ class HomeCache {
 
   async _sync() {
     if (!this.cfg.enabled || !this.store || this._paused()) return;
+    // Notleitung aktiv (src/uplink/pin.js): keine Blobs über die Ersatzleitung, später geht es weiter
+    if (require('../uplink/pin').metered()) return;
     const store = this.store;
     this.status.start();
     try {

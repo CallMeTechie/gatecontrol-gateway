@@ -460,6 +460,8 @@ class PrintService {
 
   async _pollJobs() {
     if (!this.cfg.enabled) return;
+    // Notleitung aktiv (src/uplink/pin.js): Druckaufträge warten, bis das Festnetz zurück ist
+    if (require('../uplink/pin').metered()) return;
     let list;
     try {
       const r = await this.client.jobs(this.etag);

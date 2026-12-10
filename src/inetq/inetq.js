@@ -179,7 +179,8 @@ class InetQuality {
     }
     if (this.nextSpeedtestAt !== null && now >= this.nextSpeedtestAt && !this.speedtestRunning) {
       this.nextSpeedtestAt = nextSpeedtest(this.cfg.speedtest, now, this.rand);
-      if (!this.detector.active) this._startSpeedtest('schedule');
+      // Notleitung aktiv (src/uplink/pin.js): kein Speedtest über die Ersatzleitung
+      if (!this.detector.active && !require('../uplink/pin').metered()) this._startSpeedtest('schedule');
     }
     this._persist();
     if (reportNow || (this._pending() && now - this.lastReportTryAt >= RETRY_MS)) this._reportAsync();
@@ -193,6 +194,7 @@ class InetQuality {
   requestSpeedtest() {
     if (!this.cfg.enabled) return 'disabled';
     if (this.speedtestRunning) return 'busy';
+    if (require('../uplink/pin').metered()) return 'busy';
     this._startSpeedtest('manual');
     return 'accepted';
   }

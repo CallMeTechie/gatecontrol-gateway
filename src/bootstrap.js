@@ -137,6 +137,27 @@ async function bootstrap(opts = {}) {
   // Config-Pull läuft (der Gateway-Host kann selbst auf den Filter zeigen).
   try { await featureMgr.restoreBoot(); } catch (err) { logger.warn({ err: err.message }, 'features: boot restore failed'); }
 
+  // Notleitung (docs/uplink-failover.md): Ersatz-Internet über einen LTE-/5G-Router im Heimnetz.
+  // Standardmäßig aus; der Selbsttest läuft trotzdem, damit das Portal zeigen kann, ob es hier geht.
+  const { UplinkManager } = require('./uplink/uplink');
+  const { excludeAddresses } = require('./discovery/lanInterfaces');
+  const uplinkMgr = new UplinkManager({
+    config,
+    // ohne Shell, mit Fehlertext (der Selbsttest unterscheidet daran die Gründe)
+    io: { exec: (bin, args) => new Promise((r) => execFile(bin, args, { timeout: 6000 }, (e, so, se) => r({ ok: !e, stdout: so || '', stderr: se || (e ? e.message : ''), code: e ? (e.code ?? 1) : 0 }))) },
+    reporter: require('./features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
+    stateDir: config.stateDir,
+    lan: () => {
+      const gwIp = defaultGatewayIp();
+      const s = lanSubnets(gwIp).find((x) => x.primary);
+      return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp) } : null;
+    },
+    homeRouter: defaultGatewayIp,
+    resolve: (host) => require('node:dns').promises.resolve4(host),
+    excludeAddresses,
+  });
+  uplinkMgr.runSelfTest().catch((err) => logger.warn({ err: err.message }, 'uplink: self-test failed'));
+
   // Zertifikat der VPN-Namen (docs/vpn-cert.md): nur, wenn der Server es diesem
   // Gateway weitergibt (`features.vpn_cert`); Abruf über den Tunnel.
   let vpnStatus = null; // Statusseite im VPN (unten)
@@ -175,6 +196,8 @@ async function bootstrap(opts = {}) {
   store.on('change', async ({ cfg, hash }) => {
     logger.info({ hash, httpRoutes: cfg.routes.length, l4Routes: cfg.l4_routes.length, udpRoutes: store.udpRoutes.length }, 'Applying new config');
     try { featureMgr.apply(cfg.features); } catch (err) { logger.warn({ err: err.message }, 'features: apply failed'); }
+    // Notleitung: fehlt features.uplink (älterer Server, aus), bleibt das Netz unberührt
+    try { uplinkMgr.apply(cfg.features && cfg.features.uplink); } catch (err) { logger.warn({ err: err.message }, 'uplink: apply failed'); }
     try {
       const f = cfg.features || {};
       vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
@@ -356,6 +379,12 @@ async function bootstrap(opts = {}) {
           if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('setup-page');
         }
       } catch (_e) { /* best-effort */ }
+      // Notleitung: Zustand (nie Adressen), Selbsttest mit Grund, Fähigkeit nur, wenn der Selbsttest bestanden ist
+      try {
+        health.telemetry.uplink = uplinkMgr.telemetry();
+        health.telemetry.platformCheck = { ...(health.telemetry.platformCheck || {}), ...uplinkMgr.platformCheck() };
+        if (uplinkMgr.capable() && Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('failover-uplink');
+      } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
       health.config_hash = store.currentHash || null;
@@ -363,7 +392,7 @@ async function bootstrap(opts = {}) {
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey };
+  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr };
 }
 
 module.exports = { bootstrap };

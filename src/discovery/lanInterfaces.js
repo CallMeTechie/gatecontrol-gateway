@@ -5,6 +5,15 @@ const net = require('node:net');
 
 const WG_INTERFACE = 'gatecontrol0';
 
+// Adressen, die nicht als Heimnetz zählen: die zweite Adresse der Notleitung im Netz des
+// Ersatzrouters (src/uplink, docs/uplink-failover.md) – sonst würde dieses Netz gescannt und als
+// LAN gemeldet.
+let excluded = new Set();
+function excludeAddresses(list) {
+  excluded = new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === 'string'));
+}
+function isExcluded(address) { return excluded.has(address); }
+
 // Canonical physical-LAN interface filter — the single source of truth for what
 // counts as a scannable LAN interface. Excludes loopback, WireGuard (the
 // GateControl tunnel `gatecontrol0` AND any generic `wg*`), Docker/bridge, and
@@ -55,6 +64,7 @@ function lanSubnets(defaultGwIp, ifaces = os.networkInterfaces()) {
     for (const addr of (addrs || [])) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
       if (!addr.netmask || !addr.address) continue;          // defensive: malformed entry
+      if (isExcluded(addr.address)) continue;                // Notleitung: kein LAN
       const prefix = netmaskToPrefix(addr.netmask);
       if (prefix <= 0 || prefix >= 32) continue;             // /0 and /32 aren't scannable LAN subnets
       const network = networkAddress(addr.address, addr.netmask);
@@ -104,6 +114,7 @@ function primaryLanIp(defaultGwIp, ifaces = os.networkInterfaces()) {
     for (const addr of (addrs || [])) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
       if (!addr.address || !addr.netmask) continue;
+      if (isExcluded(addr.address)) continue;                  // Notleitung: kein LAN
       if (!_isPrivateIpv4(addr.address)) continue;            // excludes public, loopback, link-local
       cands.push({ address: addr.address, network: networkAddress(addr.address, addr.netmask),
         prefix: netmaskToPrefix(addr.netmask) });
@@ -215,5 +226,5 @@ function primaryLanIp6(ifaces = os.networkInterfaces()) {
 module.exports = {
   lanSubnets, primaryLanIp, isPhysicalLan, netmaskToPrefix, networkAddress, ipInCidr,
   isPrivateIpv4: _isPrivateIpv4,
-  isUlaIpv6, lanSubnets6, primaryLanIp6,
+  isUlaIpv6, lanSubnets6, primaryLanIp6, excludeAddresses,
 };
