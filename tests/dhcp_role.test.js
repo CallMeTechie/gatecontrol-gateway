@@ -57,6 +57,8 @@ describe('feste Adresse (platform/address.js)', () => {
 
   it('Parser: ifupdown, networkd, NetworkManager, dhcpcd', () => {
     assert.equal(A.ifupdown('iface eth0 inet static\n address 198.51.100.20/24', 'eth0'), 'static');
+    assert.equal(A.ifupdown('iface eth0.10 inet dhcp\n', 'eth0.10'), 'dhcp');
+    assert.equal(A.ifupdown('iface eth0x10 inet dhcp\n', 'eth0.10'), null, 'Punkt im Namen ist kein Platzhalter');
     assert.equal(A.networkd('[Match]\nName=eth0\n[Network]\nDHCP=ipv4\n', 'eth0'), 'dhcp');
     assert.equal(A.networkd('[Match]\nName=eth0\n[Network]\nAddress=198.51.100.20/24\n', 'eth0'), 'static');
     assert.equal(A.networkd('[Match]\nName=wlan0\n[Network]\nDHCP=yes\n', 'eth0'), null);

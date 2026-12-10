@@ -56,11 +56,14 @@ function listDir(dir, list) {
 
 /** /etc/network/interfaces: `iface <if> inet dhcp|static|manual` */
 function ifupdown(text, iface) {
-  // eslint-disable-next-line security/detect-non-literal-regexp -- iface geprüft (IFACE_RE), Punkte maskiert
-  const m = new RegExp(`^\\s*iface\\s+${iface.replace(/[.]/g, '\\.')}\\s+inet\\s+(\\w+)`, 'm').exec(String(text || ''));
-  if (!m) return null;
-  if (m[1] === 'dhcp') return 'dhcp';
-  if (m[1] === 'static') return 'static';
+  // zeilenweise Wörter vergleichen – keine aus dem Namen gebaute RegExp
+  for (const line of String(text || '').split('\n')) {
+    const w = line.trim().split(/\s+/);
+    if (w[0] !== 'iface' || w[1] !== iface || w[2] !== 'inet') continue;
+    if (w[3] === 'dhcp') return 'dhcp';
+    if (w[3] === 'static') return 'static';
+    return null;
+  }
   return null;
 }
 
