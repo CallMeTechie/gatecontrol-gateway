@@ -115,6 +115,7 @@ async function main() {
       await require('./shutdownNotice').notifyGoingDown(ctx?.config);
       await ctx?.edgeLink?.stop();
       ctx?.featureMgr?.stop();
+      ctx?.uplinkMgr?.stop();
       await ctx?.vpnStatus?.stop();
       ctx?.poller?.stop();
       if (ctx?.apiServer) await new Promise(r => ctx.apiServer.close(r));
