@@ -9,7 +9,9 @@
 //
 // Aufbau: Heimnetz-Schnittstelle lan0 (veth) mit 198.51.100.20/24, Heimrouter 198.51.100.1
 // (RFC 5737). Geprüft wird, dass jeder Lauf das Netz unverändert zurücklässt – Regeln, Routen
-// aller Tabellen, Adressen, iptables (nat/filter), nft, geladene x_tables-Tabellen –, auch mit
+// aller Tabellen (IPv4; die IPv6-Link-Local-Adressen der veth kommen vom Kernel verzögert und
+// haben mit dem Selbsttest nichts zu tun), Adressen, iptables (nat/filter), nft, geladene
+// x_tables-Tabellen –, auch mit
 // einem DHCP-Dienst im Netz und bei Abbruch zu verschiedenen Zeitpunkten.
 
 const fs = require('node:fs');
@@ -56,7 +58,7 @@ const legacy = /legacy/.test(quiet('iptables', ['-V']));
 const snap = () => {
   const names = quiet('cat', ['/proc/net/ip_tables_names']);
   return [
-    names, quiet('ip', ['rule']), quiet('ip', ['route', 'show', 'table', 'all']), quiet('ip', ['-4', 'addr']),
+    names, quiet('ip', ['rule']), quiet('ip', ['-4', 'route', 'show', 'table', 'all']), quiet('ip', ['-4', 'addr']),
     !legacy || /^nat$/m.test(names) ? quiet('iptables', ['-t', 'nat', '-S']) : '(nat nicht geladen)',
     quiet('nft', ['list', 'ruleset']),
   ].join('\n----\n');
