@@ -11,7 +11,7 @@ const path = require('node:path');
 const dns = require('node:dns');
 const { execFileSync } = require('node:child_process');
 const logger = require('../logger');
-const { lanSubnets, primaryLanIp, lanSubnets6, primaryLanIp6 } = require('../discovery/lanInterfaces');
+const { lanSubnets, primaryLanIp, lanWifi, lanSubnets6, primaryLanIp6 } = require('../discovery/lanInterfaces');
 const { catalogue } = require('../discovery/categories');
 const { collectStorage } = require('./storage');
 
@@ -226,6 +226,9 @@ function collectTelemetry() {
     // private LAN address; the server then keeps lan_ip NULL and degrades
     // safely (HTTP 502 / no L4 listener instead of mis-forwarding).
     lan_ip: primaryLanIp(_gwIp),
+    // lan_ip sits on a WLAN interface (true) or a wired one (false); null without
+    // a LAN address. The portal asks a Pi with a LAN port to switch to the cable.
+    lan_wifi: lanWifi(_gwIp),
     // IPv6 home network: the unique local address (fc00::/7) and the ULA
     // subnets of the LAN — null / [] without ULA; an older server ignores both.
     lan_ip6: primaryLanIp6(),

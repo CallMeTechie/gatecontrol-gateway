@@ -453,11 +453,23 @@ scrub_secrets() {
   return 1
 }
 
+# Eingebautes WLAN aus, solange es keine Verbindung trägt (Gateway am LAN-Kabel;
+# common.sh gc_wifi_in_use / gc_onboard_wifi_off). Ein Pi, der schon per WLAN
+# läuft, und der Pi Zero 2 W (WIFI_SSID) behalten es.
+apply_onboard_wifi() {
+  local n
+  if gc_wifi_in_use; then return 0; fi
+  n="$(gc_onboard_wifi_off)"
+  if [ "${n:-0}" -gt 0 ]; then gc_log "Eingebautes WLAN aus (Gateway am LAN-Kabel)"; fi
+  STATUS_LINES+=("WLAN: eingebautes WLAN aus – das Gateway läuft am LAN-Kabel")
+}
+
 main() {
   [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen (sudo gatecontrol-settings)" >&2; exit 1; }
   install -d -m 0755 "$GC_RUN"
   rm -f "$GC_RUN/settings.status"
   if [ ! -r "$GC_SETTINGS" ]; then
+    apply_onboard_wifi || true
     gc_log "keine settings.txt auf der Boot-Partition – nichts zu tun"
     exit 0
   fi
@@ -465,6 +477,7 @@ main() {
 
   apply_timezone || true
   apply_wifi || true
+  apply_onboard_wifi || true
   apply_ssh || true
   if ! scrub_secrets; then
     fail "WIFI_PSK/SSH_AUTHORIZED_KEY konnten nicht von der SD-Karte entfernt werden – bitte am PC löschen"

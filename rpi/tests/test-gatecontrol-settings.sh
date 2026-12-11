@@ -81,6 +81,7 @@ EOF
 run_settings() {
   PATH="$T/bin:$PATH" GC_LIB="$ROOTFS/usr/local/lib/gatecontrol" GC_BOOT="$T/boot" GC_RUN="$T/run" \
     GC_ETC="$T/etc" GC_ISSUE_DIR="$T/issue" GC_VARLIB="$T/var/lib" GC_ZONEINFO="$T/zoneinfo" \
+    GC_SYS="$T/sys" GC_NM_RUN="$T/nmrun" \
     GC_PROC_CMDLINE="$T/proc-cmdline" bash "$SETTINGS" >"$T/out.log" 2>&1
 }
 
@@ -288,6 +289,74 @@ check_key "Daten beschädigt" abgelehnt "ssh-ed25519 $(echo "$ED" | cut -d' ' -f
 check_key "kein Base64" abgelehnt "ssh-ed25519 AAAA\$(touch /tmp/x)"
 check_key "DSA nicht erlaubt" abgelehnt "ssh-dss AAAAB3NzaC1kc3MAAACBAP"
 check_key "Steuerzeichen" abgelehnt "$(printf '%s\tx' "$ED")"
+
+# Eingebautes WLAN (SDIO, rfkill0), ein USB-WLAN-Stick (rfkill1, Funk-Sensor) und Bluetooth (rfkill2)
+fake_radios() {
+  local mmc="$T/sys/devices/platform/soc/fe300000.mmcnr/mmc_host/mmc1/mmc1:0001/mmc1:0001:1"
+  local usb="$T/sys/devices/platform/scb/fd500000.pcie/pci0000:00/0000:01:00.0/usb1/1-1/1-1.3/1-1.3:1.0"
+  mkdir -p "$mmc/ieee80211/phy0" "$usb/ieee80211/phy1" "$T/sys/class/rfkill/rfkill0" "$T/sys/class/rfkill/rfkill1" \
+    "$T/sys/class/rfkill/rfkill2" "$T/sys/devices/platform/soc/bt/hci0"
+  ln -s "$mmc" "$mmc/ieee80211/phy0/device"
+  ln -s "$usb" "$usb/ieee80211/phy1/device"
+  ln -s "$mmc/ieee80211/phy0" "$T/sys/class/rfkill/rfkill0/device"
+  ln -s "$usb/ieee80211/phy1" "$T/sys/class/rfkill/rfkill1/device"
+  ln -s "$T/sys/devices/platform/soc/bt/hci0" "$T/sys/class/rfkill/rfkill2/device"
+  echo wlan >"$T/sys/class/rfkill/rfkill0/type"; echo 0 >"$T/sys/class/rfkill/rfkill0/soft"
+  echo wlan >"$T/sys/class/rfkill/rfkill1/type"; echo 0 >"$T/sys/class/rfkill/rfkill1/soft"
+  echo bluetooth >"$T/sys/class/rfkill/rfkill2/type"; echo 0 >"$T/sys/class/rfkill/rfkill2/soft"
+  echo 0 >"$T/var/lib/systemd/rfkill/platform-fe300000.mmcnr:wlan"
+  echo 0 >"$T/var/lib/systemd/rfkill/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0:wlan"
+}
+SOFT() { cat "$T/sys/class/rfkill/rfkill$1/soft"; }
+
+echo "== eingebautes WLAN: aus, wenn es keine Verbindung trägt (Gateway am LAN-Kabel)"
+setup
+fake_radios
+printf 'ZIGBEE=auto\n' >"$(S)"
+expect "Exit 0" run_settings
+expect "eingebautes WLAN gesperrt" test "$(SOFT 0)" = 1
+expect "USB-WLAN-Stick (Funk-Sensor) unberührt" test "$(SOFT 1)" = 0
+expect "Bluetooth unberührt" test "$(SOFT 2)" = 0
+expect "für den nächsten Start gemerkt (systemd-rfkill)" test "$(cat "$T/var/lib/systemd/rfkill/platform-fe300000.mmcnr:wlan")" = 1
+expect "gemerkter Zustand des USB-Sticks unberührt" test "$(cat "$T/var/lib/systemd/rfkill/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0:wlan")" = 0
+expect "STATUS nennt es" has "$T/run/settings.status" "eingebautes WLAN aus"
+rm -rf "$T"
+
+echo "== eingebautes WLAN: ohne settings.txt ebenso aus"
+setup
+fake_radios
+rm -f "$(S)"
+expect "Exit 0" run_settings
+expect "eingebautes WLAN gesperrt" test "$(SOFT 0)" = 1
+rm -rf "$T"
+
+echo "== eingebautes WLAN: ein Pi, der schon per WLAN läuft, bleibt online (Bestand)"
+for kind in gatecontrol preconfigured netplan; do
+  setup
+  fake_radios
+  printf 'ZIGBEE=auto\n' >"$(S)"
+  case "$kind" in
+    gatecontrol) mkdir -p "$T/etc/NetworkManager/system-connections"
+      printf '[connection]\nid=gatecontrol-wifi\ntype=wifi\n' >"$(NMC)" ;;
+    preconfigured) mkdir -p "$T/nmrun"
+      printf '[connection]\nid=preconfigured\ntype=802-11-wireless\n' >"$T/nmrun/netplan-wlan0-x.nmconnection" ;;
+    netplan) mkdir -p "$T/etc/netplan"
+      printf 'network:\n  version: 2\n  wifis:\n    wlan0:\n      dhcp4: true\n' >"$T/etc/netplan/50-cloud-init.yaml" ;;
+  esac
+  expect "$kind: Exit 0" run_settings
+  expect "$kind: eingebautes WLAN bleibt an" test "$(SOFT 0)" = 0
+  expect "$kind: gemerkter Zustand bleibt" test "$(cat "$T/var/lib/systemd/rfkill/platform-fe300000.mmcnr:wlan")" = 0
+  rm -rf "$T"
+done
+
+echo "== eingebautes WLAN: Pi Zero 2 W mit WIFI_SSID bleibt an"
+setup
+fake_radios
+printf 'WIFI_SSID=Heim\nWIFI_PSK=geheim-123\n' >"$(S)"
+expect "Exit 0" run_settings
+expect "eingebautes WLAN nicht gesperrt" test "$(SOFT 0)" = 0
+expect "kein Eintrag aus in STATUS" not has "$T/run/settings.status" "eingebautes WLAN aus"
+rm -rf "$T"
 
 echo "== keine Shell-Auswertung von Werten"
 setup

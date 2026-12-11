@@ -7,15 +7,28 @@ Lite (64 bit, Debian 13 „trixie“)** mit Docker, dem GateControl Home Gateway
 Auto-Update und – optional, automatisch erkannt – **deCONZ/Phoscon für das
 Zigbee-Modul RaspBee II** (oder einen ConBee-USB-Stick).
 
-Ablauf in Kurzform:
+Ein Gateway läuft **am LAN-Kabel**. Ablauf in Kurzform – je nach Modell:
+
+**Pi mit LAN-Anschluss (Pi 5, 4, 3 B+)** – ohne Einrichtungsdatei:
 
 1. Image mit dem Raspberry Pi Imager auf eine microSD-Karte schreiben.
-2. `gatecontrol-setup.zip` aus GateControl auf die SD-Karte entpacken (Laufwerk `bootfs`) –
-   oder nur die `gateway.env` in den Ordner `bootfs/gatecontrol/` kopieren.
-3. Pi starten – nach einigen Minuten ist das Gateway in GateControl „online“.
+2. Pi mit LAN-Kabel starten, im Heimnetz **`http://gatecontrol.local`** öffnen
+   (sonst `http://<Adresse des Pi>:8642`) und **Serveradresse** und **Einrichtungscode**
+   aus GateControl eingeben ([Einrichtungsseite](#ohne-gatewayenv-einrichtungsseite)).
+3. Nach einigen Minuten ist das Gateway in GateControl „online“. Gerätename, Zeitzone,
+   SSH-Schlüssel und „Zigbee aus“ aus dem Assistenten kommen mit der Kopplung
+   ([Einstellungen aus GateControl](#einstellungen-aus-gatecontrol-ohne-einrichtungsdatei)).
 
-WLAN, Zeitzone und SSH-Zugang lassen sich ohne Imager-Einstellungen über
-[`settings.txt`](#settingstxt-wlan-zeitzone-ssh) festlegen.
+**Pi Zero 2 W (WLAN)** – er hat keinen LAN-Anschluss:
+
+1. Image schreiben.
+2. `gatecontrol-setup.zip` aus GateControl (mit WLAN-Name und -Passwort) direkt auf die
+   SD-Karte entpacken (Laufwerk `bootfs`).
+3. Pi starten. Mit einem USB-LAN-Adapter geht auch der Weg ohne Datei.
+
+Das **eingebaute WLAN** ist aus, solange es keine Verbindung trägt
+([Eingebautes WLAN](#eingebautes-wlan)). Zeitzone und SSH-Zugang lassen sich außerdem
+über [`settings.txt`](#settingstxt-wlan-zeitzone-ssh) festlegen.
 
 Manuelle Installation auf einem vorhandenen Raspberry Pi OS: siehe
 [Linux / Docker](linux-docker.md) und die [Tipps am Ende dieser Seite](#tipps-für-eigene-installationen).
@@ -28,7 +41,7 @@ Manuelle Installation auf einem vorhandenen Raspberry Pi OS: siehe
 |---|---|
 | Modell | Raspberry Pi 3 B+, 4, 5, Zero 2 W (64-bit-fähig). Pi 1/2/Zero (32 bit) werden nicht unterstützt. |
 | Speicher | gute **A1/A2-microSD-Karte** („Application Performance Class“, 16 GB oder mehr). Alternativ USB-SSD (siehe unten). |
-| Netzwerk | LAN-Kabel empfohlen; WLAN geht (`settings.txt` oder Imager). Das Gateway muss im selben L2-Netz wie die Zielgeräte hängen (Wake-on-LAN). |
+| Netzwerk | **LAN-Kabel.** Nur der Pi Zero 2 W (kein LAN-Anschluss) läuft per WLAN – oder mit einem USB-LAN-Adapter (RTL8152/RTL8153, AX88179 u. a.; die Treiber `r8152`, `ax88179_178a`, `asix`, `cdc_ether` bringt der Raspberry-Pi-Kernel mit, NetworkManager holt die Adresse per DHCP). Das Gateway muss im selben L2-Netz wie die Zielgeräte hängen (Wake-on-LAN). |
 | Zigbee | RaspBee II auf der GPIO-Leiste oder ConBee II/III am USB – optional. |
 
 ### Raspberry Pi 3 B+ (1 GB RAM)
@@ -108,8 +121,8 @@ Zeitzone und Hostname** einstellen. Für eine einfach ausgewählte Image-Datei
 Imager → Betriebssystem → **Eigenes Image** → die `.img.xz` auswählen (oder ein
 anderes Schreibprogramm). Dann gibt es **keine** Imager-Einstellungen:
 
-- Das Gateway läuft trotzdem – per LAN-Kabel, oder per WLAN über `WIFI_SSID`/`WIFI_PSK`
-  in [`settings.txt`](#settingstxt-wlan-zeitzone-ssh).
+- Das Gateway läuft trotzdem – per LAN-Kabel (Pi Zero 2 W: per WLAN über
+  `WIFI_SSID`/`WIFI_PSK` in [`settings.txt`](#settingstxt-wlan-zeitzone-ssh)).
 - **SSH ist aus**, es gibt **kein Standard-Passwort**. SSH-Zugang mit Schlüssel:
   `SSH_AUTHORIZED_KEY` in `settings.txt` (Benutzer `gcadmin`). Ein Benutzer mit Passwort
   wird sonst beim ersten Start am angeschlossenen Bildschirm mit Tastatur angelegt.
@@ -118,7 +131,11 @@ anderes Schreibprogramm). Dann gibt es **keine** Imager-Einstellungen:
 
 ---
 
-## 2. Einrichtungsdateien auf die SD-Karte
+## 2. Einrichtungsdateien auf die SD-Karte (Pi Zero 2 W, von Hand)
+
+Ein Pi mit LAN-Anschluss braucht keine Datei: Er verbindet sich über die
+[Einrichtungsseite](#ohne-gatewayenv-einrichtungsseite). Die Datei ist der Weg für den
+Pi Zero 2 W (WLAN) und für die Einrichtung von Hand.
 
 1. Die SD-Karte nach dem Schreiben am PC (neu) einstecken. Es erscheint das Laufwerk
    **`bootfs`** mit dem Ordner **`gatecontrol`**.
@@ -133,15 +150,25 @@ anderes Schreibprogramm). Dann gibt es **keine** Imager-Einstellungen:
    **`bootfs/gatecontrol/`** kopieren. Der Name darf `gateway-<id>.env` bleiben oder
    `gateway.env` heißen. (Direkt nach `bootfs/` geht auch.) Optional
    `bootfs/gatecontrol/settings.txt` anpassen (siehe nächster Abschnitt).
-4. Karte auswerfen, in den Pi stecken, LAN-Kabel (oder WLAN eingetragen), Strom.
+4. Karte auswerfen, in den Pi stecken, Strom (Pi mit LAN-Anschluss: LAN-Kabel).
+
+**Häufigster Fehler:** die ZIP in einen Unterordner entpackt (etwa
+`bootfs/gatecontrol-setup/gatecontrol/gateway.env`). Dann findet der Pi nichts und zeigt
+die Einrichtungsseite. Richtig ist `bootfs/gatecontrol/gateway.env` (oder direkt
+`bootfs/gateway.env`).
+
+**Datei und Code:** Jede neue `gateway.env` und jedes Einlösen eines Einrichtungscodes
+erzeugt neue Zugangsschlüssel. Ein Code macht also eine vorher heruntergeladene Datei
+ungültig; liegt sie danach noch auf der Karte, übernimmt der Pi beim nächsten Start den
+alten Schlüssel. Das Herunterladen einer Datei lässt einen offenen Code gültig.
 
 `gateway.env`, WLAN-Passwort und SSH-Schlüssel werden beim Start übernommen und sofort
 von der SD-Karte gelöscht; bis dahin die Karte nicht herumliegen lassen.
 
 ### Ohne `gateway.env`: Einrichtungsseite
 
-Startet der Pi ohne `gateway.env` (z. B. nur mit `settings.txt` für das WLAN oder
-ganz ohne Dateien am LAN-Kabel), startet nur der Dienst `gateway` und zeigt seine
+Der Standardweg für einen Pi mit LAN-Anschluss. Startet der Pi ohne `gateway.env`
+(ganz ohne Dateien am LAN-Kabel, oder die Datei lag an der falschen Stelle), startet nur der Dienst `gateway` und zeigt seine
 [Einrichtungsseite](../setup-page.md): im Browser im Heimnetz
 **`http://gatecontrol.local`** öffnen (bzw. `http://<ip-des-pi>` oder Port 8642) und
 **Serveradresse** und **Einrichtungscode** aus GateControl eingeben
@@ -177,12 +204,56 @@ werden in **`bootfs/gatecontrol/STATUS.txt`** und im Journal benannt (Status
 „EINSTELLUNGEN MIT FEHLERN“); alles andere wird trotzdem übernommen, das Gateway startet.
 Werte werden nie als Shell-Code ausgewertet.
 
+### Einstellungen aus GateControl (ohne Einrichtungsdatei)
+
+Was der Gateway-Assistent in Schritt 2 für einen Pi mit LAN-Anschluss wählt, speichert
+GateControl und schreibt es in die `gateway.env`, die der Pi beim Einlösen des Codes
+bekommt:
+
+| Zeile der `gateway.env` | wird zu | Hinweis |
+|---|---|---|
+| `GC_HOSTNAME` | Hostname | wie bisher, nur ein eigener Name |
+| `GC_PI_TIMEZONE` | `TIMEZONE` | |
+| `GC_PI_ZIGBEE` | `ZIGBEE` | nur `off`; GateControl › Funk hat weiter Vorrang |
+| `GC_PI_SSH_AUTHORIZED_KEY` | `SSH_AUTHORIZED_KEY` | Typ und Schlüssel, ohne Kommentar |
+
+`gatecontrol-start` hängt sie an `bootfs/gatecontrol/settings.txt` an (Kommentar
+„Aus GateControl …“) und ruft `gatecontrol-settings` und `gatecontrol-hwdetect` auf – sie
+werden also genauso geprüft, in `STATUS.txt` gemeldet und (der SSH-Schlüssel) danach von
+der Karte gelöscht wie von Hand eingetragene Werte. Ein Eintrag, den `settings.txt` schon
+hat, bleibt (`ZIGBEE=auto` der Vorlage gilt als nicht gesetzt). Jeder Wert wird nur
+einmal übernommen (Prüfsumme in `/var/lib/gatecontrol/env-settings.sha256`). Ältere
+Images kennen nur `GC_HOSTNAME`.
+
+### Eingebautes WLAN
+
+Ein Gateway läuft am LAN-Kabel. Das eingebaute WLAN (der SDIO-Chip auf der Platine) ist
+deshalb **aus, solange es keine Verbindung trägt**: `gatecontrol-settings` (früh im
+Boot) und `gatecontrol-start` sperren es per rfkill (soft) und merken das für
+`systemd-rfkill`. Bewusst kein `dtoverlay=disable-wifi`: Das bräuchte einen Neustart
+und eine Änderung an `config.txt`, und ein späteres WLAN ließe sich nicht ohne Weiteres
+wieder einschalten.
+
+- **Nur das eingebaute WLAN:** Gesperrt wird jedes WLAN-Gerät, das nicht am USB hängt.
+  USB-WLAN-Sticks (Funk-Sensor des [WLAN-Wächters](../wlanguard.md)) und Bluetooth
+  (eigenes rfkill-Gerät, Anwesenheit und Funk) bleiben unberührt.
+- **Bleibt an**, wenn das WLAN eine Verbindung trägt oder tragen soll: `WIFI_SSID` in
+  `settings.txt` (Pi Zero 2 W), eine WLAN-Verbindung des NetworkManagers
+  (`gatecontrol-wifi`, „preconfigured“ aus dem Imager) oder WLAN in netplan
+  (cloud-init). Ein Pi, der heute per WLAN läuft, bleibt so nach einem Update online.
+- **Bestand:** Meldet ein Pi mit LAN-Anschluss, dass er das Heimnetz über WLAN erreicht
+  (Telemetrie `lan_wifi`), zeigt GateControl „WLAN-Betrieb wird nicht mehr unterstützt –
+  bitte auf LAN umstellen“. Beim Pi Zero 2 W ist WLAN normal.
+
 **Geheimnisse:** `WIFI_PSK` und `SSH_AUTHORIZED_KEY` werden nach dem Übernehmen aus
 `settings.txt` auf der SD-Karte entfernt (die Zeile wird durch einen Hinweis-Kommentar
 ersetzt, alles andere bleibt, damit `HOSTNAME`, `ZIGBEE` usw. weiter gelten). Auf dem Pi
 liegt das WLAN-Passwort nur in der NetworkManager-Verbindung (`0600`, root).
 
-### WLAN
+### WLAN (Pi Zero 2 W; bei anderen Modellen nur Bestand)
+
+WLAN ist der Weg des Pi Zero 2 W. Ein Pi mit LAN-Anschluss wird nicht mehr per WLAN
+eingerichtet; ein bestehendes WLAN läuft weiter (siehe [Eingebautes WLAN](#eingebautes-wlan)).
 
 - `gatecontrol-settings` legt die NetworkManager-Verbindung **`gatecontrol-wifi`** an
   (`/etc/NetworkManager/system-connections/gatecontrol-wifi.nmconnection`, `0600` root) und
@@ -239,7 +310,7 @@ Beim Start laufen drei Dienste:
 
 | Dienst | Aufgabe |
 |---|---|
-| `gatecontrol-settings` | früh, vor NetworkManager: `settings.txt` – Zeitzone, WLAN, SSH; Passwort/Schlüssel von der Karte entfernen |
+| `gatecontrol-settings` | früh, vor NetworkManager: `settings.txt` – Zeitzone, WLAN, SSH; eingebautes WLAN aus, wenn es keine Verbindung trägt; Passwort/Schlüssel von der Karte entfernen |
 | `gatecontrol-hwdetect` | vor Docker: Funkmodule erkennen (RaspBee II/ConBee), Hardware-Profil schreiben |
 | `gatecontrol-gateway` | `gateway.env` übernehmen, Hostname setzen, Docker-Images laden, Stack starten |
 
@@ -250,7 +321,8 @@ Ablauf (bei jedem weiteren Start genauso, nur ohne Download):
 2. Die `gateway.env` wird geprüft, nach `/opt/gatecontrol-gateway/config/gateway.env`
    übernommen (Rechte `0600`, root) und **von der FAT-Partition gelöscht** – ältere
    Kopien ebenso.
-3. Hostname: `HOSTNAME` aus `settings.txt` → `GC_HOSTNAME` aus der env → ein im
+3. Einstellungen aus GateControl (`GC_PI_*` der env, siehe oben) nach `settings.txt`.
+   Hostname: `HOSTNAME` aus `settings.txt` → `GC_HOSTNAME` aus der env → ein im
    Imager gesetzter Name bleibt → sonst `gc-<Name des Gateways>` (z. B. `gc-keller-pi`).
 4. `ghcr.io/callmetechie/gatecontrol-gateway:latest` wird geladen und gestartet (auf
    einem 3 B+ dauert der erste Download einige Minuten). Ohne Netz versucht der

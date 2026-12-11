@@ -47,6 +47,54 @@ gc_setting_raw() {
   return "$rc"
 }
 
+# ─── Eingebautes WLAN des Pi ───────────────────────────────────────────────
+# Ein Gateway läuft am LAN-Kabel; nur der Pi Zero 2 W (kein LAN-Anschluss)
+# verbindet sich per WLAN. Das eingebaute WLAN (SDIO-Chip) bleibt deshalb aus,
+# solange es keine Verbindung trägt. USB-WLAN-Sticks (Funk-Sensor des
+# WLAN-Wächters) und Bluetooth (eigenes rfkill-Gerät) bleiben unberührt.
+# Überschreibbar nur für die Tests (rpi/tests/)
+GC_SYS="${GC_SYS:-/sys}"
+GC_NM_RUN="${GC_NM_RUN:-/run/NetworkManager/system-connections}"
+
+# gc_wifi_in_use — 0, wenn das WLAN eine Verbindung trägt oder tragen soll:
+# WIFI_SSID in settings.txt (Pi Zero 2 W, auch Bestand), eine WLAN-Verbindung
+# des NetworkManagers (gatecontrol-wifi, aus dem Imager „preconfigured“) oder
+# WLAN in netplan (cloud-init). Ein Pi, der heute per WLAN läuft, bleibt so online.
+gc_wifi_in_use() {
+  local f
+  [ -n "$(gc_setting WIFI_SSID)" ] && return 0
+  for f in "$GC_ETC"/NetworkManager/system-connections/* "$GC_NM_RUN"/*; do
+    [ -f "$f" ] && grep -qsE '^type=(wifi|802-11-wireless)$' "$f" && return 0
+  done
+  for f in "$GC_ETC"/netplan/*.yaml; do
+    [ -f "$f" ] && grep -qsE '^[[:space:]]*wifis:' "$f" && return 0
+  done
+  return 1
+}
+
+# gc_onboard_wifi_off — sperrt (rfkill, soft) jedes WLAN-Gerät, das nicht am USB
+# hängt, und merkt das für den nächsten Start (systemd-rfkill). Kein Neustart,
+# keine Änderung an config.txt: Kommt später eine WLAN-Verbindung dazu,
+# entsperrt gatecontrol-settings (apply_country) wieder. Ausgabe: Anzahl gesperrter Geräte.
+gc_onboard_wifi_off() {
+  local r dev n=0 f
+  for r in "$GC_SYS"/class/rfkill/rfkill*; do
+    [ -d "$r" ] || continue
+    [ "$(cat "$r/type" 2>/dev/null)" = wlan ] || continue
+    dev="$(readlink -f "$r/device/device" 2>/dev/null)"   # rfkillN → phyN → Busgerät
+    [ -n "$dev" ] || continue
+    case "$dev" in */usb[0-9]* | */usb/*) continue ;; esac
+    if [ "$(cat "$r/soft" 2>/dev/null)" != 1 ]; then echo 1 >"$r/soft" 2>/dev/null || continue; fi
+    n=$((n + 1))
+  done
+  for f in "${GC_VARLIB:-/var/lib}"/systemd/rfkill/*:wlan; do
+    [ -e "$f" ] || continue
+    case "$(basename "$f")" in *usb*) continue ;; esac
+    [ "$(cat "$f" 2>/dev/null)" = 1 ] || echo 1 >"$f" 2>/dev/null || true
+  done
+  printf '%s' "$n"
+}
+
 # gc_env_value FILE KEY — Wert einer KEY=VALUE-Zeile (erste Fundstelle).
 gc_env_value() {
   sed -n "s/^${2}=//p" "$1" 2>/dev/null | head -n1 | tr -d '\r'

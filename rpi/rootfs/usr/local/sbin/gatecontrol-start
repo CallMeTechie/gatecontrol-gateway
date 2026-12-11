@@ -16,7 +16,12 @@
 #     „gatecontrol“, solange kein anderer Name gesetzt ist. Hinweis in Journal,
 #     Konsole, Login und STATUS.txt. Hat die Seite die gateway.env geschrieben,
 #     startet gatecontrol-setup.path dieses Skript erneut (übrige Dienste).
-#  3. Hostname setzen (settings.txt HOSTNAME → GC_HOSTNAME in der env →
+#  3. Einstellungen aus der gateway.env übernehmen (Pi mit LAN-Anschluss, über
+#     Serveradresse und Einrichtungscode ohne Einrichtungsdatei eingerichtet:
+#     GC_PI_TIMEZONE, GC_PI_ZIGBEE, GC_PI_SSH_AUTHORIZED_KEY aus dem
+#     Gateway-Assistenten → settings.txt, dann gatecontrol-settings und
+#     gatecontrol-hwdetect; settings.txt hat Vorrang).
+#     Hostname setzen (settings.txt HOSTNAME → GC_HOSTNAME in der env →
 #     Name aus dem Raspberry Pi Imager bleibt → gc-<Peer-Name>).
 #  4. Dienste wählen: gateway, edge + mqtt (settings.txt EDGE=on|off, Standard on),
 #     deconz, wenn Zigbee in GateControl eingeschaltet ist (gateway-state/radio.json,
@@ -39,6 +44,10 @@ set -euo pipefail
 
 CONFIG_DIR="$GC_DIR/config"
 ENV_FILE="$CONFIG_DIR/gateway.env"
+# Überschreibbar nur für die Tests (rpi/tests/)
+GC_SBIN="${GC_SBIN:-/usr/local/sbin}"
+GC_STATE="${GC_STATE:-/var/lib/gatecontrol}"
+ENV_SETTINGS_STATE="$GC_STATE/env-settings.sha256"
 ROLLBACK="$GC_DIR/docker-compose.rollback.yml"
 
 # Alle gateway*.env auf der Boot-Partition, neueste zuerst.
@@ -165,6 +174,51 @@ write_compose_env() {
   ZIGBEE_TYPE="$type"
 }
 
+# Einstellungen aus dem Gateway-Assistenten, die mit der Kopplung kommen (die
+# gateway.env der Einrichtungsseite bzw. jede neue env des Servers):
+#   GC_PI_TIMEZONE → TIMEZONE, GC_PI_ZIGBEE → ZIGBEE, GC_PI_SSH_AUTHORIZED_KEY
+#   → SSH_AUTHORIZED_KEY in settings.txt — dort wertet sie gatecontrol-settings
+#   bzw. gatecontrol-hwdetect aus wie von Hand eingetragene Werte (Prüfung,
+#   STATUS.txt; der SSH-Schlüssel wird danach von der Karte gelöscht).
+# Ein Eintrag, den settings.txt schon hat, bleibt (ZIGBEE=auto der
+# Vorlage zählt als „nicht gesetzt“). Jeder Wert nur einmal (Prüfsumme je
+# Zeile), damit ein gelöschter SSH-Schlüssel nicht bei jedem Start zurückkommt.
+# Rückgabe 0 = settings.txt ergänzt.
+merge_env_settings() {
+  local p key var val cur lines="" sum sums=
+  [ -s "$ENV_FILE" ] || return 1
+  for p in TIMEZONE:GC_PI_TIMEZONE ZIGBEE:GC_PI_ZIGBEE SSH_AUTHORIZED_KEY:GC_PI_SSH_AUTHORIZED_KEY; do
+    key="${p%%:*}"; var="${p##*:}"
+    val="$(gc_env_value "$ENV_FILE" "$var")"
+    [ -n "$val" ] || continue
+    case "$key" in
+      TIMEZONE) [[ "$val" =~ ^[A-Za-z0-9/_+-]{1,64}$ ]] || { gc_log "$var ungültig – ignoriert"; continue; } ;;
+      ZIGBEE) [[ "$val" =~ ^(auto|on|off)$ ]] || { gc_log "$var ungültig – ignoriert"; continue; } ;;
+      SSH_AUTHORIZED_KEY)
+        [ "${#val}" -le 16384 ] && [[ "$val" =~ ^[a-z0-9-]+\ [A-Za-z0-9+/]+={0,3}$ ]] \
+          || { gc_log "$var ungültig – ignoriert"; continue; } ;;
+    esac
+    if cur="$(gc_setting_raw "$key")"; then
+      cur="$(printf '%s' "$cur" | tr -d '[:space:]')"
+      if [ -n "$cur" ] && ! { [ "$key" = ZIGBEE ] && [ "$cur" = auto ]; }; then continue; fi
+    fi
+    sum="$(printf '%s=%s' "$key" "$val" | sha256sum | cut -d' ' -f1)"
+    grep -qx "$sum" "$ENV_SETTINGS_STATE" 2>/dev/null && continue
+    lines+="$key=$val"$'\n'
+    sums+="$sum"$'\n'
+  done
+  [ -n "$lines" ] || return 1
+  install -d -m 0755 "$GC_BOOT_DIR" || return 1
+  {
+    if [ -s "$GC_SETTINGS" ] && [ -n "$(tail -c1 "$GC_SETTINGS")" ]; then echo; fi
+    echo "# Aus GateControl (Gateway-Assistent), mit der Kopplung übernommen"
+    printf '%s' "$lines"
+  } >>"$GC_SETTINGS" || return 1
+  install -d -m 0700 "$GC_STATE" && printf '%s' "$sums" >>"$ENV_SETTINGS_STATE"
+  gc_log "Einstellungen aus GateControl übernommen: $(printf '%s' "$lines" | cut -d= -f1 | paste -sd' ' -)"
+  return 0
+}
+
 # Einrichtungsseite: ohne eigenen Namen ist der Pi unter gatecontrol.local erreichbar.
 setup_hostname() {
   local cur
@@ -234,6 +288,9 @@ main() {
   # Flag der Einrichtungsseite (gatecontrol-setup.path) zuerst verbrauchen:
   # das Gateway legt es nach jedem Verbinden neu an.
   rm -f -- "$GC_DIR/gateway-state/setup-done"
+  # Eingebautes WLAN aus, solange es keine Verbindung trägt (gatecontrol-settings
+  # läuft früh, der WLAN-Chip kann später erscheinen; common.sh)
+  if ! gc_wifi_in_use; then gc_onboard_wifi_off >/dev/null || true; fi
 
   local imported=0 rc=0
   import_env || rc=$?
@@ -255,6 +312,11 @@ main() {
     exit 0
   fi
 
+  # Einstellungen aus der Kopplung (Zeitzone vor write_compose_env: TZ der Container)
+  if merge_env_settings; then
+    "$GC_SBIN/gatecontrol-settings" || gc_log "Hinweis: gatecontrol-settings meldete einen Fehler (STATUS.txt)"
+    "$GC_SBIN/gatecontrol-hwdetect" || true
+  fi
   apply_hostname
   write_compose_env
 
