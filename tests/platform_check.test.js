@@ -555,7 +555,8 @@ describe('platform helpers', () => {
 
   it('parseSkip', () => {
     assert.deepEqual([...parseSkip('vip, dhcp-servers')].sort(), ['dhcpServers', 'vip']);
-    assert.equal(parseSkip('all').size, 5);
+    assert.equal(parseSkip('all').size, 6);
+    assert.deepEqual([...parseSkip('dhcp-ha')], ['dhcpHa']);
     assert.equal(parseSkip('').size, 0);
   });
 });
@@ -581,7 +582,7 @@ function manager(o = {}) {
   const f = fakeSys(o.sys || {});
   let uplinkRuns = 0;
   const uplink = { runSelfTest: async () => { uplinkRuns += 1; }, platformCheck: () => ({ failoverUplink: { ok: true, reason: null, counter: 'iptables' } }) };
-  const pc = new PlatformCheck({ io: { exec: net.exec }, uplink, lan: () => LAN, homeRouter: () => HOME_ROUTER, sys: f.sys, skip: o.skip || new Set(), timeoutMs: o.timeoutMs || 5000, informWaitMs: o.informWaitMs || 150, addressRecheckMs: 10 });
+  const pc = new PlatformCheck({ io: { exec: net.exec }, uplink, lan: () => LAN, homeRouter: () => HOME_ROUTER, sys: f.sys, skip: o.skip || new Set(), timeoutMs: o.timeoutMs || 5000, informWaitMs: o.informWaitMs || 150, addressRecheckMs: 10, hooksDir: () => null });
   return { pc, net, f, uplinkRuns: () => uplinkRuns };
 }
 

@@ -7,7 +7,8 @@
 // Austausch über das Volume /gc-dhcp (überlebt Neustarts, so startet die Adressvergabe nach einem
 // Stromausfall auch ohne Gateway und Server wieder):
 //
-//   want.json        vom Gateway: { v: 1, gen, mode: 'off'|'prepare'|'on', net: { iface, lanIp, cidr, mac, bcast, router } }
+//   want.json        vom Gateway: { v: 1, gen, mode: 'off'|'prepare'|'on', net: { iface, lanIp, cidr, mac, bcast, router },
+//                    ha?: { role, name, port, pending, key, peers: [{ name, ip, role }] } }   (Schritt 4, ha.js)
 //   kea-dhcp4.json   vom Gateway: die Konfiguration für Kea (src/dhcp/config.js buildKea)
 //   state.json       von hier, alle 5 s: { v, at, mode, gen, state, reason, since, foreign, kea, events: [...] }
 //   leases.json      von hier: { at, gen, startedAt, active, sinceStart, list: [...] }
@@ -21,6 +22,13 @@
 // Antwortet einer, startet Kea nicht: beim ersten Mal (Umstellung, der Heimrouter vergibt noch)
 // „waiting_foreign“, danach „blocked_foreign“ (Alarm). Läuft Kea, prüft der Wächter alle 30 Min.;
 // ein fremder Server ist dann ein Alarm, Kea läuft weiter.
+//
+// Ausfallschutz (Schritt 4, ha.js): Antworten der Partner zählen nicht als fremd – beim Start nur die des
+// aktiven Partners (primary ↔ standby; ein backup antwortet nie). Läuft Kea mit dem HA-Hook, fragt der Dienst
+// alle 5 s den HA-Zustand über den lokalen Steuer-Socket ab (Ereignis ha_state bei jedem Wechsel) und schickt
+// alle 30 s einen Herzschlag an den Partner (erreichbar? Uhrzeit?). Eine neue HA-Form (Rolle, Partner,
+// Zertifikate) startet Kea neu – die Lease-Datei bleibt. Im Zustand partner-down prüft der Wächter jede Minute,
+// ob der Partner trotzdem antwortet (beide vergeben Adressen: Ereignis ha_split).
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -28,6 +36,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const guard = require('./guard');
+const HA = require('./ha');
 const { readLeases } = require('./leases');
 const realSys = require('../platform/sys');
 
@@ -43,6 +52,11 @@ const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,15}$/;
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const MAC = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 const MODES = ['off', 'prepare', 'on'];
+const HA_STATUS_MS = 5000;
+const HA_BEAT_MS = 30_000;
+const HA_SPLIT_WATCH_MS = 60_000;
+const HA_CLOCK_WARN_S = 30;   // Kea warnt ab 30 s und beendet die HA ab 60 s
+const HA_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 function readJson(file, max = 2 * 1024 * 1024) {
   try {
@@ -83,7 +97,22 @@ function parseWant(w) {
     bcast: IPV4.test(n.bcast || '') ? n.bcast : null,
     router: IPV4.test(n.router || '') ? n.router : null,
   };
-  return { mode: w.mode, gen: Number.isSafeInteger(w.gen) ? w.gen : 0, net };
+  return { mode: w.mode, gen: Number.isSafeInteger(w.gen) ? w.gen : 0, net, ha: parseWantHa(w.ha) };
+}
+
+/** want.ha → { role, name, port, pending, key, peers } | null */
+function parseWantHa(h) {
+  if (!h || typeof h !== 'object' || !HA.ROLES.includes(h.role) || !HA_NAME.test(h.name || '')) return null;
+  const peers = (Array.isArray(h.peers) ? h.peers : []).slice(0, 3)
+    .filter((p) => p && HA_NAME.test(p.name || '') && IPV4.test(p.ip || '') && HA.ROLES.includes(p.role))
+    .map((p) => ({ name: p.name, ip: p.ip, role: p.role }));
+  if (!peers.some((p) => p.name === h.name)) return null;
+  return {
+    role: h.role, name: h.name, peers,
+    port: Number.isInteger(h.port) && h.port >= 1024 && h.port <= 65535 ? h.port : HA.PORT_DEFAULT,
+    pending: h.pending === true,
+    key: typeof h.key === 'string' && /^[a-z0-9]{1,16}$/.test(h.key) ? h.key : 'plain',
+  };
 }
 
 class DhcpSupervisor {
@@ -92,8 +121,13 @@ class DhcpSupervisor {
    * spawnKea(bin, args, opts) / checkConfig(file) → Promise<{ ok, detail }> / guardCheck(opts) – für Tests ersetzbar
    */
   constructor({ dir = '/gc-dhcp', keaBin = 'kea-dhcp4', runDir = '/run/kea', sys = realSys, now = Date.now, ifaces = () => os.networkInterfaces(),
-    spawnKea = null, checkConfig = null, guardCheck = null, log = () => {}, passOutput = false, watchMs = WATCH_MS, recheckMs = RECHECK_MS, startGraceMs = START_GRACE_MS, tickMs = TICK_MS, bootId = null } = {}) {
-    Object.assign(this, { dir, keaBin, runDir, sys, now, ifaces, log, passOutput, watchMs, recheckMs, startGraceMs, tickMs });
+    spawnKea = null, checkConfig = null, guardCheck = null, log = () => {}, passOutput = false, watchMs = WATCH_MS, recheckMs = RECHECK_MS, startGraceMs = START_GRACE_MS, tickMs = TICK_MS, bootId = null,
+    haStatus = null, haHeartbeat = null, hooksDir = null, haStatusMs = HA_STATUS_MS, haBeatMs = HA_BEAT_MS, splitWatchMs = HA_SPLIT_WATCH_MS } = {}) {
+    Object.assign(this, { dir, keaBin, runDir, sys, now, ifaces, log, passOutput, watchMs, recheckMs, startGraceMs, tickMs, haStatusMs, haBeatMs, splitWatchMs });
+    // Ausfallschutz: Zustand über den Steuer-Socket, Herzschlag an den Partner (für Tests ersetzbar)
+    this.haStatus = haStatus || ((sock) => HA.status(sock));
+    this.haHeartbeat = haHeartbeat || ((peer, tls) => HA.heartbeat(peer, tls));
+    this.hooksDir = hooksDir || (() => { if (this._hooks === undefined) this._hooks = HA.findHooksDir(); return this._hooks; });
     this.spawnKea = spawnKea || ((bin, args, opts) => spawn(bin, args, opts));
     this.checkConfig = checkConfig || ((file) => this._checkConfig(file));
     this.guardCheck = guardCheck || ((o) => guard.check({ udpSocket: () => sys.udpSocket(), portBound: (p) => sys.udpPortBound(p), ...o }));
@@ -122,6 +156,12 @@ class DhcpSupervisor {
     this.timer = null;
     this.busy = false;
     this.stopped = false;
+    this.want = null;
+    this.ha = this._haReset();
+  }
+
+  _haReset() {
+    return { state: null, since: null, status: null, statusAt: 0, beat: null, beatAt: 0, syncAt: null, split: false, trouble: null, peersSeen: [], splitCheckAt: 0 };
   }
 
   // ─── Hilfen ─────────────────────────────────────────────────────────
@@ -148,8 +188,29 @@ class DhcpSupervisor {
   }
 
   _keaEnv() {
-    return { PATH: process.env.PATH || '/usr/sbin:/usr/bin:/sbin:/bin', KEA_DHCP_DATA_DIR: this.leaseDir, KEA_PIDFILE_DIR: this.runDir, KEA_LOCKFILE_DIR: 'none', TZ: process.env.TZ || 'Etc/UTC' };
+    const env = { PATH: process.env.PATH || '/usr/sbin:/usr/bin:/sbin:/bin', KEA_DHCP_DATA_DIR: this.leaseDir, KEA_PIDFILE_DIR: this.runDir, KEA_LOCKFILE_DIR: 'none', TZ: process.env.TZ || 'Etc/UTC' };
+    const sock = this._socketPath();
+    if (sock) env.KEA_CONTROL_SOCKET_DIR = path.dirname(sock);
+    return env;
   }
+
+  /** Steuer-Socket aus der Kea-Konfiguration (nur mit dem HA-Hook gesetzt) – null ohne. */
+  _socketPath() {
+    const c = readJson(this.keaFile);
+    const cs = c && c.Dhcp4 && c.Dhcp4['control-socket'];
+    const p = cs && typeof cs['socket-name'] === 'string' ? cs['socket-name'] : null;
+    return p && p.startsWith('/') && p.length < 100 ? p : null;
+  }
+
+  /** Kea 2.6.3+ verlangt für den Socket einen Ordner mit Rechten höchstens 750. */
+  _prepareSocketDir() {
+    const sock = this._socketPath();
+    if (!sock) return;
+    const d = path.dirname(sock);
+    try { fs.mkdirSync(d, { recursive: true, mode: 0o750 }); fs.chmodSync(d, 0o750); } catch (_e) { /* Kea meldet es selbst */ }
+  }
+
+  _haActive() { return !!(this.want && this.want.ha && !this.want.ha.pending && this.proc && !this.proc.exited); }
 
   _keaVersion() {
     if (this.keaVersion !== null) return;
@@ -171,8 +232,9 @@ class DhcpSupervisor {
   _startKea(gen) {
     try { fs.mkdirSync(this.leaseDir, { recursive: true, mode: 0o700 }); } catch (_e) { /* da */ }
     try { fs.mkdirSync(this.runDir, { recursive: true, mode: 0o700 }); } catch (_e) { /* tmpfs */ }
+    this._prepareSocketDir();
     const child = this.spawnKea(this.keaBin, ['-c', this.keaFile], { env: this._keaEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
-    const p = { child, gen, startedAt: this.now(), exited: null, out: '' };
+    const p = { child, gen, haKey: this.want && this.want.ha ? this.want.ha.key : 'plain', startedAt: this.now(), exited: null, out: '' };
     // Ausgabe von Kea: ins Protokoll des Containers und die letzten 8 KB für die Fehlerkennung
     const keep = (b) => { p.out = (p.out + String(b)).slice(-8192); if (this.passOutput) { try { process.stdout.write(b); } catch (_e) { /* zu */ } } };
     if (child.stdout) child.stdout.on('data', keep);
@@ -196,6 +258,7 @@ class DhcpSupervisor {
       if (!p.exited) { try { p.child.kill('SIGKILL'); } catch (_e) { /* weg */ } }
     }
     this.proc = null;
+    this.ha = this._haReset();
     this._event('stopped', { why, gen: p.gen });
     this.log('info', { why }, 'dhcp: kea stopped');
   }
@@ -204,15 +267,20 @@ class DhcpSupervisor {
     const r = await this.guardCheck({ net, router: net.router });
     this.foreign.checkedAt = this.now();
     if (!r || !r.ok) return { ok: false, reason: (r && r.reason) || 'error' };
-    const seen = r.count > 0;
-    const servers = (r.servers || []).map((s) => ({ ip: s.ip, router: !!s.router }));
+    // Ausfallschutz: Partner sind keine fremden Server – beim Start nur der aktive Partner, im Betrieb alle
+    const parts = HA.partnersOf(this.want && this.want.ha ? { ...this.want.ha } : null);
+    const allowed = new Set(phase === 'start' ? parts.start : parts.known);
+    const all = (r.servers || []).map((s) => ({ ip: s.ip, router: !!s.router }));
+    const servers = all.filter((s) => !allowed.has(s.ip));
+    this.ha.peersSeen = all.filter((s) => allowed.has(s.ip)).map((s) => s.ip);
+    const seen = servers.length > 0;
     if (seen && !this.foreign.seen) this.foreign.at = this.now();
     if (!seen) this.foreign.at = null;
     // Alarm nur, wo ein fremder Server ein Problem ist: Kea lief schon einmal (Start blockiert) oder läuft
     const alarm = seen && (phase === 'running' || (phase === 'start' && this.run.startedOnce));
     if (alarm && !this.foreign.alarm) this._event('foreign', { phase, count: r.count, servers });
     if (!seen && this.foreign.alarm) this._event('foreign_clear', {});
-    this.foreign = { ...this.foreign, seen, count: r.count, servers, alarm };
+    this.foreign = { ...this.foreign, seen, count: servers.length, servers, alarm };
     return { ok: true, seen };
   }
 
@@ -231,13 +299,17 @@ class DhcpSupervisor {
   async _tick() {
     this._keaVersion();
     const want = parseWant(readJson(path.join(this.dir, 'want.json')));
-    const mode = want ? want.mode : 'off';
+    this.want = want;
+    // Sicherheit: ein standby/backup ohne fertigen Ausfallschutz vergibt nie allein Adressen
+    let mode = want ? want.mode : 'off';
+    if (mode === 'on' && want.ha && want.ha.pending && want.ha.role !== 'primary') mode = 'prepare';
     this.mode = mode;
     this.gen = want ? want.gen : 0;
     const p = this.proc;
     // Kea ist von selbst beendet
     if (p && p.exited) {
       this.proc = null;
+      this.ha = this._haReset();
       const ids = keaIds(p.out);
       this.failures += 1;
       this.retryAt = this.now() + BACKOFF_MS[Math.min(this.failures - 1, BACKOFF_MS.length - 1)];
@@ -280,6 +352,14 @@ class DhcpSupervisor {
     }
     // mode 'on'
     if (this.proc) {
+      // neue HA-Form (Rolle, Partner, Zertifikate, an/aus): Kea neu starten – erst wieder nach dem Wächter
+      const wantKey = want.ha ? want.ha.key : 'plain';
+      if (this.proc.haKey !== wantKey) {
+        await this._stopKea('ha_change');
+        this._event('reconfigured', { gen: want.gen, restart: true });
+        this.nextCheckAt = 0;
+        return;
+      }
       // neuer Stand: Kea lädt die Konfiguration neu (SIGHUP), ohne die Leases zu verlieren
       if (this.proc.gen !== want.gen) {
         try { this.proc.child.kill('SIGHUP'); } catch (_e) { /* beendet */ }
@@ -295,9 +375,13 @@ class DhcpSupervisor {
       } else if (this.state !== 'starting') {
         this._set('running', this.foreign.seen ? 'foreign_seen' : null);
       }
-      if (this.state === 'running' && this.now() >= this.nextCheckAt) {
-        this.nextCheckAt = this.now() + this.watchMs;
+      if (this.state === 'running' && this._haActive()) await this._haTick();
+      const splitWatch = this.ha.state === 'partner-down' && this.now() >= this.ha.splitCheckAt;
+      if (this.state === 'running' && (this.now() >= this.nextCheckAt || splitWatch)) {
+        if (this.now() >= this.nextCheckAt) this.nextCheckAt = this.now() + this.watchMs;
+        this.ha.splitCheckAt = this.now() + this.splitWatchMs;
         await this._guard(want.net, { phase: 'running' });
+        this._checkSplit();
         this._set('running', this.foreign.seen ? 'foreign_seen' : null);
       }
       if (this.now() - this.leasesAt >= LEASE_EVERY_MS) this._writeLeases();
@@ -314,6 +398,83 @@ class DhcpSupervisor {
       return;
     }
     this._startKea(want.gen);
+  }
+
+  // ─── Ausfallschutz ──────────────────────────────────────────────────
+  async _haTick() {
+    const h = this.ha;
+    if (this.now() - h.statusAt >= this.haStatusMs) {
+      h.statusAt = this.now();
+      const sock = this._socketPath();
+      let st = null;
+      try { st = sock ? await this.haStatus(sock) : null; } catch (_e) { st = null; }
+      h.status = st;
+      const state = st ? st.state : null;
+      if (state && state !== h.state) {
+        const prev = h.state;
+        if ((prev === 'syncing' && state === 'ready') || (state === 'hot-standby' && ['syncing', 'ready', 'waiting'].includes(prev))) h.syncAt = this.now();
+        if (state === 'backup' && prev !== 'backup') h.syncAt = this.now();
+        h.state = state;
+        h.since = this.now();
+        this._event('ha_state', { state, prev, role: this.want.ha.role, partner: st.partner ? st.partner.state : null });
+        if (state === 'terminated') this._trouble('terminated');
+        else if (h.trouble === 'terminated') this._trouble(null);
+        if (state !== 'partner-down' && h.split) { h.split = false; this._event('ha_split_clear', {}); }
+      }
+    }
+    if (this.now() - h.beatAt >= this.haBeatMs) {
+      h.beatAt = this.now();
+      await this._beat();
+    }
+  }
+
+  async _beat() {
+    const f = HA.haFiles(this.dir);
+    let tls;
+    try { tls = { ca: fs.readFileSync(f.caFile, 'utf8'), cert: fs.readFileSync(f.certFile, 'utf8'), key: fs.readFileSync(f.keyFile, 'utf8') }; } catch (_e) { return; }
+    const targets = HA.partnersOf(this.want.ha).heartbeat;
+    let res = null;
+    for (const p of targets) {
+      try { res = await this.haHeartbeat({ ip: p.ip, port: this.want.ha.port }, tls); } catch (_e) { res = null; }
+      if (res) res = { ...res, peer: p.name };
+      if (res && res.reachable) break;
+    }
+    if (!res) return;
+    this.ha.beat = { reachable: !!res.reachable, ok: !!res.ok, error: res.error || null, state: res.state || null, skewS: Number.isFinite(res.skewS) ? res.skewS : null, rttMs: Number.isFinite(res.rttMs) ? res.rttMs : null, peer: res.peer, at: this.now() };
+    // Störungen des Abgleichs: Zertifikat abgelehnt (TLS) oder Uhrzeit zu weit auseinander
+    if (res.error === 'tls') this._trouble('tls');
+    else if (res.ok && Number.isFinite(res.skewS) && Math.abs(res.skewS) >= HA_CLOCK_WARN_S && this.want.ha.role !== 'backup') this._trouble('clock');
+    else if (res.ok && (this.ha.trouble === 'tls' || this.ha.trouble === 'clock')) this._trouble(null);
+  }
+
+  _trouble(reason) {
+    if (reason === this.ha.trouble) return;
+    const was = this.ha.trouble;
+    this.ha.trouble = reason;
+    if (reason) this._event('ha_trouble', { reason, role: this.want && this.want.ha ? this.want.ha.role : null });
+    else if (was) this._event('ha_ok', { was });
+  }
+
+  /** partner-down, aber der aktive Partner antwortet trotzdem: beide vergeben Adressen. */
+  _checkSplit() {
+    if (!this.want || !this.want.ha) return;
+    const actives = new Set(HA.partnersOf(this.want.ha).start);
+    const both = this.ha.state === 'partner-down' && this.ha.peersSeen.some((ip) => actives.has(ip));
+    if (both && !this.ha.split) { this.ha.split = true; this._event('ha_split', { role: this.want.ha.role }); }
+    if (!both && this.ha.split) { this.ha.split = false; this._event('ha_split_clear', {}); }
+  }
+
+  _haTelemetry() {
+    const w = this.want && this.want.ha;
+    if (!w) return null;
+    const h = this.ha;
+    const p = h.status && h.status.partner;
+    return {
+      role: w.role, name: w.name, port: w.port, pending: w.pending, key: w.key, active: this._haActive(),
+      state: h.state, since: h.since, serving: h.status ? h.status.scopes > 0 : null,
+      partner: p ? { role: p.role, state: p.state, inTouch: p.inTouch, interrupted: p.interrupted, age: p.age, unackedLeft: p.unackedLeft } : null,
+      beat: h.beat, syncAt: h.syncAt, split: h.split, trouble: h.trouble,
+    };
   }
 
   _writeLeases() {
@@ -335,6 +496,9 @@ class DhcpSupervisor {
       startedAt: this.proc ? this.proc.startedAt : null,
       foreign: this.foreign, failures: this.failures, startedOnce: !!this.run.startedOnce,
       kea: { version: this.keaVersion || null, running: !!(this.proc && !this.proc.exited) },
+      ha: this._haTelemetry(),
+      // was dieser Dienst kann (ein alter Dienst – nicht neu erstellt nach dem Update – kennt 'ha' nicht)
+      caps: ['ha'], hooks: this.hooksDir() !== null,
       events: this.events,
     });
   }
@@ -359,4 +523,4 @@ class DhcpSupervisor {
   }
 }
 
-module.exports = { DhcpSupervisor, parseWant, keaIds, readJson, writeJson, TICK_MS, WATCH_MS, RECHECK_MS };
+module.exports = { DhcpSupervisor, parseWant, parseWantHa, keaIds, readJson, writeJson, TICK_MS, WATCH_MS, RECHECK_MS };

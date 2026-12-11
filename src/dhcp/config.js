@@ -15,6 +15,7 @@
 //     leaseKnownS, leaseNewS,          Lease-Zeit bekannte (reservierte) / neue Geräte
 //     dns: { mode: 'self'|'router'|'list', servers: [] }   Option 6 (self = DNS-Filter dieses Gateways)
 //     reservations: [{ mac, ip, name }],   feste Adressen (≤ 512)
+//     ha: { role, port, peers: [{ name, ip, role, cert }], pending }   Schritt 4 (ha.js): Ausfallschutz
 //   }
 //
 // buildKea(cfg, env) → Kea-JSON: raw sockets auf genau der LAN-Schnittstelle, memfile-Leases,
@@ -22,6 +23,7 @@
 // Ausnahmen, eigene Adresse, Router und DNS herum.
 
 const { parseIpv4, ipToInt, intToIp, maskOf } = require('../uplink/net');
+const HA = require('./ha');
 
 const MODES = ['prepare', 'on'];
 const LEASE_MIN_S = 600;                 // 10 Min.
@@ -160,7 +162,20 @@ function normalizeDhcp(raw) {
     }
     reservations.push({ mac, ip, hostname: hn });
   }
+  // Schritt 4: Ausfallschutz mit Partnern (ha.js). Ohne `ha`: ein Gateway wie in Schritt 3.
+  let ha = null;
+  if (raw.ha !== undefined && raw.ha !== null) {
+    ha = HA.normalizeHa(raw.ha, { self, hostIn: (ip) => hostIn(ip, net) && ip !== router });
+    if (ha.problem) return off(ha.problem);
+    // keine Reservierung auf der Adresse eines Partners
+    const peerIps = new Set(ha.peers.map((p) => p.ip));
+    const before = reservations.length;
+    for (let i = reservations.length - 1; i >= 0; i--) if (peerIps.has(reservations[i].ip)) reservations.splice(i, 1);
+    dropped += before - reservations.length;
+  }
+  // die Adressen ALLER Partner liegen nie im Pool – so sind die Pools auf allen Partnern gleich
   const holes = [ipToInt(self), ipToInt(router), ...excludes.map((x) => [ipToInt(x.start), ipToInt(x.end)])];
+  if (ha) for (const p of ha.peers) holes.push(ipToInt(p.ip));
   for (const s of dns.servers) if (hostIn(s, net)) holes.push(ipToInt(s));
   const pools = splitPools(ipToInt(rs), ipToInt(re), holes);
   if (!pools.length) return off('bad_range');
@@ -181,6 +196,7 @@ function normalizeDhcp(raw) {
     dns,
     reservations,
     dropped,
+    ha,
     problem: null,
   };
 }
@@ -204,19 +220,23 @@ function dnsServers(cfg) {
 }
 
 /**
- * Kea-DHCPv4-Konfiguration. env = { iface, leaseFile }.
+ * Kea-DHCPv4-Konfiguration. env = { iface, leaseFile, ha? }.
+ * ha (Schritt 4) = { hooksDir, certFile, keyFile, caFile, socketName }: mit `cfg.ha` (nicht pending) kommen der
+ * HA-Hook, Multi-Threading und der lokale Steuer-Socket dazu – sonst genau die Konfiguration aus Schritt 3.
  * Lease-Zeit: reservierte Geräte (Klasse KNOWN) leaseKnownS, alle anderen leaseNewS. T1/T2 rechnet Kea
  * (50 % / 87,5 %). match-client-id aus: Geräte werden an der MAC erkannt – wie die Reservierungen.
  */
-function buildKea(cfg, { iface, leaseFile }) {
+function buildKea(cfg, { iface, leaseFile, ha = null }) {
   if (!IFACE_RE.test(iface || '')) throw new Error('bad iface');
   if (typeof leaseFile !== 'string' || !leaseFile.startsWith('/')) throw new Error('bad lease file');
   const reservations = cfg.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}) }));
+  const haPart = cfg.ha && ha ? HA.haKea(cfg.ha, ha) : null;
   return {
     Dhcp4: {
       'interfaces-config': { interfaces: [`${iface}/${cfg.self}`], 'dhcp-socket-type': 'raw', 're-detect': false },
       'lease-database': { type: 'memfile', persist: true, name: leaseFile, 'lfc-interval': 3600 },
-      'multi-threading': { 'enable-multi-threading': false },
+      'multi-threading': haPart ? haPart['multi-threading'] : { 'enable-multi-threading': false },
+      ...(haPart ? { 'control-socket': haPart['control-socket'], 'hooks-libraries': haPart['hooks-libraries'] } : {}),
       'host-reservation-identifiers': ['hw-address'],
       'match-client-id': false,
       authoritative: false,

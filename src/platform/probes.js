@@ -14,10 +14,19 @@
 //                Läuft schon der eigene Kea (DHCP-Rolle), ist Port 67 von uns belegt: ok, Hinweis own_kea
 //   address      feste Adresse im Heimnetz? (nur lesen, address.js) – Voraussetzung der DHCP-Rolle
 //   dhcpServers  vorsichtiger Hinweis: ein DHCPINFORM (vergibt keine Adresse) und 3 s auf Antworten warten
+//   dhcpHa       Ausfallschutz (Schritt 4): HA-Hook da und ladbar (kea-dhcp4 -t mit einer Wegwerf-Konfiguration),
+//                Port des Abgleichs (8647/TCP) auf der LAN-Adresse frei, Partner erreichbar (Herzschlag des
+//                Dienstes dhcp), Uhrzeit synchron (Abweichung zum Partner bzw. zu einer Zeitquelle ≤ 10 s)
 //
 // Ergebnis je Probe: { ok: true | false | null, reason, hints: [...], … } – nie eine Adresse.
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const net = require('node:net');
 const { buildInform, parseReply } = require('./dhcpWire');
+const HA = require('../dhcp/ha');
+const { makeSelfSigned } = require('../cache/selfsigned');
 const { addressMode } = require('./address');
 
 function envInt(name, dflt, min, max) {
@@ -298,6 +307,101 @@ async function dhcpServers(ctx, { sys, lan, homeRouter, oui, rand = Math.random,
   return { ok: true, reason: null, method: 'inform', servers, count: seen.size, hints };
 }
 
+// ─── Ausfallschutz (DHCP-HA) ─────────────────────────────────────────────
+
+const CLOCK_MAX_S = 10;
+const HA_PROBE_PEER = '192.0.2.254';   // RFC 5737: nur für die Wegwerf-Konfiguration, wird nie angesprochen
+
+/** TCP-Port kurz auf der LAN-Adresse belegen und sofort wieder freigeben → 'free' | 'busy' | 'error' */
+function tcpPortFree(ip, port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', (err) => resolve(err && err.code === 'EADDRINUSE' ? 'busy' : 'error'));
+    srv.listen({ host: ip, port, exclusive: true }, () => srv.close(() => resolve('free')));
+  });
+}
+
+/** Kea-Meldungskennungen aus einer Ausgabe – nie Adressen. */
+function keaIdsOf(text) {
+  const ids = String(text || '').match(/\b[A-Z][A-Z0-9]*_[A-Z0-9_]{3,60}\b/g) || [];
+  return [...new Set(ids)].filter((x) => !/^(INFO|WARN|DEBUG)_/.test(x)).slice(-4).join(' ').slice(0, 120) || null;
+}
+
+async function dhcpHa(ctx, { lan, haInfo = () => null, hooksDir = () => HA.findHooksDir(), clockProbe = null, tcpBind = tcpPortFree, tmpRoot = os.tmpdir(), now = Date.now }) {
+  const hints = [];
+  const out = (o) => ({ hook: false, port: null, partner: 'none', clock: 'unknown', clockSkewS: null, hints, ...o });
+  if (!lan || !IFACE_RE.test(lan.iface || '') || !lan.lanIp) return out({ ok: false, reason: 'no_lan' });
+  let info = null;
+  try { info = haInfo() || null; } catch (_e) { info = null; }
+  const port = info && Number.isInteger(info.port) ? info.port : HA.PORT_DEFAULT;
+  // der Dienst dhcp (eigener Container) muss den Ausfallschutz auch können – nach einem Update wird er nicht
+  // neu erstellt; fehlt er ganz, sagt das schon die DHCP-Rolle
+  const service = info && typeof info.service === 'string' ? info.service : null;
+  if (service === 'update') return out({ ok: false, reason: 'service_update' });
+  if (service === 'no_hook') return out({ ok: false, reason: 'no_hook', hints: ['service'] });
+  if (service === 'missing') hints.push('service_missing');
+  // 1. Hook vorhanden und ladbar
+  const dir = hooksDir();
+  if (!dir) return out({ ok: false, reason: 'no_hook' });
+  const v = await ctx.exec('kea-dhcp4', ['-V']);
+  if (!v.ok) return out({ ok: false, reason: 'no_kea' });
+  const active = !!(info && info.active);
+  if (!active) {
+    // Wegwerf-Konfiguration mit dem HA-Hook: kea-dhcp4 -t lädt die Bibliotheken und prüft die Parameter
+    const t = fs.mkdtempSync(path.join(tmpRoot, 'gc-ha-probe-'));
+    ctx.onCleanup(() => fs.rmSync(t, { recursive: true, force: true }));
+    const c = makeSelfSigned({ commonName: 'GateControl probe', days: 2, altNames: [{ ip: lan.lanIp }], clientAuth: true });
+    const files = { certFile: path.join(t, 'c.pem'), keyFile: path.join(t, 'k.pem'), caFile: path.join(t, 'ca.pem') };
+    fs.writeFileSync(files.certFile, c.cert, { mode: 0o600 });
+    fs.writeFileSync(files.keyFile, c.key, { mode: 0o600 });
+    fs.writeFileSync(files.caFile, c.cert, { mode: 0o600 });
+    const ha = { role: 'primary', name: 'probe-a', port, pending: false, peers: [{ name: 'probe-a', ip: lan.lanIp, role: 'primary' }, { name: 'probe-b', ip: HA_PROBE_PEER, role: 'standby' }] };
+    const part = HA.haKea(ha, { hooksDir: dir, ...files, socketName: path.join(t, 's') });
+    delete part['control-socket'];
+    const cfg = { Dhcp4: { 'interfaces-config': { interfaces: [`${lan.iface}/${lan.lanIp}`], 'dhcp-socket-type': 'raw' }, 'lease-database': { type: 'memfile', persist: false }, ...part, subnet4: [] } };
+    const file = path.join(t, 'kea.json');
+    fs.writeFileSync(file, JSON.stringify(cfg), { mode: 0o600 });
+    const r = await ctx.exec('kea-dhcp4', ['-t', file]);
+    ctx.check();
+    if (!r.ok) return out({ ok: false, reason: 'hook_broken', detail: keaIdsOf(`${r.stdout}\n${r.stderr}`) });
+  }
+  // 2. Port des Abgleichs auf der LAN-Adresse
+  let portState = 'own';
+  if (!active) {
+    portState = await tcpBind(lan.lanIp, port);
+    if (portState === 'busy') return out({ ok: false, reason: 'port_busy', hook: true, port: 'busy' });
+    if (portState === 'error') { portState = null; hints.push('port_untested'); }
+  }
+  // 3. Partner (nur mit Rolle im Ausfallschutz) und 4. Uhrzeit
+  const beat = info && info.beat && typeof info.beat === 'object' ? info.beat : null;
+  let partner = 'none';
+  if (info && info.configured && active) {
+    if (!beat) partner = 'unknown';
+    else if (beat.ok) partner = 'ok';
+    else partner = beat.error === 'tls' ? 'tls' : 'unreachable';
+  }
+  let skew = beat && beat.ok && Number.isFinite(beat.skewS) ? beat.skewS : null;
+  let clockSource = skew !== null ? 'partner' : null;
+  if (skew === null && clockProbe) {
+    try {
+      const t0 = now();
+      const r = await clockProbe();
+      if (r && Number.isFinite(r.date)) { skew = Math.round((r.date - (t0 + now()) / 2) / 100) / 10; clockSource = 'internet'; }
+      else if (r && r.clockError) { skew = null; clockSource = 'cert_error'; }
+    } catch (_e) { skew = null; }
+  }
+  let clock = 'unknown';
+  if (clockSource === 'cert_error') clock = 'skew';
+  else if (skew !== null) clock = Math.abs(skew) <= CLOCK_MAX_S ? 'ok' : 'skew';
+  if (clock === 'unknown') hints.push('clock_unknown');
+  if (info && info.configured && !active) hints.push(info.pending ? 'ha_pending' : 'ha_starting');
+  const base = { hook: true, port: portState, partner, clock, clockSkewS: skew, clockSource, hints };
+  if (clock === 'skew') return { ok: false, reason: 'clock_skew', ...base };
+  if (partner === 'tls') return { ok: false, reason: 'partner_tls', ...base };
+  if (partner === 'unreachable') return { ok: false, reason: 'partner_unreachable', ...base };
+  return { ok: true, reason: null, ...base };
+}
+
 /**
  * Aufräumen ohne vorherigen Lauf (Neustart nach einem Absturz mitten in einer Probe). Die
  * Prüfkette in der nat-Tabelle nur, wenn es die Tabelle gibt – sonst würde schon das Aufräumen
@@ -319,6 +423,6 @@ async function leftovers(exec, sys, iface) {
 }
 
 module.exports = {
-  routing, vip, dhcp, dhcpServers, address, leftovers, broadcastOf, classifyIp, classifyIpt, bindUdp,
+  routing, vip, dhcp, dhcpServers, address, dhcpHa, tcpPortFree, leftovers, broadcastOf, classifyIp, classifyIpt, bindUdp,
   PROBE_TABLE, PROBE_PRIO, PROBE_SRC, PROBE_DST, PROBE_ADDR, NAT_CHAIN, NFT_TABLE, VRRP_GROUP,
 };

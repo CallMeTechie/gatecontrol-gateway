@@ -14,6 +14,12 @@
 // Nur mit fester Adresse: Ist die Rolle noch aus und bezieht dieses Gateway seine Adresse per DHCP
 // (oder läuft ein DHCP-Client), schaltet es die Rolle NICHT ein (problem 'no_static'). Wird die Adresse
 // später dynamisch, läuft Kea weiter (abschalten wäre schlimmer) – es kommt eine Warnung.
+//
+// Ausfallschutz (Schritt 4, ha.js): mit `features.dhcp.ha` erzeugt dieses Gateway sein Zertifikat für den
+// Lease-Abgleich (privater Schlüssel bleibt hier), meldet das öffentliche Zertifikat an den Server
+// (POST /api/v1/gateway/dhcp { ha: { cert } }) und schreibt die Zertifikate der Partner als Vertrauensliste.
+// Solange etwas fehlt (pending): der primary vergibt weiter allein wie in Schritt 3, standby und backup
+// halten Kea aus (Wunsch 'prepare'). Danach kommt der HA-Hook in die Kea-Konfiguration.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -22,6 +28,7 @@ const logger = require('../logger');
 const { readJson, writeJson } = require('../features/persist');
 const { loop } = require('../features/status');
 const C = require('./config');
+const HA = require('./ha');
 const { broadcastOf } = require('../platform/probes');
 
 const REPORT_PATH = '/api/v1/gateway/dhcp';
@@ -43,8 +50,10 @@ class DhcpManager {
    * macOf(iface) → MAC · addressCheck() → Promise<{ ok, mode, reason, evidence }> (src/platform/address.js)
    */
   constructor({ reporter, stateDir = null, dir = process.env.GC_DHCP_DIR || '/gc-dhcp', lan, homeRouter = () => null, macOf = () => null,
-    addressCheck = null, now = Date.now, bootId = null, fsx = fs }) {
-    Object.assign(this, { reporter, stateDir, dir, lan, homeRouter, macOf, addressCheck, now, fsx });
+    addressCheck = null, now = Date.now, bootId = null, fsx = fs, hooksDir = () => HA.findHooksDir(), keaSocket = process.env.GC_KEA_SOCKET || '/run/kea/ctl/kea4.sock' }) {
+    Object.assign(this, { reporter, stateDir, dir, lan, homeRouter, macOf, addressCheck, now, fsx, hooksDir, keaSocket });
+    this.haInfoState = { configured: false, role: null, pending: false, why: null, certSha256: null, hook: null };
+    this.haCert = null;
     this.bootId = bootId || crypto.randomBytes(4).toString('hex');
     this.seq = 0;
     this.cfg = C.normalizeDhcp(undefined);
@@ -58,11 +67,12 @@ class DhcpManager {
     const s = (stateDir && readJson(stateDir, STATE_FILE)) || {};
     this.queue = Array.isArray(s.queue) ? s.queue.filter((e) => e && typeof e.id === 'string').slice(-MAX_QUEUE) : [];
     this.seen = new Set(Array.isArray(s.seen) ? s.seen.filter((x) => typeof x === 'string').slice(-MAX_SEEN) : []);
+    this.haAcked = typeof s.haAcked === 'string' ? s.haAcked : null;
     this.loop = loop(() => this.tick(), () => TICK_MS);
   }
 
   _save() {
-    if (this.stateDir) writeJson(this.stateDir, STATE_FILE, { queue: this.queue, seen: [...this.seen].slice(-MAX_SEEN) });
+    if (this.stateDir) writeJson(this.stateDir, STATE_FILE, { queue: this.queue, seen: [...this.seen].slice(-MAX_SEEN), haAcked: this.haAcked });
   }
 
   _event(kind, data = {}) {
@@ -129,6 +139,7 @@ class DhcpManager {
   async _apply(raw) {
     const cfg = C.normalizeDhcp(raw);
     this.cfg = cfg;
+    if (!cfg.ha) { this.haCert = null; this.haInfoState = { configured: false, role: null, pending: false, why: null, certSha256: null, hook: null }; }
     if (cfg.mode === 'off') {
       this.problem = cfg.problem;
       if (cfg.problem) logger.warn({ problem: cfg.problem }, 'dhcp: settings refused');
@@ -154,23 +165,57 @@ class DhcpManager {
         return;
       }
     }
-    const kea = C.buildKea(cfg, { iface: lan.iface, leaseFile: this._file('leases/kea-leases4.csv') });
+    // Ausfallschutz: Zertifikat, Vertrauensliste, fertig oder noch nicht (pending)
+    const ha = cfg.ha ? this._prepareHa(cfg.ha, lan) : null;
+    const haOn = ha && !ha.pending;
+    let mode = cfg.mode;
+    if (ha && ha.pending && ha.role !== 'primary') mode = 'prepare';   // standby/backup nie allein
+    const f = HA.haFiles(this.dir);
+    const kea = C.buildKea(haOn ? cfg : { ...cfg, ha: null }, {
+      iface: lan.iface, leaseFile: this._file('leases/kea-leases4.csv'),
+      ha: haOn ? { hooksDir: ha.hooksDir, certFile: f.certFile, keyFile: f.keyFile, caFile: f.caFile, socketName: this.keaSocket } : null,
+    });
     const text = JSON.stringify(kea, null, 1);
     const mac = this.macOf(lan.iface);
     const net = { iface: lan.iface, lanIp: lan.lanIp, cidr: lan.cidr, mac, bcast: broadcastOf(lan.cidr), router: cfg.router };
-    const hash = crypto.createHash('sha256').update(text).update(JSON.stringify(net)).update(cfg.mode).digest('hex');
+    const wantHa = ha ? { role: ha.role, name: ha.name, port: ha.port, pending: !!ha.pending, key: haOn ? HA.shapeKey(ha) : 'plain', peers: ha.peers.map((p) => ({ name: p.name, ip: p.ip, role: p.role })) } : null;
+    const hash = crypto.createHash('sha256').update(text).update(JSON.stringify(net)).update(mode).update(JSON.stringify(wantHa)).digest('hex');
     if (hash === this.written.hash) { this.problem = this.written.ok === false ? 'no_volume' : null; return; }
-    const ok = this._writeFile('kea-dhcp4.json', text) && this._writeWant(cfg.mode, cfg.gen, net);
-    this.written = { gen: cfg.gen, mode: cfg.mode, hash: ok ? hash : null, ok };
+    const ok = this._writeFile('kea-dhcp4.json', text) && this._writeWant(mode, cfg.gen, net, wantHa);
+    this.written = { gen: cfg.gen, mode, hash: ok ? hash : null, ok };
     this.problem = ok ? null : 'no_volume';
     if (!ok) logger.warn('dhcp: /gc-dhcp not writable — the dhcp service volume is missing in the compose file');
-    else logger.info({ mode: cfg.mode, gen: cfg.gen, pools: cfg.pools.length, reservations: cfg.reservations.length }, 'dhcp: settings written');
+    else logger.info({ mode, gen: cfg.gen, pools: cfg.pools.length, reservations: cfg.reservations.length, ha: wantHa ? `${wantHa.role}${wantHa.pending ? ' (pending)' : ''}` : 'off' }, 'dhcp: settings written');
     this._askHost();
     await this.tick();
   }
 
-  _writeWant(mode, gen, net) {
-    return this._writeFile('want.json', JSON.stringify({ v: 1, mode, gen, net, at: this.now() }));
+  _writeWant(mode, gen, net, ha = null) {
+    return this._writeFile('want.json', JSON.stringify({ v: 1, mode, gen, net, ...(ha ? { ha } : {}), at: this.now() }));
+  }
+
+  /**
+   * Zertifikat (erzeugen/laden), Vertrauensliste, Hook-Ordner. → ha mit `pending` (fehlt noch etwas?) und `why`.
+   * Nie werden Schlüssel oder Zertifikate protokolliert.
+   */
+  _prepareHa(ha, lan) {
+    let own = null;
+    try { own = HA.ensureCert(this.dir, lan.lanIp, { name: ha.name, now: this.now }); } catch (err) { logger.warn({ err: err.code || 'error' }, 'dhcp: ha certificate not written'); }
+    if (own && own.created) logger.info('dhcp: new certificate for the lease sync created');
+    this.haCert = own ? { pem: own.cert, sha256: own.sha256 } : null;
+    const me = ha.peers.find((p) => p.name === ha.name);
+    const hooksDir = this.hooksDir();
+    const svc = this._serviceHa();
+    const bundle = own ? HA.writeBundle(this.dir, ha.peers.filter((p) => p.name !== ha.name), own.cert) : null;
+    let why = null;
+    if (!own || !bundle) why = 'no_volume';
+    else if (!hooksDir || svc === 'no_hook') why = 'no_hook';
+    else if (svc === 'update') why = 'service_update';                   // Dienst dhcp noch alt: `docker compose up -d dhcp`
+    else if (!me || me.sha256 !== own.sha256) why = 'cert_unknown';      // Server kennt das eigene Zertifikat noch nicht
+    else if (ha.peers.some((p) => !p.cert)) why = 'peer_cert';            // ein Partner hat sein Zertifikat noch nicht gemeldet
+    else if (ha.pending) why = 'server';                                 // der Server wartet (z. B. auf den primary)
+    this.haInfoState = { configured: true, role: ha.role, pending: !!why, why, certSha256: own ? own.sha256 : null, hook: !!hooksDir && svc !== 'no_hook' };
+    return { ...ha, pending: !!why, why, hooksDir };
   }
 
   /** Pi-Image: den Host bitten, den Dienst dhcp anzulegen (gatecontrol-dhcp.path), wenn er fehlt. */
@@ -219,23 +264,49 @@ class DhcpManager {
 
   async _flush() {
     const leases = this.cfg.mode !== 'off' ? this._leasesPayload() : null;
-    if (!this.queue.length && !leases) return;
+    // Ausfallschutz: das öffentliche Zertifikat, bis der Server es bestätigt hat (nie der Schlüssel)
+    const cert = this.cfg.ha && this.haCert && this.haCert.sha256 !== this.haAcked ? this.haCert : null;
+    if (!this.queue.length && !leases && !cert) return;
     let first = true;
     do {
       const batch = this.queue.slice(0, MAX_BATCH);
       const body = { events: batch };
       if (first && leases) body.leases = leases.body;
+      if (first && cert) body.ha = { cert: cert.pem };
       const res = await this.reporter.post(REPORT_PATH, body);
       if (res.ok || res.status === 400 || res.status === 404) {
         if (!res.ok) logger.warn({ status: res.status }, 'dhcp: report refused, events dropped');
         this.queue.splice(0, batch.length);
         if (first && leases) this.leasesSent = { hash: leases.hash, at: this.now() };
+        if (first && cert && res.ok) this.haAcked = cert.sha256;
         this._save();
       } else {
         throw new Error(`report failed${res.status ? `: HTTP ${res.status}` : `: ${res.error}`}`);
       }
       first = false;
     } while (this.queue.length);
+  }
+
+  /**
+   * Kann der Dienst dhcp den Ausfallschutz? 'ok' | 'update' (alter Dienst, nach dem Update nicht neu erstellt)
+   * | 'no_hook' (Dienst ohne HA-Hook) | 'missing' (kein Dienst / kein Zustand)
+   */
+  _serviceHa() {
+    const st = this._readService('state.json');
+    if (!st || !Number.isFinite(st.at) || this.now() - st.at > SERVICE_FRESH_MS) return 'missing';
+    if (!Array.isArray(st.caps) || !st.caps.includes('ha')) return 'update';
+    return st.hooks === false ? 'no_hook' : 'ok';
+  }
+
+  /** Ausfallschutz für den Selbsttest (Baustein dhcpHa): Rolle, läuft der HA-Hook, Herzschlag zum Partner. */
+  haInfo() {
+    const st = this.service.state || {};
+    const h = this.service.kind === 'ready' && st.ha && typeof st.ha === 'object' ? st.ha : null;
+    return {
+      configured: this.haInfoState.configured, role: this.haInfoState.role, pending: this.haInfoState.pending, service: this._serviceHa(),
+      active: !!(h && h.active && st.kea && st.kea.running), port: h && Number.isInteger(h.port) ? h.port : HA.PORT_DEFAULT,
+      beat: h && h.beat && typeof h.beat === 'object' ? h.beat : null,
+    };
   }
 
   /** Läuft unser eigener Kea? (Selbsttest: Port 67 ist dann von uns belegt.) */
@@ -282,6 +353,25 @@ class DhcpManager {
       kea: live && st.kea ? { version: typeof st.kea.version === 'string' ? st.kea.version : null, running: st.kea.running === true } : null,
       leases: live && Number.isInteger(l.active) ? { active: l.active, sinceStart: Number.isInteger(l.sinceStart) ? l.sinceStart : 0, at: l.at || null } : null,
       address: this.address,
+      ha: this._haTelemetry(live ? st.ha : null),
+    };
+  }
+
+  /** telemetry.dhcp.ha – nur mit Rolle im Ausfallschutz; nie Zertifikate, Schlüssel oder Adressen. */
+  _haTelemetry(h) {
+    const i = this.haInfoState;
+    if (!i.configured) return null;
+    const x = h && typeof h === 'object' ? h : {};
+    const code = (v) => (typeof v === 'string' && /^[a-z-]{1,32}$/.test(v) ? v : null);
+    const num = (v) => (Number.isFinite(v) ? v : null);
+    const p = x.partner && typeof x.partner === 'object' ? x.partner : null;
+    const b = x.beat && typeof x.beat === 'object' ? x.beat : null;
+    return {
+      role: i.role, pending: i.pending, why: i.why, hook: i.hook, certSha256: i.certSha256,
+      active: x.active === true, state: code(x.state), since: num(x.since), serving: typeof x.serving === 'boolean' ? x.serving : null,
+      partner: p ? { role: code(p.role), state: code(p.state), inTouch: p.inTouch === true, interrupted: p.interrupted === true, age: num(p.age), unackedLeft: num(p.unackedLeft) } : null,
+      beat: b ? { reachable: b.reachable === true, ok: b.ok === true, error: code(b.error), state: code(b.state), skewS: num(b.skewS), rttMs: num(b.rttMs), at: num(b.at) } : null,
+      syncAt: num(x.syncAt), split: x.split === true, trouble: code(x.trouble),
     };
   }
 }

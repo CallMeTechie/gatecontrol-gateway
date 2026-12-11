@@ -7,8 +7,9 @@
 // prüft dazu die Bausteine der späteren Schritte: `routing`, `vip`, `dhcp` und den Hinweis
 // `dhcpServers` (wer im Heimnetz heute Adressen vergibt). Ergebnis im Heartbeat:
 //
-//   telemetry.platformCheck = { failoverUplink, routing, vip, dhcp, dhcpServers, address }
-//   (address: feste Adresse im Heimnetz – Voraussetzung der DHCP-Rolle, Schritt 3)
+//   telemetry.platformCheck = { failoverUplink, routing, vip, dhcp, dhcpServers, address, dhcpHa }
+//   (address: feste Adresse im Heimnetz – Voraussetzung der DHCP-Rolle, Schritt 3;
+//    dhcpHa: Ausfallschutz mit zwei Gateways – Hook, Port, Partner, Uhrzeit, Schritt 4)
 //   telemetry.platformCheckRun = { at, durationMs, trigger, handled, running, skipped }
 //   telemetry.capabilities += 'platform-check'
 //
@@ -27,8 +28,8 @@ const realSys = require('./sys');
 const uplinkPlatform = require('../uplink/platform');
 
 const STATE_FILE = 'platform-check.json';
-const ORDER = ['routing', 'vip', 'dhcp', 'dhcpServers', 'address'];
-const PROBES = { routing: P.routing, vip: P.vip, dhcp: P.dhcp, dhcpServers: P.dhcpServers, address: P.address };
+const ORDER = ['routing', 'vip', 'dhcp', 'dhcpServers', 'address', 'dhcpHa'];
+const PROBES = { routing: P.routing, vip: P.vip, dhcp: P.dhcp, dhcpServers: P.dhcpServers, address: P.address, dhcpHa: P.dhcpHa };
 const START_DELAY_MS = 15_000;
 const PROBE_TIMEOUT_MS = 20_000;
 const STOP_WAIT_MS = 8_000;
@@ -65,11 +66,12 @@ class PlatformCheck {
    * oui(mac) → Hersteller | null
    * ownDhcp() → true, solange der eigene Kea läuft (DHCP-Rolle); runtime 'native'|'container'|null
    * onAddress(result) → das Ergebnis der Probe „feste Adresse“ an die DHCP-Rolle weitergeben
+   * haInfo() → Ausfallschutz der DHCP-Rolle (Rolle, läuft, Herzschlag); clockProbe() → { date } einer Zeitquelle
    */
   constructor({ io, uplink = null, lan = () => null, homeRouter = () => null, stateDir = null, sys = realSys, oui = null,
     now = Date.now, skip = parseSkip(process.env.GC_SELFTEST_SKIP), timeoutMs = PROBE_TIMEOUT_MS, rand = Math.random, informWaitMs = undefined,
-    ownDhcp = () => false, runtime = null, onAddress = null, addressRecheckMs = undefined }) {
-    Object.assign(this, { io, uplink, lan, homeRouter, stateDir, sys, oui, now, skip, timeoutMs, rand, informWaitMs, ownDhcp, runtime, onAddress, addressRecheckMs });
+    ownDhcp = () => false, runtime = null, onAddress = null, addressRecheckMs = undefined, haInfo = () => null, clockProbe = null, hooksDir = undefined }) {
+    Object.assign(this, { io, uplink, lan, homeRouter, stateDir, sys, oui, now, skip, timeoutMs, rand, informWaitMs, ownDhcp, runtime, onAddress, addressRecheckMs, haInfo, clockProbe, hooksDir });
     this.results = {};
     this.run = { at: null, durationMs: null, trigger: null, running: false };
     this.current = null;
@@ -143,7 +145,7 @@ class PlatformCheck {
       if (uplinkToo && this.uplink) {
         try { await this.uplink.runSelfTest(); } catch (err) { logger.warn({ err: err.message }, 'platform check: backup line self-test failed'); }
       }
-      const env = { sys: this.sys, lan, homeRouter, oui: this.oui, rand: this.rand, ownDhcp: this.ownDhcp, runtime: this.runtime, addressRecheckMs: this.addressRecheckMs, ...(this.informWaitMs ? { waitMs: this.informWaitMs } : {}) };
+      const env = { sys: this.sys, lan, homeRouter, oui: this.oui, rand: this.rand, ownDhcp: this.ownDhcp, runtime: this.runtime, addressRecheckMs: this.addressRecheckMs, haInfo: this.haInfo, clockProbe: this.clockProbe, ...(this.hooksDir ? { hooksDir: this.hooksDir } : {}), ...(this.informWaitMs ? { waitMs: this.informWaitMs } : {}) };
       for (const name of ORDER) {
         if (this.ac.signal.aborted) { this.results[name] = clean({ ok: null, reason: 'aborted' }); continue; }
         if (this.skip.has(name)) { this.results[name] = clean({ ok: null, reason: 'skipped' }); continue; }

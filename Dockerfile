@@ -167,10 +167,12 @@ FROM node-base
 # genutzt, wenn „Texterkennung“ für das Gateway an ist.
 # iw (≈ 0,2 MB): nur der Dienst wlanwache (Funk-Sensor, docs/wlanguard.md) stellt damit Monitor-Modus und Kanal ein.
 # kea-dhcp4 (≈ 15 MB mit Bibliotheken): nur der Dienst dhcp (DHCP-Rolle, docs/dhcp.md) startet ihn – und nur,
-# wenn der Server diesem Gateway die Rolle gibt. Der Gateway-Container selbst ruft nur `kea-dhcp4 -V` (Selbsttest).
+# wenn der Server diesem Gateway die Rolle gibt. Der Gateway-Container selbst ruft nur `kea-dhcp4 -V` und `-t` (Selbsttest).
+# kea-hook-ha + kea-hook-lease-cmds (≈ 2 MB): Ausfallschutz mit zwei Gateways (docs/dhcp.md „Mit zwei oder mehr
+# Gateways“) – Kea lädt sie nur, wenn der Server dem Gateway eine Rolle im Ausfallschutz gibt.
 # hadolint ignore=DL3018
 RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation iw \
-      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 && \
+      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 kea-hook-ha kea-hook-lease-cmds && \
     addgroup -S gateway && adduser -S -G gateway -H -s /sbin/nologin gateway && \
     mkdir -p /config /var/log/gateway && \
     chown -R gateway:gateway /var/log/gateway

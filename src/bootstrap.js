@@ -199,6 +199,9 @@ async function bootstrap(opts = {}) {
     ownDhcp: () => dhcpMgr.ownKea(),
     runtime: gwRuntime,
     onAddress: (r) => dhcpMgr.setAddress(r),
+    // Ausfallschutz (Schritt 4): Rolle und Herzschlag der DHCP-Rolle; Uhrzeit notfalls gegen eine Zeitquelle
+    haInfo: () => dhcpMgr.haInfo(),
+    clockProbe: () => require('./setup/checks').probeHttps('1.1.1.1'),
   });
   platformCheck.start();
 
@@ -444,7 +447,9 @@ async function bootstrap(opts = {}) {
       // kann die Rolle übernehmen (ob die Plattform es kann, sagen platformCheck.dhcp und .address)
       try {
         health.telemetry.dhcp = dhcpMgr.telemetry();
-        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('dhcp');
+        // `dhcp-ha`: dieses Gateway kennt den Ausfallschutz (zwei Gateways teilen sich die Adressvergabe);
+        // ob es hier geht, sagt platformCheck.dhcpHa
+        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('dhcp', 'dhcp-ha');
       } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
