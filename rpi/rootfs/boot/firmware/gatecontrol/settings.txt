@@ -31,7 +31,9 @@ ZIGBEE=auto
 # Zeitzone (IANA-Name). Leer = Europe/Berlin bzw. die Einstellung aus dem Imager.
 #TIMEZONE=Europe/Berlin
 
-# WLAN (leer = kein WLAN; ein LAN-Kabel hat immer Vorrang).
+# WLAN – nur für den Pi Zero 2 W (kein LAN-Anschluss). Ein Gateway läuft am
+# LAN-Kabel; ohne WLAN-Eintrag bleibt das eingebaute WLAN aus.
+# (leer = kein WLAN; ein LAN-Kabel hat immer Vorrang).
 # WIFI_PSK: 8–63 Zeichen oder 64 Hex-Zeichen; leer = offenes Netz.
 # WIFI_PSK wird beim Start aus dieser Datei gelöscht (bleibt nur auf dem Pi).
 #WIFI_SSID=Mein WLAN

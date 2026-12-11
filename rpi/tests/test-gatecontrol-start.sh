@@ -66,6 +66,14 @@ EOF
   printf '#!/bin/sh\necho Europe/Berlin\n' >"$T/bin/timedatectl"
   chmod +x "$T/bin/"*
   : >"$T/docker.log"
+  # nie das echte /sys, /var/lib oder /usr/local/sbin des Testrechners
+  mkdir -p "$T/sys" "$T/var/lib/systemd/rfkill" "$T/sbin"
+  for c in gatecontrol-settings gatecontrol-hwdetect; do
+    printf '#!/bin/sh\necho %s >>"%s/sbin.log"\n' "$c" "$T" >"$T/sbin/$c"
+    chmod +x "$T/sbin/$c"
+  done
+  : >"$T/sbin.log"
+  export GC_SYS="$T/sys" GC_VARLIB="$T/var/lib" GC_NM_RUN="$T/nmrun" GC_STATE="$T/state" GC_SBIN="$T/sbin"
 }
 
 run_start() {
@@ -100,6 +108,49 @@ expect "Gateway + Edge + MQTT gestartet" grep -q 'compose -f docker-compose.yml 
 expect "Gateway nicht neu erstellt" not grep -q 'force-recreate' "$T/docker.log"
 expect "nächster Start: Exit 0" run_start
 expect "nächster Start: Hostname gc-keller-pi-3" grep -qx 'gc-keller-pi-3' "$T/hostname"
+rm -rf "$T"
+
+echo "== Einstellungen aus der Kopplung (GC_PI_* in der gateway.env, Pi ohne Einrichtungsdatei)"
+setup
+SSHKEY="ssh-ed25519 $(head -c 51 /dev/urandom | base64 -w0 | tr -d '\n' | cut -c1-68)"
+install -d -m 0700 "$T/opt/config"
+{ valid_env; printf '%s\n' "GC_HOSTNAME=gc-flur" "GC_PI_TIMEZONE=Europe/Vienna" "GC_PI_ZIGBEE=off" "GC_PI_SSH_AUTHORIZED_KEY=$SSHKEY"; } >"$T/opt/config/gateway.env"
+expect "Exit 0" run_start
+SET="$T/boot/gatecontrol/settings.txt"
+expect "TIMEZONE in settings.txt" grep -qx 'TIMEZONE=Europe/Vienna' "$SET"
+expect "ZIGBEE=off nach der Vorlage (auto zählt als nicht gesetzt)" test "$(grep '^ZIGBEE=' "$SET" | tail -n1)" = "ZIGBEE=off"
+expect "SSH-Schlüssel in settings.txt" grep -qxF "SSH_AUTHORIZED_KEY=$SSHKEY" "$SET"
+expect "gatecontrol-settings und -hwdetect gelaufen" test "$(cat "$T/sbin.log")" = $'gatecontrol-settings\ngatecontrol-hwdetect'
+expect "Hostname aus GC_HOSTNAME" grep -qx 'gc-flur' "$T/hostname"
+# gatecontrol-settings löscht den Schlüssel von der Karte – er kommt nicht zurück
+grep -v '^SSH_AUTHORIZED_KEY=' "$SET" >"$SET.x" && mv "$SET.x" "$SET"
+: >"$T/sbin.log"
+n="$(wc -l <"$SET")"
+expect "nächster Start: Exit 0" run_start
+expect "nächster Start: nichts angehängt" test "$(wc -l <"$SET")" = "$n"
+expect "nächster Start: kein erneuter Lauf" test ! -s "$T/sbin.log"
+rm -rf "$T"
+
+echo "== Einstellungen aus der Kopplung: settings.txt hat Vorrang, ungültige Werte bleiben draußen"
+setup
+install -d -m 0700 "$T/opt/config"
+printf 'ZIGBEE=on\nTIMEZONE=Europe/Berlin\n' >"$T/boot/gatecontrol/settings.txt"
+# shellcheck disable=SC2016  # absichtlich unausgewertet
+{ valid_env; printf '%s\n' "GC_PI_TIMEZONE=Europe/Vienna" "GC_PI_ZIGBEE=off" 'GC_PI_SSH_AUTHORIZED_KEY=ssh-ed25519 $(touch x)'; } >"$T/opt/config/gateway.env"
+expect "Exit 0" run_start
+expect "settings.txt unverändert" test "$(cat "$T/boot/gatecontrol/settings.txt")" = $'ZIGBEE=on\nTIMEZONE=Europe/Berlin'
+expect "kein Lauf von gatecontrol-settings" test ! -s "$T/sbin.log"
+rm -rf "$T"
+
+echo "== eingebautes WLAN beim Start aus (der Chip kann nach gatecontrol-settings erscheinen)"
+setup
+mmc="$T/sys/devices/platform/soc/fe300000.mmcnr/mmc_host/mmc1/mmc1:0001/mmc1:0001:1"
+mkdir -p "$mmc/ieee80211/phy0" "$T/sys/class/rfkill/rfkill0"
+ln -s "$mmc" "$mmc/ieee80211/phy0/device"
+ln -s "$mmc/ieee80211/phy0" "$T/sys/class/rfkill/rfkill0/device"
+echo wlan >"$T/sys/class/rfkill/rfkill0/type"; echo 0 >"$T/sys/class/rfkill/rfkill0/soft"
+expect "Exit 0" run_start
+expect "eingebautes WLAN gesperrt" test "$(cat "$T/sys/class/rfkill/rfkill0/soft")" = 1
 rm -rf "$T"
 
 echo "== ohne gateway.env, Hostname aus dem Imager bleibt"

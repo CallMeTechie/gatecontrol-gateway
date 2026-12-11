@@ -1,7 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
 const os = require('node:os');
 const net = require('node:net');
+const path = require('node:path');
 
 const WG_INTERFACE = 'gatecontrol0';
 
@@ -109,6 +111,12 @@ function _isPrivateIpv4(ip) {
  * `ifaces` is injectable for tests.
  */
 function primaryLanIp(defaultGwIp, ifaces = os.networkInterfaces()) {
+  const hit = _primaryLan(defaultGwIp, ifaces);
+  return hit ? hit.address : null;
+}
+
+// The candidate primaryLanIp reports, with its interface: { address, iface } or null.
+function _primaryLan(defaultGwIp, ifaces) {
   const cands = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!isPhysicalLan(name)) continue;
@@ -117,16 +125,38 @@ function primaryLanIp(defaultGwIp, ifaces = os.networkInterfaces()) {
       if (!addr.address || !addr.netmask) continue;
       if (isExcluded(addr.address)) continue;                  // Notleitung: kein LAN
       if (!_isPrivateIpv4(addr.address)) continue;            // excludes public, loopback, link-local
-      cands.push({ address: addr.address, network: networkAddress(addr.address, addr.netmask),
+      cands.push({ address: addr.address, iface: name, network: networkAddress(addr.address, addr.netmask),
         prefix: netmaskToPrefix(addr.netmask) });
     }
   }
   if (cands.length === 0) return null;
   if (defaultGwIp) {
     const hit = cands.find(c => ipInCidr(defaultGwIp, c.network, c.prefix));
-    if (hit) return hit.address;
+    if (hit) return hit;
   }
-  return cands[0].address;                                     // deterministic fallback
+  return cands[0];                                             // deterministic fallback
+}
+
+const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,15}$/;
+
+/**
+ * Does the home network reach this host over WLAN? true when the interface of
+ * lan_ip is a wireless one (/sys/class/net/<iface>/wireless or phy80211 —
+ * the host's view with network_mode host), false for a wired one, null without
+ * a LAN address. Reported as `lan_wifi`: gateways run on the LAN cable, the
+ * portal asks a Pi with a LAN port on WLAN to switch (the Pi Zero 2 W has only
+ * WLAN — the server knows it from the board name). `ifaces` / `sysRoot` are
+ * injectable for tests.
+ */
+function lanWifi(defaultGwIp, ifaces = os.networkInterfaces(), sysRoot = '/sys') {
+  const hit = _primaryLan(defaultGwIp, ifaces);
+  if (!hit || !IFACE_RE.test(hit.iface)) return null;
+  const dir = path.join(sysRoot, 'class', 'net', hit.iface);
+  try {
+    return fs.existsSync(path.join(dir, 'wireless')) || fs.existsSync(path.join(dir, 'phy80211'));
+  } catch {
+    return null;
+  }
 }
 
 // ─── IPv6 home networks ──────────────────────────────────────────────────
@@ -225,7 +255,7 @@ function primaryLanIp6(ifaces = os.networkInterfaces()) {
 }
 
 module.exports = {
-  lanSubnets, primaryLanIp, isPhysicalLan, netmaskToPrefix, networkAddress, ipInCidr,
+  lanSubnets, primaryLanIp, lanWifi, isPhysicalLan, netmaskToPrefix, networkAddress, ipInCidr,
   isPrivateIpv4: _isPrivateIpv4,
   isUlaIpv6, lanSubnets6, primaryLanIp6, excludeAddresses,
 };

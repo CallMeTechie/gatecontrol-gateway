@@ -90,3 +90,25 @@ test('lanSubnets falls back to first when defaultGwIp matches no subnet', () => 
   assert.equal(subs.filter(s => s.primary).length, 1);
   assert.equal(subs[0].primary, true);
 });
+
+test('lanWifi: the interface of lan_ip is wireless → true, wired → false, no LAN → null', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { lanWifi } = require('../src/discovery/lanInterfaces');
+  const sys = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-sys-'));
+  try {
+    fs.mkdirSync(path.join(sys, 'class', 'net', 'wlan0', 'wireless'), { recursive: true });
+    fs.mkdirSync(path.join(sys, 'class', 'net', 'eth0'), { recursive: true });
+    const wlan = { wlan0: [{ address: '192.168.1.60', netmask: '255.255.255.0', family: 'IPv4', internal: false }] };
+    assert.equal(lanWifi('192.168.1.1', wlan, sys), true);
+    assert.equal(lanWifi('192.168.1.1', FAKE, sys), false);
+    // cable and WLAN in the same LAN: the one with the default route counts
+    const both = { ...FAKE, wlan0: [{ address: '192.168.7.60', netmask: '255.255.255.0', family: 'IPv4', internal: false }] };
+    assert.equal(lanWifi('192.168.1.1', both, sys), false);
+    assert.equal(lanWifi('192.168.7.1', both, sys), true);
+    assert.equal(lanWifi('192.168.1.1', { lo: FAKE.lo }, sys), null);
+    // an odd interface name never becomes a path
+    assert.equal(lanWifi(null, { '../../x': wlan.wlan0 }, sys), null);
+  } finally { fs.rmSync(sys, { recursive: true, force: true }); }
+});

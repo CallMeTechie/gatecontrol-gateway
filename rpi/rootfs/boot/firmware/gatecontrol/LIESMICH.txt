@@ -1,14 +1,15 @@
 GateControl Home Gateway — Raspberry Pi
 =======================================
 
-Am einfachsten: In GateControl beim Einrichten des Gateways die Datei
-gatecontrol-setup.zip herunterladen und ihren Inhalt direkt auf das Laufwerk
-"bootfs" entpacken (Ordner "gatecontrol" mit gateway.env und settings.txt;
-vorhandene Dateien ersetzen). SD-Karte in den Pi, Strom an – fertig.
-
-Ohne Dateien: Pi mit LAN-Kabel starten, im Browser im Heimnetz
-http://gatecontrol.local öffnen und Serveradresse und Einrichtungscode aus
+Pi mit LAN-Anschluss (Pi 5, 4, 3 B+) – ohne Dateien: Pi mit LAN-Kabel
+starten, im Browser im Heimnetz http://gatecontrol.local öffnen (sonst
+http://<Adresse des Pi>:8642) und Serveradresse und Einrichtungscode aus
 GateControl eingeben (Gateways > Gateway hinzufügen).
+
+Pi Zero 2 W (kein LAN-Anschluss, WLAN): in GateControl die Datei
+gatecontrol-setup.zip herunterladen und ihren Inhalt DIREKT auf das Laufwerk
+"bootfs" entpacken – nicht in einen Unterordner. Richtig ist
+bootfs/gatecontrol/gateway.env (und settings.txt). SD-Karte in den Pi, Strom an.
 
 Von Hand:
 1. In GateControl das Gateway anlegen und die Datei gateway.env
