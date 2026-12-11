@@ -73,6 +73,9 @@ function setup({ tunnelUp = true, portTaken = () => false } = {}) {
   return { m, dir, vpnCert, conf, listeners, read, reload, cleanup, changes: () => changes };
 }
 
+// Port 8884 = eine Listener-Zeile; nicht irgendwo „8884“ im Text (zufällige Werte der Datei können die Ziffern enthalten)
+const has8884 = (conf) => /^listener 8884\b/m.test(conf);
+
 test('Unterschalter fehlt (Standard, älterer Server): alles wie in 1.44.0 – kein Port 8884, kein tls-self/', async () => {
   const t = setup();
   try {
@@ -81,12 +84,12 @@ test('Unterschalter fehlt (Standard, älterer Server): alles wie in 1.44.0 – k
     t.m.applyVpnCert(VPN);
     assert.deepStrictEqual(t.listeners(), ['listener 1883 127.0.0.1', `listener 1883 ${LAN}`, `listener 8883 ${LAN}`, `listener 8883 ${TUNNEL}`]);
     assert.ok(!fs.existsSync(path.join(t.dir, 'tls-self')));
-    assert.ok(!t.conf().includes('8884'));
+    assert.ok(!has8884(t.conf()));
     assert.strictEqual(t.m.status().tlsFp, undefined);
     assert.deepStrictEqual(t.m.fingerprintPortTelemetry(), { enabled: false, port: 8884, state: 'off', tunnel: null });
     // fingerprint_port ohne vpn_cert ist wirkungslos
     t.m.applyVpnCert({ fingerprint_port: true });
-    assert.ok(!t.conf().includes('8884'));
+    assert.ok(!has8884(t.conf()));
     assert.strictEqual(t.m.status().tlsSource, 'self');
     assert.strictEqual(t.m.fingerprintPortTelemetry().enabled, false);
   } finally { await t.cleanup(); }
@@ -190,7 +193,7 @@ test('Unterschalter oder Gerätezertifikat aus: tls-self/ wird entfernt, conf wi
     t.m.applyVpnCert(FP);
     t.m.applyVpnCert(undefined);
     assert.ok(!fs.existsSync(path.join(t.dir, 'tls-self')));
-    assert.ok(!t.conf().includes('8884'));
+    assert.ok(!has8884(t.conf()));
     assert.strictEqual(t.m.status().tlsSource, 'self');
   } finally { await t.cleanup(); }
 });
@@ -237,7 +240,7 @@ test('buildConf: 8884 nur neben dem Gerätezertifikat; TLS_FP_PORT', () => {
   assert.strictEqual(broker.TLS_FP_PORT, 8884);
   const tlsFiles = { certfile: '/x/tls/server.crt', keyfile: '/x/tls/server.key', sha256: 'ab', source: 'self', extraAddrs: [] };
   const fp = { certfile: '/x/tls-self/server.crt', keyfile: '/x/tls-self/server.key', sha256: 'cd', extraAddrs: [TUNNEL, 'kein-ip'] };
-  assert.ok(!broker.buildConf({ dir: '/x', listenAddrs: [LAN], tls: tlsFiles, fp }).includes('8884'), 'mit dem selbst erzeugten auf 8883 kein zweiter Port');
+  assert.ok(!has8884(broker.buildConf({ dir: '/x', listenAddrs: [LAN], tls: tlsFiles, fp })), 'mit dem selbst erzeugten auf 8883 kein zweiter Port');
   const conf = broker.buildConf({ dir: '/x', listenAddrs: [LAN], tls: { ...tlsFiles, source: 'vpn-cert', wildcard: WILDCARD }, fp }).split('\n');
   assert.ok(conf.includes(`listener 8884 ${LAN}`));
   assert.ok(conf.includes(`listener 8884 ${TUNNEL}`));
