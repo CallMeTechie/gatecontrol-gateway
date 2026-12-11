@@ -117,6 +117,8 @@ async function main() {
       ctx?.featureMgr?.stop();
       // Selbsttest: laufende Probe abbrechen, Rückbau abwarten (≤ 8 s)
       await ctx?.platformCheck?.stop();
+      // Haus-Failover: keepalived ordentlich beenden – der Partner übernimmt die Router-Adresse sofort
+      await ctx?.houseMgr?.stop();
       ctx?.uplinkMgr?.stop();
       // DHCP-Rolle: nur den Takt; Kea im Dienst dhcp läuft weiter (Updates unterbrechen die Adressvergabe nicht)
       ctx?.dhcpMgr?.stop();

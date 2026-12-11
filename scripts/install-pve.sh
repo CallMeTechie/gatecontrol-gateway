@@ -408,11 +408,15 @@ step '1/4' 'apt update + base packages (~30 s)'
 # WG_DNS is set. Without it wg-quick aborts with "resolvconf: command
 # not found" (exit 127) before the WG link is up. Debian 12 standard
 # LXC template doesn't ship it.
+# keepalived + conntrack: Haus-Failover (docs/house-failover.md) – schwebende Router-Adresse (VRRP) und das
+# Vergessen der Verbindungen beim Wegwechsel. Beide laufen nur, wenn der Server es einschaltet.
 apt-get update -q
 apt-get install -y -q \
   curl ca-certificates gnupg jq tar \
   wireguard-tools iproute2 iptables \
-  openresolv
+  openresolv keepalived conntrack
+# das Paket keepalived bringt einen eigenen Dienst mit – das Gateway startet seinen keepalived selbst
+systemctl disable --now keepalived >/dev/null 2>&1 || true
 
 step '2/4' 'installing Node.js 24 (~60 s)'
 # gatecontrol-node.sh: pushed by the host script (build_node_script) —

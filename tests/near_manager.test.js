@@ -17,7 +17,7 @@ function makeIO({ pgrepsRunning = [] } = {}) {
     exec: async (bin, args) => {
       calls.push({ bin, args: args ? [...args] : [] });
       // pgrep keepalived probe (sh -c 'pgrep keepalived ...')
-      if (bin === 'sh' && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('pgrep'))) {
+      if (bin === 'sh' && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('kill -0'))) {
         const yes = pgrepsRunning[pgrepIdx++] ?? false;
         return { ok: true, stdout: yes ? 'yes' : 'no' };
       }
@@ -66,7 +66,7 @@ describe('NearManager.apply', () => {
 
     const problematicCalls = io.calls.filter(c =>
       c.bin === 'keepalived' || c.bin === 'iptables' ||
-      (c.bin === 'sh' && c.args.some(a => typeof a === 'string' && (a.includes('pkill') || a.includes('HUP') || a.includes('pgrep'))))
+      (c.bin === 'sh' && c.args.some(a => typeof a === 'string' && (a.includes('kill') || a.includes('HUP'))))
     );
     assert.equal(problematicCalls.length, 0, `expected no keepalived/iptables/sh exec calls, got: ${JSON.stringify(problematicCalls)}`);
     assert.deepEqual(Object.keys(io.files), [], 'expected no config writeFile');
@@ -114,8 +114,8 @@ describe('NearManager.apply', () => {
     assert.deepEqual(iptablesDel.args, ['-t', 'nat', '-D', 'PREROUTING', '-d', '192.168.2.250', '-p', 'tcp', '--dport', '445', '-j', 'REDIRECT', '--to-ports', '14450']);
 
     const pkill = io.calls.find(c =>
-      c.bin === 'sh' && c.args.some(a => typeof a === 'string' && a.includes('pkill keepalived'))
+      c.bin === 'sh' && c.args.some(a => typeof a === 'string' && a.includes('kill "$p"') && a.includes('/run/keepalived/keepalived.pid'))
     );
-    assert.ok(pkill, 'expected pkill keepalived call');
+    assert.ok(pkill, 'expected the own keepalived (pid file) to be stopped');
   });
 });

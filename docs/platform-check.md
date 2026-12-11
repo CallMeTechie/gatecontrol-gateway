@@ -47,7 +47,9 @@ telemetry.platformCheckRun = { at, durationMs, trigger: 'start'|'manual', handle
 
 Die Fähigkeiten `routing`, `vip`, `dhcp` meldet das Gateway erst in den
 Schritten, die die Funktion auch ausführen – `dhcp` seit Schritt 3,
-`dhcp-ha` seit Schritt 4 ([dhcp.md](dhcp.md)). `platform-check` heißt nur: die
+`dhcp-ha` seit Schritt 4 ([dhcp.md](dhcp.md)), `house-failover` seit
+Schritt 5 ([house-failover.md](house-failover.md)): das Haus-Failover läuft
+nur, wenn `routing` **und** `vip` bestanden sind. `platform-check` heißt nur: die
 Einträge oben und „Erneut prüfen“ gibt es.
 
 ## Schalter (Config-Pull)

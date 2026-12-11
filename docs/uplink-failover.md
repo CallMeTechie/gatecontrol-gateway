@@ -154,3 +154,17 @@ Der Selbsttest entscheidet; das Portal zeigt den Grund.
   kein NAT, kein DHCP (spätere Schritte).
 * Dienste des Gateways, die auf allen Adressen lauschen (DNS-Filter, MQTT), sind
   auch unter der zweiten Adresse erreichbar – wie unter der LAN-Adresse.
+
+## Haus-Failover (Schritt 5)
+
+Das Haus-Failover ([house-failover.md](house-failover.md)) folgt dem Weg
+dieses Gateways: ist die Notleitung eingerichtet und aktiv
+(`houseView()`), leitet das Gateway, das die Router-Adresse hält, die
+ausgewählten Geräte über den Ersatzrouter (eigene Tabelle 7310, MASQUERADE
+auf die zweite Adresse). Seine Ereignisse (`house_role`, `house_path`,
+`house_volume`) gehen mit diesem Bericht (`pushEvent`). Der Topf „Geräte“
+steht neben dem der Gateways: `telemetry.uplink.bytes.devToday` /
+`devMonth`. Das Limit der Notleitung (`limitMb`) gilt weiter nur für den
+eigenen Verkehr der Gateways und sperrt nie Heartbeat oder Alarme; die
+Geräte haben ihre eigenen Grenzen.
+

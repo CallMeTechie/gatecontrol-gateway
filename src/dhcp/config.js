@@ -16,11 +16,15 @@
 //     dns: { mode: 'self'|'router'|'list', servers: [] }   Option 6 (self = DNS-Filter dieses Gateways)
 //     reservations: [{ mac, ip, name }],   feste Adressen (≤ 512)
 //     ha: { role, port, peers: [{ name, ip, role, cert }], pending }   Schritt 4 (ha.js): Ausfallschutz
+//     house: { router, dns: [], devices: [{ mac, ip }] }   Schritt 5 (Haus-Failover, docs/house-failover.md): die
+//                                      ausgewählten Geräte bekommen die schwebende Router-Adresse (Option 3) und
+//                                      die DNS-Filter der Gateways (Option 6) – über ihre Reservierung
 //   }
 //
 // buildKea(cfg, env) → Kea-JSON: raw sockets auf genau der LAN-Schnittstelle, memfile-Leases,
 // ohne Multi-Threading, Lease-Zeit über die Klasse KNOWN (reserviert) bzw. Standard, Pools um
-// Ausnahmen, eigene Adresse, Router und DNS herum.
+// Ausnahmen, eigene Adresse, Router und DNS herum. Haus-Failover: Optionen je Reservierung (die
+// Reservierung schlägt Subnetz und Klassen; Geräte ohne Reservierung bekommen eine mit der Adresse vom Server).
 
 const { parseIpv4, ipToInt, intToIp, maskOf } = require('../uplink/net');
 const HA = require('./ha');
@@ -33,6 +37,7 @@ const LEASE_NEW_DEFAULT_S = 12 * 3600;
 const MAX_EXCLUDES = 16;
 const MAX_RESERVATIONS = 512;
 const MAX_POOLS = 32;
+const MAX_HOUSE_DEVICES = 64;
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,15}$/;
 
@@ -173,8 +178,11 @@ function normalizeDhcp(raw) {
     for (let i = reservations.length - 1; i >= 0; i--) if (peerIps.has(reservations[i].ip)) reservations.splice(i, 1);
     dropped += before - reservations.length;
   }
+  // Schritt 5: Haus-Failover – ausgewählte Geräte bekommen die schwebende Router-Adresse
+  const house = normalizeHousePart(raw.house, net, { self, router, reservations, peers: ha ? ha.peers.map((p) => p.ip) : [] });
   // die Adressen ALLER Partner liegen nie im Pool – so sind die Pools auf allen Partnern gleich
   const holes = [ipToInt(self), ipToInt(router), ...excludes.map((x) => [ipToInt(x.start), ipToInt(x.end)])];
+  if (house) holes.push(ipToInt(house.router));
   if (ha) for (const p of ha.peers) holes.push(ipToInt(p.ip));
   for (const s of dns.servers) if (hostIn(s, net)) holes.push(ipToInt(s));
   const pools = splitPools(ipToInt(rs), ipToInt(re), holes);
@@ -197,8 +205,37 @@ function normalizeDhcp(raw) {
     reservations,
     dropped,
     ha,
+    house,
     problem: null,
   };
+}
+
+/**
+ * features.dhcp.house → { router, dns, devices: [{ mac, ip }] } | null. Ungültiges wird verworfen, nie das Ganze:
+ * ohne gültige Router-Adresse kein Haus-Teil (alle Geräte bekommen den Heimrouter wie bisher). Ein Gerät mit
+ * Reservierung behält deren Adresse; eines ohne bekommt eine Reservierung mit der Adresse vom Server, wenn sie frei ist.
+ */
+function normalizeHousePart(raw, net, { self, router, reservations, peers }) {
+  if (!isObj(raw)) return null;
+  const vip = isV4(raw.router) ? raw.router.trim() : '';
+  if (!hostIn(vip, net) || vip === self || vip === router || peers.includes(vip) || reservations.some((r) => r.ip === vip)) return null;
+  const dns = [...new Set((Array.isArray(raw.dns) ? raw.dns : []).filter(isV4).map((x) => x.trim()).filter(usableHost))].slice(0, 2);
+  const byMac = new Map(reservations.map((r) => [r.mac, r]));
+  const used = new Set([self, router, vip, ...peers, ...reservations.map((r) => r.ip)]);
+  const devices = [];
+  const seen = new Set();
+  for (const x of Array.isArray(raw.devices) ? raw.devices.slice(0, MAX_HOUSE_DEVICES) : []) {
+    const mac = isObj(x) ? normMac(x.mac) : null;
+    if (!mac || seen.has(mac)) continue;
+    const r = byMac.get(mac);
+    if (r) { seen.add(mac); devices.push({ mac, ip: r.ip, reserved: true }); continue; }
+    const ip = isObj(x) && isV4(x.ip) ? x.ip.trim() : '';
+    if (!hostIn(ip, net) || used.has(ip)) continue;
+    seen.add(mac);
+    used.add(ip);
+    devices.push({ mac, ip, reserved: false });
+  }
+  return { router: vip, dns, devices };
 }
 
 /**
@@ -229,7 +266,12 @@ function dnsServers(cfg) {
 function buildKea(cfg, { iface, leaseFile, ha = null }) {
   if (!IFACE_RE.test(iface || '')) throw new Error('bad iface');
   if (typeof leaseFile !== 'string' || !leaseFile.startsWith('/')) throw new Error('bad lease file');
-  const reservations = cfg.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}) }));
+  // Haus-Failover: die Reservierung der ausgewählten Geräte trägt Option 3 (Router-Adresse) und Option 6 (DNS-Filter)
+  const house = cfg.house || null;
+  const houseOpts = house ? [{ name: 'routers', data: house.router }, ...(house.dns.length ? [{ name: 'domain-name-servers', data: house.dns.join(', ') }] : [])] : null;
+  const houseMacs = new Set(house ? house.devices.map((d) => d.mac) : []);
+  const reservations = cfg.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}), ...(houseMacs.has(r.mac) ? { 'option-data': houseOpts } : {}) }));
+  if (house) for (const d of house.devices) if (!d.reserved) reservations.push({ 'hw-address': d.mac, 'ip-address': d.ip, 'option-data': houseOpts });
   const haPart = cfg.ha && ha ? HA.haKea(cfg.ha, ha) : null;
   return {
     Dhcp4: {
@@ -262,6 +304,6 @@ function buildKea(cfg, { iface, leaseFile, ha = null }) {
 }
 
 module.exports = {
-  normalizeDhcp, checkLan, buildKea, dnsServers, splitPools, poolSize, parseSubnet, hostIn, normMac, hostnameOf,
+  normalizeDhcp, normalizeHousePart, checkLan, buildKea, dnsServers, splitPools, poolSize, parseSubnet, hostIn, normMac, hostnameOf,
   LEASE_KNOWN_DEFAULT_S, LEASE_NEW_DEFAULT_S, MAX_RESERVATIONS, MAX_EXCLUDES,
 };

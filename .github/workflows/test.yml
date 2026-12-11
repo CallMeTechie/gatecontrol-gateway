@@ -201,6 +201,29 @@ jobs:
       - name: Drei Gateways mit Ausfallschutz im Netz-Namensraum
         run: sudo unshare -nm "$(command -v node)" tests/live/dhcp-ha-live.js
 
+  house:
+    # Haus-Failover (docs/house-failover.md): zwei Gateways mit echtem keepalived (VRRP, Unicast, Kennwort), ein Gerät
+    # mit der Router-Adresse, Heimrouter und Ersatzrouter mit NAT, ein Server – in eigenen Netz-Namensräumen.
+    # Festnetz weg → Verkehr über den Ersatzrouter (MASQUERADE); MASTER weg → BACKUP übernimmt; nopreempt; Abbruch
+    # und Ausschalten räumen alles ab. Mit iptables (nf_tables) und iptables-legacy.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+      - run: npm ci
+        env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+      - name: keepalived, conntrack, iptables-legacy; der Dienst des Pakets bleibt aus
+        run: |
+          sudo apt-get install -y keepalived conntrack iptables iproute2 || (sudo apt-get update && sudo apt-get install -y keepalived conntrack iptables iproute2)
+          sudo systemctl disable --now keepalived || true
+          keepalived --version 2>&1 | head -1
+      - name: iptables (nf_tables)
+        run: sudo unshare -nm "$(command -v node)" tests/live/house-live.js
+      - name: iptables-legacy
+        run: sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/house-live.js
+
   lint:
     runs-on: ubuntu-latest
     steps:

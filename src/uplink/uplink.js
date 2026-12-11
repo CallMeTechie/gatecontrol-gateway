@@ -499,6 +499,22 @@ class UplinkManager {
   /** Beim Beenden des Prozesses: Regeln bleiben (der nächste Start übernimmt sie oder räumt auf). */
   stop() { this.loop.stop(); }
 
+  /**
+   * Haus-Failover (src/house): sein Weg folgt dem dieses Gateways – eingerichtet (Ersatzrouter, zweite Adresse) und
+   * im Notbetrieb? Nie für andere Zwecke.
+   */
+  houseView() {
+    const a = this.cfg.enabled && this.applied ? { router: this.applied.router, address: this.applied.address, prefix: this.applied.prefix, iface: this.applied.iface } : null;
+    return { applied: a, failover: !!a && this.machine.state === 'failover' };
+  }
+
+  /** Ereignis des Haus-Failovers (house_role, house_path, house_volume) – geht mit dem nächsten Bericht an den Server. */
+  pushEvent(e) {
+    if (!e || typeof e.kind !== 'string' || !/^house_[a-z]{1,16}$/.test(e.kind)) return;
+    this._event(e);
+    this._save();
+  }
+
   telemetry() {
     const cfg = this.cfg;
     const m = this.machine;

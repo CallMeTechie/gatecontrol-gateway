@@ -8,11 +8,12 @@ const WG_INTERFACE = 'gatecontrol0';
 // Adressen, die nicht als Heimnetz zählen: die zweite Adresse der Notleitung im Netz des
 // Ersatzrouters (src/uplink, docs/uplink-failover.md) – sonst würde dieses Netz gescannt und als
 // LAN gemeldet.
-let excluded = new Set();
-function excludeAddresses(list) {
-  excluded = new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === 'string'));
+// je Herkunft eine Liste (Notleitung: zweite Adresse, Haus-Failover: Router-Adresse) – jede ersetzt nur ihre eigene
+const excluded = new Map();
+function excludeAddresses(list, owner = 'uplink') {
+  excluded.set(String(owner), new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === 'string')));
 }
-function isExcluded(address) { return excluded.has(address); }
+function isExcluded(address) { for (const s of excluded.values()) if (s.has(address)) return true; return false; }
 
 // Canonical physical-LAN interface filter — the single source of truth for what
 // counts as a scannable LAN interface. Excludes loopback, WireGuard (the
