@@ -19,6 +19,8 @@
 //     house: { router, dns: [], devices: [{ mac, ip }] }   Schritt 5 (Haus-Failover, docs/house-failover.md): die
 //                                      ausgewählten Geräte bekommen die schwebende Router-Adresse (Option 3) und
 //                                      die DNS-Filter der Gateways (Option 6) – über ihre Reservierung
+//            routerB, devices[].via   Schritt 6 (Lastverteilung): zweite Router-Adresse B; Geräte mit via: 'B'
+//                                      bekommen sie als Option 3, alle anderen ausgewählten Adresse A
 //   }
 //
 // buildKea(cfg, env) → Kea-JSON: raw sockets auf genau der LAN-Schnittstelle, memfile-Leases,
@@ -183,6 +185,7 @@ function normalizeDhcp(raw) {
   // die Adressen ALLER Partner liegen nie im Pool – so sind die Pools auf allen Partnern gleich
   const holes = [ipToInt(self), ipToInt(router), ...excludes.map((x) => [ipToInt(x.start), ipToInt(x.end)])];
   if (house) holes.push(ipToInt(house.router));
+  if (house && house.routerB) holes.push(ipToInt(house.routerB));
   if (ha) for (const p of ha.peers) holes.push(ipToInt(p.ip));
   for (const s of dns.servers) if (hostIn(s, net)) holes.push(ipToInt(s));
   const pools = splitPools(ipToInt(rs), ipToInt(re), holes);
@@ -211,7 +214,7 @@ function normalizeDhcp(raw) {
 }
 
 /**
- * features.dhcp.house → { router, dns, devices: [{ mac, ip }] } | null. Ungültiges wird verworfen, nie das Ganze:
+ * features.dhcp.house → { router, routerB, dns, devices: [{ mac, ip, via }] } | null. Ungültiges wird verworfen, nie das Ganze:
  * ohne gültige Router-Adresse kein Haus-Teil (alle Geräte bekommen den Heimrouter wie bisher). Ein Gerät mit
  * Reservierung behält deren Adresse; eines ohne bekommt eine Reservierung mit der Adresse vom Server, wenn sie frei ist.
  */
@@ -220,22 +223,26 @@ function normalizeHousePart(raw, net, { self, router, reservations, peers }) {
   const vip = isV4(raw.router) ? raw.router.trim() : '';
   if (!hostIn(vip, net) || vip === self || vip === router || peers.includes(vip) || reservations.some((r) => r.ip === vip)) return null;
   const dns = [...new Set((Array.isArray(raw.dns) ? raw.dns : []).filter(isV4).map((x) => x.trim()).filter(usableHost))].slice(0, 2);
+  // Lastverteilung: Adresse B wie A geprüft; ungültig → ohne B (alle ausgewählten Geräte bekommen A)
+  const vb = isV4(raw.routerB) ? raw.routerB.trim() : '';
+  const routerB = vb && hostIn(vb, net) && vb !== vip && vb !== self && vb !== router && !peers.includes(vb) && !reservations.some((r) => r.ip === vb) ? vb : null;
   const byMac = new Map(reservations.map((r) => [r.mac, r]));
-  const used = new Set([self, router, vip, ...peers, ...reservations.map((r) => r.ip)]);
+  const used = new Set([self, router, vip, ...(routerB ? [routerB] : []), ...peers, ...reservations.map((r) => r.ip)]);
   const devices = [];
   const seen = new Set();
   for (const x of Array.isArray(raw.devices) ? raw.devices.slice(0, MAX_HOUSE_DEVICES) : []) {
     const mac = isObj(x) ? normMac(x.mac) : null;
     if (!mac || seen.has(mac)) continue;
     const r = byMac.get(mac);
-    if (r) { seen.add(mac); devices.push({ mac, ip: r.ip, reserved: true }); continue; }
+    const via = routerB && x.via === 'B' ? 'B' : 'A';
+    if (r) { seen.add(mac); devices.push({ mac, ip: r.ip, reserved: true, via }); continue; }
     const ip = isObj(x) && isV4(x.ip) ? x.ip.trim() : '';
     if (!hostIn(ip, net) || used.has(ip)) continue;
     seen.add(mac);
     used.add(ip);
-    devices.push({ mac, ip, reserved: false });
+    devices.push({ mac, ip, reserved: false, via });
   }
-  return { router: vip, dns, devices };
+  return { router: vip, routerB, dns, devices };
 }
 
 /**
@@ -267,11 +274,12 @@ function buildKea(cfg, { iface, leaseFile, ha = null }) {
   if (!IFACE_RE.test(iface || '')) throw new Error('bad iface');
   if (typeof leaseFile !== 'string' || !leaseFile.startsWith('/')) throw new Error('bad lease file');
   // Haus-Failover: die Reservierung der ausgewählten Geräte trägt Option 3 (Router-Adresse) und Option 6 (DNS-Filter)
+  // Lastverteilung (Schritt 6): je Gerät Adresse A oder B als Option 3 – laut fester Verteilung vom Server
   const house = cfg.house || null;
-  const houseOpts = house ? [{ name: 'routers', data: house.router }, ...(house.dns.length ? [{ name: 'domain-name-servers', data: house.dns.join(', ') }] : [])] : null;
-  const houseMacs = new Set(house ? house.devices.map((d) => d.mac) : []);
-  const reservations = cfg.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}), ...(houseMacs.has(r.mac) ? { 'option-data': houseOpts } : {}) }));
-  if (house) for (const d of house.devices) if (!d.reserved) reservations.push({ 'hw-address': d.mac, 'ip-address': d.ip, 'option-data': houseOpts });
+  const optsFor = (via) => [{ name: 'routers', data: via === 'B' && house.routerB ? house.routerB : house.router }, ...(house.dns.length ? [{ name: 'domain-name-servers', data: house.dns.join(', ') }] : [])];
+  const houseBy = new Map(house ? house.devices.map((d) => [d.mac, d]) : []);
+  const reservations = cfg.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}), ...(houseBy.has(r.mac) ? { 'option-data': optsFor(houseBy.get(r.mac).via) } : {}) }));
+  if (house) for (const d of house.devices) if (!d.reserved) reservations.push({ 'hw-address': d.mac, 'ip-address': d.ip, 'option-data': optsFor(d.via) });
   const haPart = cfg.ha && ha ? HA.haKea(cfg.ha, ha) : null;
   return {
     Dhcp4: {

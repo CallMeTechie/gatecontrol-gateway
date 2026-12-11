@@ -131,7 +131,7 @@ describe('keepalived', () => {
     const c = N.checkScript('/run/gc-house');
     assert.ok(c.includes('= ok ] || exit 1') && c.includes('-lt 30'));
     const n = N.notifyScript('/run/gc-house');
-    assert.ok(n.includes('MASTER|BACKUP|FAULT|STOP') && n.includes('/run/gc-house/state'));
+    assert.ok(n.includes('MASTER|BACKUP|FAULT|STOP') && n.includes('GC_HOUSE) f=state ;;') && n.includes('mv /run/gc-house/$f.tmp /run/gc-house/$f'));
     assert.deepEqual(N.parseState('MASTER 1765400000\n'), { state: 'MASTER', at: 1765400000000 });
     assert.equal(N.parseState('nonsense'), null);
   });
@@ -156,7 +156,8 @@ describe('Kea: ausgewählte Geräte bekommen die Router-Adresse (Option 3) und d
   const env = { iface: 'eth0', leaseFile: '/gc-dhcp/leases/kea-leases4.csv' };
   it('Reservierung behält ihre Adresse und bekommt die Optionen; ein Gerät ohne Reservierung bekommt eine', () => {
     const cfg = C.normalizeDhcp(raw);
-    assert.deepEqual(cfg.house.devices, [{ mac: '00:00:5e:00:53:01', ip: '198.51.100.50', reserved: true }, { mac: '00:00:5e:00:53:03', ip: '198.51.100.52', reserved: false }]);
+    assert.deepEqual(cfg.house.devices, [{ mac: '00:00:5e:00:53:01', ip: '198.51.100.50', reserved: true, via: 'A' }, { mac: '00:00:5e:00:53:03', ip: '198.51.100.52', reserved: false, via: 'A' }]);
+    assert.equal(cfg.house.routerB, null);
     const k = C.buildKea(cfg, env).Dhcp4;
     const res = k.subnet4[0].reservations;
     const gong = res.find((r) => r['hw-address'] === '00:00:5e:00:53:01');
@@ -204,5 +205,119 @@ describe('DNS-Filter „nur IPv4“', () => {
     const d = normalizeDns({ enabled: true, ipv4Only: ['00:00:5E:00:53:01', 'kaputt', '00:00:5e:00:53:01'] });
     assert.deepEqual(d.ipv4Only, ['00:00:5e:00:53:01']);
     assert.deepEqual(normalizeDns({ enabled: true }).ipv4Only, []);
+  });
+});
+
+// ─── Schritt 6: Lastverteilung mit zwei Router-Adressen ───────────────────
+
+describe('Lastverteilung: features.house.b prüfen', () => {
+  const LB = { ...BASE, b: { vip: '198.51.100.11', vrid: 43, priority: 100, devices: ['198.51.100.51'] }, preemptDelayS: 60 };
+  it('gültig → B mit eigener Kennung und Priorität, Geräte je Adresse', () => {
+    const c = normalizeHouse(LB);
+    assert.deepEqual(c.b, { vip: '198.51.100.11', vrid: 43, priority: 100, devices: ['198.51.100.51'] });
+    assert.deepEqual(c.devicesA, ['198.51.100.50']);
+    assert.equal(c.preemptDelayS, 60);
+    assert.equal(c.problemB, null);
+  });
+  it('ohne B: alles wie in Schritt 5 (nopreempt, alle Geräte an A)', () => {
+    const c = normalizeHouse(BASE);
+    assert.equal(c.b, null);
+    assert.deepEqual(c.devicesA, BASE.devices);
+    assert.equal(c.preemptDelayS, 0);
+    assert.equal(c.block, null);
+  });
+  it('ungültiges B schaltet A nicht ab – nur B bleibt weg, mit Grund', () => {
+    for (const [b, why] of [
+      [{ ...LB.b, vip: BASE.vip }, 'bad_vip_b'], [{ ...LB.b, vip: BASE.router }, 'bad_vip_b'], [{ ...LB.b, vip: '198.51.100.21' }, 'bad_vip_b'],
+      [{ ...LB.b, vip: '198.51.100.50' }, 'bad_vip_b'], [{ ...LB.b, vip: '192.0.2.11' }, 'bad_vip_b'], [{ ...LB.b, vrid: 42 }, 'bad_vrid_b'],
+      [{ ...LB.b, vrid: 0 }, 'bad_vrid_b'], [{ ...LB.b, priority: 255 }, 'bad_priority_b'], ['x', 'bad_b'],
+    ]) {
+      const c = normalizeHouse({ ...LB, b });
+      assert.equal(c.enabled, true);
+      assert.equal(c.b, null);
+      assert.equal(c.problemB, why, JSON.stringify(b));
+    }
+  });
+  it('Geräte von B nur aus der Liste der ausgewählten Geräte', () => {
+    const c = normalizeHouse({ ...LB, b: { ...LB.b, devices: ['198.51.100.51', '198.51.100.99', 7] } });
+    assert.deepEqual(c.b.devices, ['198.51.100.51']);
+  });
+  it('gemeinsame Sperre vom Server; Wartezeit begrenzt', () => {
+    assert.equal(normalizeHouse({ ...LB, block: 'day' }).block, 'day');
+    assert.equal(normalizeHouse({ ...LB, block: 'x' }).block, null);
+    assert.equal(normalizeHouse({ ...LB, preemptDelayS: 5000 }).preemptDelayS, 0);
+  });
+});
+
+describe('Lastverteilung: keepalived mit zwei Instanzen', () => {
+  const two = (priority, pb) => N.keepalivedConf({ iface: 'eth0', lanIp: '198.51.100.20', vip: '198.51.100.10', prefix: 24, vrid: 42, priority, peers: ['198.51.100.21'], auth: 'Abc12345', runDir: '/run/gc-house', b: { vip: '198.51.100.11', vrid: 43, priority: pb }, preemptDelay: 60 });
+  const inst = (conf, name) => conf.slice(conf.indexOf(`vrrp_instance ${name} {`), conf.indexOf('\n}\n', conf.indexOf(`vrrp_instance ${name} {`)));
+  it('zwei Instanzen mit eigener Kennung und Adresse, beide mit Prüfskript, Meldeskript, Unicast und Kennwort', () => {
+    const c = two(150, 100);
+    const a = inst(c, 'GC_HOUSE');
+    const b = inst(c, 'GC_HOUSE_B');
+    assert.ok(a.includes('virtual_router_id 42') && a.includes('198.51.100.10/24 dev eth0'));
+    assert.ok(b.includes('virtual_router_id 43') && b.includes('198.51.100.11/24 dev eth0'));
+    for (const x of [a, b]) for (const want of ['state BACKUP', 'gc_house_ready', 'notify "/run/gc-house/notify.sh"', 'check_unicast_src', 'auth_pass Abc12345']) assert.ok(x.includes(want), want);
+  });
+  it('gekreuzte Prioritäten: Gateway 1 bevorzugt A, Gateway 2 bevorzugt B', () => {
+    const g1 = two(150, 100);
+    const g2 = two(100, 150);
+    assert.ok(inst(g1, 'GC_HOUSE').includes('priority 150') && inst(g1, 'GC_HOUSE_B').includes('priority 100'));
+    assert.ok(inst(g2, 'GC_HOUSE').includes('priority 100') && inst(g2, 'GC_HOUSE_B').includes('priority 150'));
+  });
+  it('Lastverteilung: preempt_delay statt nopreempt (die normale Verteilung stellt sich wieder ein)', () => {
+    const c = two(150, 100);
+    assert.equal(c.includes('nopreempt'), false);
+    assert.equal(c.split('preempt_delay 60').length - 1, 2);
+  });
+  it('A und B müssen sich unterscheiden', () => {
+    assert.throws(() => N.keepalivedConf({ iface: 'eth0', lanIp: '198.51.100.20', vip: '198.51.100.10', prefix: 24, vrid: 42, priority: 150, peers: [], auth: 'Abc12345', runDir: '/run/gc-house', b: { vip: '198.51.100.11', vrid: 42, priority: 100 } }));
+    assert.throws(() => N.keepalivedConf({ iface: 'eth0', lanIp: '198.51.100.20', vip: '198.51.100.10', prefix: 24, vrid: 42, priority: 150, peers: [], auth: 'Abc12345', runDir: '/run/gc-house', b: { vip: '198.51.100.10', vrid: 43, priority: 100 } }));
+    assert.throws(() => N.keepalivedConf({ iface: 'eth0', lanIp: '198.51.100.20', vip: '198.51.100.10', prefix: 24, vrid: 42, priority: 150, peers: [], auth: 'Abc12345', runDir: '/run/gc-house', b: { vip: '198.51.100.11; x', vrid: 43, priority: 100 } }));
+  });
+  it('Meldeskript: Zustand von B in eine eigene Datei', () => {
+    const n = N.notifyScript('/run/gc-house');
+    assert.ok(n.includes('GC_HOUSE_B) f=state.b ;;'));
+    assert.ok(n.includes('*) exit 0 ;; esac'));
+  });
+});
+
+describe('Lastverteilung: Kea-Option 3 je Gerät (A oder B)', () => {
+  const raw = {
+    mode: 'on', gen: 4, subnet: '198.51.100.0/24', router: '198.51.100.1', self: '198.51.100.20', range: { start: '198.51.100.100', end: '198.51.100.199' },
+    dns: { mode: 'router' }, reservations: [{ mac: '00:00:5e:00:53:01', ip: '198.51.100.50', name: 'Türgong' }],
+    house: { router: '198.51.100.10', routerB: '198.51.100.11', dns: ['198.51.100.20'], devices: [{ mac: '00:00:5e:00:53:01', ip: '198.51.100.50', via: 'A' }, { mac: '00:00:5e:00:53:03', ip: '198.51.100.52', via: 'B' }] },
+  };
+  const env = { iface: 'eth0', leaseFile: '/gc-dhcp/leases/kea-leases4.csv' };
+  const routerOf = (k, mac) => k.subnet4[0].reservations.find((r) => r['hw-address'] === mac)['option-data'][0].data;
+  it('Gerät mit via B bekommt Adresse B, die anderen Adresse A; beide nie im Pool', () => {
+    const cfg = C.normalizeDhcp({ ...raw, range: { start: '198.51.100.2', end: '198.51.100.30' } });
+    const k = C.buildKea(cfg, env).Dhcp4;
+    assert.equal(routerOf(k, '00:00:5e:00:53:01'), '198.51.100.10');
+    assert.equal(routerOf(k, '00:00:5e:00:53:03'), '198.51.100.11');
+    const inPool = (x) => cfg.pools.some(([s, e]) => { const n = (ip) => Number(ip.split('.')[3]); return n(s) <= x && n(e) >= x; });
+    assert.equal(inPool(10), false);
+    assert.equal(inPool(11), false);
+  });
+  it('mit DHCP-HA: gleiche Reservierungen auf beiden Partnern', () => {
+    const ha = { role: 'primary', port: 8647, pending: true, peers: [{ name: 'gc-1', ip: '198.51.100.20', role: 'primary', cert: null }, { name: 'gc-2', ip: '198.51.100.21', role: 'standby', cert: null }] };
+    const a = C.buildKea(C.normalizeDhcp({ ...raw, ha }), env).Dhcp4;
+    const b = C.buildKea(C.normalizeDhcp({ ...raw, self: '198.51.100.21', ha: { ...ha, role: 'standby' } }), env).Dhcp4;
+    assert.deepEqual(a.subnet4[0].reservations, b.subnet4[0].reservations);
+    assert.equal(routerOf(a, '00:00:5e:00:53:03'), '198.51.100.11');
+  });
+  it('Rückfall „Lastverteilung aus“: ohne routerB bekommen alle Adresse A', () => {
+    const { routerB, ...h } = raw.house;
+    const k = C.buildKea(C.normalizeDhcp({ ...raw, house: h }), env).Dhcp4;
+    assert.equal(routerB, '198.51.100.11');
+    assert.equal(routerOf(k, '00:00:5e:00:53:03'), '198.51.100.10');
+  });
+  it('ungültiges B (= A, Heimrouter, eigene Adresse, Partner, außerhalb) → alle an A, Haus-Teil bleibt', () => {
+    for (const vb of ['198.51.100.10', '198.51.100.1', '198.51.100.20', '198.51.100.50', '192.0.2.11']) {
+      const cfg = C.normalizeDhcp({ ...raw, house: { ...raw.house, routerB: vb } });
+      assert.equal(cfg.house.routerB, null, vb);
+      assert.ok(cfg.house.devices.every((d) => d.via === 'A'));
+    }
   });
 });

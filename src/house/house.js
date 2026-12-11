@@ -13,6 +13,9 @@
 //   • Topf „Geräte“: Bytes über LTE je Gerät, Grenze je Monat und Tag → nur die Geräte werden gesperrt;
 //     Drosselung je Gerät (hashlimit)
 //   • Ereignisse house_role / house_path / house_volume über den Bericht der Notleitung
+//   • Lastverteilung (Schritt 6, optional): eine zweite Adresse B als zweite VRRP-Instanz im selben keepalived, mit
+//     gekreuzten Prioritäten vom Server – normal hält jedes Gateway eine Adresse, fällt eines aus, hält das andere
+//     beide. Weiterleiten/NAT gelten je Gerät, also für beide Adressen gleich. Rolle je Adresse in telemetry.house.vips.
 // Abschalten, ein anderer Satz Einstellungen oder ein Fehler mitten im Einrichten räumen alles wieder ab; was
 // zuletzt gesetzt war, steht in /state/house.json (auch nach einem Absturz wird aufgeräumt).
 
@@ -67,6 +70,10 @@ class HouseManager {
     this.role = null;             // 'master' | 'backup' | 'fault' | 'starting'
     this.roleSince = null;
     this.holds = false;
+    this.roleB = null;            // Adresse B (Lastverteilung): 'master' | 'backup' | 'fault' | 'starting' | null
+    this.roleBSince = null;
+    this.holdsB = false;
+    this.staleB = null;           // abgelöste Adresse B: { vip, prefix, iface } – wird im nächsten Takt entfernt, falls noch da
     this.exhausted = false;
     this.hints = new Set();
     this.lastError = null;
@@ -163,10 +170,15 @@ class HouseManager {
     const pfx = Number(String(lan.cidr).split('/')[1]);
     if (pfx !== this.cfg.prefix || !require('./config').hostInNet(lan.lanIp, this.cfg.vip, this.cfg.prefix)) throw new Error('net_mismatch');
     const cfg = this.cfg;
-    const conf = N.keepalivedConf({ iface: lan.iface, lanIp: lan.lanIp, vip: cfg.vip, prefix: cfg.prefix, vrid: cfg.vrid, priority: cfg.priority, peers: cfg.peers, auth: cfg.auth, runDir: this.runDir });
+    const b = cfg.b ? { vip: cfg.b.vip, vrid: cfg.b.vrid, priority: cfg.b.priority } : null;
+    const conf = N.keepalivedConf({ iface: lan.iface, lanIp: lan.lanIp, vip: cfg.vip, prefix: cfg.prefix, vrid: cfg.vrid, priority: cfg.priority, peers: cfg.peers, auth: cfg.auth, runDir: this.runDir, b, preemptDelay: cfg.preemptDelayS });
     const confHash = crypto.createHash('sha256').update(conf).digest('hex');
-    const want = { iface: lan.iface, lanIp: lan.lanIp, vip: cfg.vip, prefix: cfg.prefix, network: cfg.network, devices: cfg.devices.slice(), rateKbit: cfg.rateKbit };
+    const want = { iface: lan.iface, lanIp: lan.lanIp, vip: cfg.vip, prefix: cfg.prefix, network: cfg.network, devices: cfg.devices.slice(), rateKbit: cfg.rateKbit,
+      vipB: b ? b.vip : null, devicesA: cfg.devicesA.slice(), devicesB: cfg.b ? cfg.b.devices.slice() : [] };
     const prev = this.applied || this.lastApplied;
+    // Adresse B neu, anders oder weg: keepalived lädt neu (A bleibt, wo sie ist); die alte B entfernt der nächste Takt,
+    // falls keepalived sie beim Neuladen nicht selbst abgibt
+    if (prev && prev.vipB && prev.vipB !== want.vipB && prev.iface === want.iface && prev.prefix === want.prefix) this.staleB = { vip: prev.vipB, prefix: prev.prefix, iface: prev.iface };
     // andere Schnittstelle, Adresse oder Netz: erst alles weg (auch Reste aus /state nach einem Neustart)
     if (prev && (prev.iface !== want.iface || prev.vip !== want.vip || prev.prefix !== want.prefix || prev.lanIp !== want.lanIp)) await this.teardown('changed');
     // Vorhaben zuerst merken: bricht der Prozess mitten im Einrichten ab, räumt der nächste Start auf
@@ -174,8 +186,8 @@ class HouseManager {
     this._save();
     await this._ensureForward();
     await this._ensureChains(want);
-    // Router-Adresse nie als LAN zählen (Scan, lan_ip, DNS-Filter-Adressen)
-    this.excludeAddresses([cfg.vip]);
+    // Router-Adressen nie als LAN zählen (Scan, lan_ip, DNS-Filter-Adressen)
+    this.excludeAddresses(want.vipB ? [cfg.vip, want.vipB] : [cfg.vip]);
     const devicesChanged = !this.applied || JSON.stringify(this.applied.devices) !== JSON.stringify(want.devices) || this.applied.rateKbit !== want.rateKbit;
     this.applied = { ...want, path: this.path, confHash: this.applied ? this.applied.confHash : null };
     await this._syncPath(devicesChanged || !prev);
@@ -262,9 +274,25 @@ class HouseManager {
       a.path = want;
       this.lastApplied = { ...a };
       this._save();
-      this.emit({ kind: 'house_path', path: want, master: this.holds, at: this.now() });
+      this.emit({ kind: 'house_path', path: want, master: this.holds || this.holdsB, at: this.now() });
       logger.info({ path: want }, want === 'lte' ? 'house: devices go over the backup line' : 'house: devices back on the home router');
     }
+  }
+
+  /**
+   * Weg LTE: die Routen der Tabelle „haus“ sicherstellen. War die LAN-Schnittstelle kurz weg (Kabel, Switch, Neustart
+   * des Hosts-Netzes), hat der Kernel sie gelöscht – ohne sie gingen die Geräte im Notbetrieb ins Leere, sobald dieses
+   * Gateway die Adresse (wieder) hält.
+   */
+  async _ensureTable() {
+    const a = this.applied;
+    if (!a || this.path !== 'lte') return;
+    const r = await this._exec('ip', N.showTableArgs());
+    if (r.ok && N.hasDefault(r.stdout)) return;
+    const u = (this.uplink() || {}).applied;
+    if (!u) return;
+    for (const args of N.tableRoutes({ backupRouter: u.router, backupAddress: u.address, backupPrefix: u.prefix, iface: a.iface })) await this._exec('ip', args);
+    logger.info('house: routes of the house table restored');
   }
 
   async _fill(chain, rules, table = 'filter') {
@@ -335,12 +363,16 @@ class HouseManager {
     this._write('notify.sh', N.notifyScript(this.runDir), 0o755);
     const changed = this.applied.confHash !== confHash || this._read('keepalived.conf') !== conf;
     if (changed) this._write('keepalived.conf', conf, 0o600);
+    if (!this.applied.vipB) { try { this.fsx.unlinkSync(this._file('state.b')); } catch (_e) { /* nicht da */ } }
     if (this._running()) {
       if (changed) this.proc.signal(this._pid(), 'SIGHUP');
     } else {
-      // Rest eines hart beendeten keepalived: die Adresse darf nicht ohne VRRP auf der Schnittstelle bleiben
+      // Rest eines hart beendeten keepalived: die Adressen dürfen nicht ohne VRRP auf der Schnittstelle bleiben
       await this._dropVip(this.applied);
-      try { this.fsx.unlinkSync(this._file('state')); } catch (_e) { /* nicht da */ }
+      await this._dropVip(this._bOf(this.applied));
+      if (this.staleB) { await this._dropVip(this.staleB); this.staleB = null; }
+      for (const f of ['state', 'state.b']) { try { this.fsx.unlinkSync(this._file(f)); } catch (_e) { /* nicht da */ } }
+      if (this.applied.vipB) { this.roleB = 'starting'; this.roleBSince = this.now(); }
       const r = await this._exec('keepalived', N.keepalivedArgs(this.runDir));
       if (!r.ok) throw new Error(`keepalived: ${(r.stderr || '').trim().split('\n')[0].slice(0, 120)}`);
       this.role = 'starting';
@@ -348,6 +380,9 @@ class HouseManager {
     }
     this.applied.confHash = confHash;
   }
+
+  /** Adresse B als { vip, prefix, iface } (für _dropVip) oder null */
+  _bOf(a) { return a && a.vipB ? { vip: a.vipB, prefix: a.prefix, iface: a.iface } : null; }
 
   async _dropVip(a) {
     if (!a || !a.vip || !a.iface) return;
@@ -375,29 +410,59 @@ class HouseManager {
     } catch (err) { logger.debug({ err: err.message }, 'house: ready file not written'); }
   }
 
-  /** Rolle aus keepalived (Datei `state`) und der Adresse auf der Schnittstelle. */
-  async _readRole() {
-    const a = this.applied;
-    if (!a) return;
-    const shown = await this._exec('ip', ['-4', '-o', 'addr', 'show', 'dev', a.iface]);
-    const holds = shown.ok && N.holdsVip(shown.stdout, a.vip);
-    const st = N.parseState(this._read('state'));
-    let role = this.role || 'starting';
+  /** Rolle einer Instanz aus keepalived (Datei `state` bzw. `state.b`) und der Adresse auf der Schnittstelle. */
+  _roleOf(addrText, vip, stateFile, current) {
+    const holds = !!addrText && N.holdsVip(addrText, vip);
+    const st = N.parseState(this._read(stateFile));
+    let role = current || 'starting';
     if (!this._running()) role = 'fault';
     else if (holds) role = 'master';
     else if (st && st.state === 'FAULT') role = 'fault';
     else if (st && (st.state === 'BACKUP' || st.state === 'MASTER')) role = 'backup';
+    return { role, holds };
+  }
+
+  /** Rollen je Adresse (A und – bei der Lastverteilung – B) lesen, Wechsel melden. */
+  async _readRole() {
+    const a = this.applied;
+    if (!a) return;
+    const shown = await this._exec('ip', ['-4', '-o', 'addr', 'show', 'dev', a.iface]);
+    const text = shown.ok ? shown.stdout : '';
+    // abgelöste Adresse B: keepalived hat sie beim Neuladen nicht abgegeben → selbst entfernen
+    if (this.staleB) {
+      if (this.staleB.vip !== a.vipB && text && N.holdsVip(text, this.staleB.vip)) await this._dropVip(this.staleB);
+      this.staleB = null;
+    }
+    const lb = !!a.vipB;
+    const ra = this._roleOf(text, a.vip, 'state', this.role);
     const before = this.role;
-    this.holds = holds;
-    if (role !== before) {
-      this.role = role;
+    this.holds = ra.holds;
+    if (ra.role !== before) {
+      this.role = ra.role;
       this.roleSince = this.now();
-      if (role !== 'starting') {
-        this.emit({ kind: 'house_role', role, path: this.path, at: this.now() });
-        logger.info({ role }, 'house: router address role');
+      if (ra.role !== 'starting') {
+        this.emit({ kind: 'house_role', role: ra.role, path: this.path, ...(lb ? { vip: 'A' } : {}), at: this.now() });
+        logger.info({ role: ra.role, vip: 'A' }, 'house: router address role');
       }
-      // abgegeben: NAT-Zuordnungen der Geräte gelten auf dem Partner nicht
-      if (before === 'master' && role !== 'master') await this._forget(a.devices);
+      // abgegeben: NAT-Zuordnungen der Geräte dieser Adresse gelten auf dem Partner nicht
+      if (before === 'master' && ra.role !== 'master') await this._forget(lb ? (a.devicesA || a.devices) : a.devices);
+    }
+    if (!lb) {
+      if (this.roleB) this.emit({ kind: 'house_role', role: 'off', was: this.roleB, vip: 'B', at: this.now() });
+      this.roleB = null; this.roleBSince = null; this.holdsB = false;
+      return;
+    }
+    const rb = this._roleOf(text, a.vipB, 'state.b', this.roleB);
+    const beforeB = this.roleB;
+    this.holdsB = rb.holds;
+    if (rb.role !== beforeB) {
+      this.roleB = rb.role;
+      this.roleBSince = this.now();
+      if (rb.role !== 'starting') {
+        this.emit({ kind: 'house_role', role: rb.role, path: this.path, vip: 'B', at: this.now() });
+        logger.info({ role: rb.role, vip: 'B' }, 'house: router address role');
+      }
+      if (beforeB === 'master' && rb.role !== 'master') await this._forget(a.devicesB || []);
     }
   }
 
@@ -447,6 +512,8 @@ class HouseManager {
         this.emit({ kind: 'house_volume', level: 'warn', period: l.period, bytes: l.bytes, limitBytes: l.limit, at: now });
       }
     }
+    // gemeinsamer Topf (Lastverteilung, mehrere Gateways): der Server sieht die Summe voll → auch hier sperren
+    if (this.cfg.block) exhausted = true;
     const changed = exhausted !== this.exhausted;
     this.exhausted = exhausted;
     return changed;
@@ -476,6 +543,7 @@ class HouseManager {
       await this._count();
       if (this._checkLimits() && this.path === 'lte') await this._fillLte();
       await this._syncPath(false);
+      await this._ensureTable();
       this._ready(true);
     } catch (err) {
       this.lastError = String(err.message).slice(0, 200);
@@ -497,6 +565,8 @@ class HouseManager {
     const steps = [
       () => this._stopKeepalived(),
       () => this._dropVip(prev),
+      () => this._dropVip(this._bOf(prev)),
+      () => this._dropVip(this.staleB),
       () => this._delPrio(N.PRIO_HOUSE),
       () => this._delPrio(N.PRIO_MAIN),
       () => this._exec('ip', N.flushTableArgs()),
@@ -513,23 +583,29 @@ class HouseManager {
         try { this.sys.writeText(FORWARD_FILE, '0'); } catch (_e) { /* nur lesbar */ }
         this.forwardSet = false;
       },
-      async () => { for (const f of ['keepalived.conf', 'check.sh', 'notify.sh', 'state', 'ready']) { try { this.fsx.unlinkSync(this._file(f)); } catch (_e) { /* nicht da */ } } },
+      async () => { for (const f of ['keepalived.conf', 'check.sh', 'notify.sh', 'state', 'state.b', 'ready']) { try { this.fsx.unlinkSync(this._file(f)); } catch (_e) { /* nicht da */ } } },
     ];
     for (const s of steps) {
       try { await s(); } catch (err) { logger.debug({ err: err.message }, 'house: teardown step failed'); }
     }
     this.excludeAddresses([]);
     const wasMaster = this.role === 'master';
+    const roleB = this.roleB;
     this.applied = null;
     this.lastApplied = null;
+    this.staleB = null;
     this.path = 'lan';
     this.pathSince = null;
     this.holds = false;
+    this.holdsB = false;
     this.exhausted = false;
     this.lastPer = null;
-    if (this.role && this.role !== 'starting' && why !== 'restart') this.emit({ kind: 'house_role', role: 'off', was: wasMaster ? 'master' : this.role, at: this.now() });
+    if (this.role && this.role !== 'starting' && why !== 'restart') this.emit({ kind: 'house_role', role: 'off', was: wasMaster ? 'master' : this.role, ...(roleB ? { vip: 'A' } : {}), at: this.now() });
+    if (roleB && roleB !== 'starting' && why !== 'restart') this.emit({ kind: 'house_role', role: 'off', was: roleB, vip: 'B', at: this.now() });
     this.role = null;
     this.roleSince = null;
+    this.roleB = null;
+    this.roleBSince = null;
     this._save();
     logger.info({ why }, 'house: removed');
   }
@@ -542,7 +618,7 @@ class HouseManager {
     this.loop.stop();
     if (!this.applied) return;
     this._ready(false);
-    try { await this._stopKeepalived(); await this._dropVip(this.applied); } catch (err) { logger.debug({ err: err.message }, 'house: stop'); }
+    try { await this._stopKeepalived(); await this._dropVip(this.applied); await this._dropVip(this._bOf(this.applied)); } catch (err) { logger.debug({ err: err.message }, 'house: stop'); }
   }
 
   /** Bytes des Topfs „Geräte“ für telemetry.uplink.bytes */
@@ -577,6 +653,14 @@ class HouseManager {
       keepalived: { running: this.applied ? this._running() : false, restarts: this.restarts },
       hints: [...this.hints].sort(),
       problem: cfg.problem || this.lastError || null,
+      // Lastverteilung (Schritt 6): Rolle je Adresse – A wie oben, B nur mit zweiter Adresse; nie die Adressen selbst
+      lb: !!(this.applied && this.applied.vipB),
+      vips: this.applied && this.applied.vipB ? [
+        { name: 'A', role: this.role, holds: this.holds, since: this.roleSince },
+        { name: 'B', role: this.roleB, holds: this.holdsB, since: this.roleBSince },
+      ] : [{ name: 'A', role: this.role, holds: this.holds, since: this.roleSince }],
+      blocked: cfg.enabled ? cfg.block || null : null,
+      problemB: cfg.enabled ? cfg.problemB || null : null,
     };
   }
 }

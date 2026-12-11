@@ -223,6 +223,12 @@ jobs:
         run: sudo unshare -nm "$(command -v node)" tests/live/house-live.js
       - name: iptables-legacy
         run: sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/house-live.js
+      # Lastverteilung (Schritt 6): zwei Router-Adressen mit gekreuzten Prioritäten, zwei Geräte; ein Gateway weg →
+      # das andere hält beide; zurück → nach der Wartezeit wieder A/B verteilt; Lastverteilung aus → nur noch A
+      - name: Lastverteilung – iptables (nf_tables)
+        run: sudo unshare -nm "$(command -v node)" tests/live/house-lb-live.js
+      - name: Lastverteilung – iptables-legacy
+        run: sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy "$(command -v node)" tests/live/house-lb-live.js
 
   lint:
     runs-on: ubuntu-latest

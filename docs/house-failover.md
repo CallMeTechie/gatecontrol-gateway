@@ -19,6 +19,10 @@ Servers, Kapitel 10 „Haus-Failover“ (`docs/handbuch/10-haus-failover.md`,
 englisch `docs/guide/10-house-failover.md`). Prüfung von Hand: Server-Repo
 `docs/testprotokoll-notleitung.md`, Teil 5.
 
+**Schritt 6 – Lastverteilung** (optional, standardmäßig aus): eine zweite
+schwebende Adresse B, normal auf einem anderen Gateway als A. Siehe
+[Lastverteilung mit zwei Router-Adressen](#lastverteilung-mit-zwei-router-adressen-schritt-6).
+
 Code: `src/house/` – `config.js` (Eingabe prüfen), `net.js` (Argumente für
 `ip`/`iptables`/`conntrack`, keepalived-Dateien), `house.js` (Manager).
 Dazu: `src/dhcp/config.js` (Option 3/6 je Reservierung),
@@ -55,6 +59,10 @@ features.house = {
   router: '192.0.2.1',          // Heimrouter
   devices: ['192.0.2.50'],      // feste Adressen der ausgewählten Geräte (≤ 64)
   limitMb: 2048, dayLimitMb: 300, rateKbit: 2048,   // Topf „Geräte“ über LTE (0 = ohne)
+  // Schritt 6 (Lastverteilung), nur wenn eingeschaltet:
+  b: { vip: '192.0.2.11', vrid: 43, priority: 100, devices: ['192.0.2.51'] },   // Adresse B, Geräte an B
+  preemptDelayS: 60,            // 0 = nopreempt (Schritt 5); sonst holt ein zurückkehrendes Gateway „seine“ Adresse zurück
+  block: null,                  // 'day'|'month': der gemeinsame Topf „Geräte“ ist voll (Server sieht die Summe)
 }
 ```
 
@@ -246,6 +254,77 @@ DoH im Gerät. Kein eigenes RA vom Gateway. `telemetry.dns.ipv4Only =
 | Proxmox LXC (nativ) | ungeprüft | Proxmox-Firewall (MAC/IP-Filter) kann VRRP und die zweite Adresse blocken |
 | Docker Desktop | nein | kein Host-Netz |
 
+## Lastverteilung mit zwei Router-Adressen (Schritt 6)
+
+Optional und standardmäßig aus; ohne `features.house.b` ist alles wie in
+Schritt 5. Der Nutzen: beide Gateways und beide NAT-Wege sind ständig in
+Gebrauch (ein Fehler fällt im Alltag auf, nicht erst beim Ausfall), die Last
+des Weiterleitens ist geteilt. Schneller wird das Internet nicht – jedes
+Gerät geht weiter über **ein** Gateway und **eine** Leitung.
+
+```
+            Adresse A (.10)                 Adresse B (.11)
+Gateway 1   Priorität 150  → hält A         Priorität 100  (Reserve für B)
+Gateway 2   Priorität 100  (Reserve für A)  Priorität 150  → hält B
+weitere     50 / 25 für beide (Reserve)
+```
+
+* **Zweite Instanz** `GC_HOUSE_B` im selben keepalived (`/run/gc-house`),
+  eigene VRID und Priorität vom Server, gleiches Kennwort, gleiche Partner,
+  gleiches Prüfskript (ein Gateway, das nicht bereit ist, gibt beide
+  Adressen ab). Das Meldeskript schreibt den Zustand von B nach
+  `/run/gc-house/state.b`.
+* **Gekreuzte Prioritäten**: normal hält jedes Gateway eine Adresse. Fällt
+  eines aus, übernimmt das andere dessen Adresse in ≈ 3–4 s und hält beide.
+* **Rückkehr** (`preemptDelayS`, Standard des Servers 60 s): beide Instanzen
+  laufen dann mit `preempt_delay` statt `nopreempt`. Ein zurückkehrendes
+  Gateway holt „seine“ Adresse (höhere Priorität) erst nach dieser Wartezeit
+  zurück – so stellt sich die Verteilung A/B wieder ein, ohne Hin und Her bei
+  einem wackelnden Gateway. Der Wechsel trennt im Notbetrieb die laufenden
+  Verbindungen der Geräte dieser Adresse einmal (NAT liegt auf dem anderen
+  Gateway).
+* **Weiterleiten und NAT** gelten je Gerät (Quell-/Zieladresse), also für
+  beide Adressen gleich: das Gateway, das ein Gerät gerade bedient, reicht es
+  weiter – normal an den Heimrouter, im Notbetrieb über Tabelle 7310 mit
+  MASQUERADE auf seine eigene zweite Adresse. Zwei Gateways im Notbetrieb =
+  zwei NAT-Zustände; jedes zählt nur, was es selbst weiterleitet.
+* **Verbindungen vergessen** (`conntrack -D`) beim Abgeben **je Adresse**:
+  gibt das Gateway B ab, nur die Geräte an B (`b.devices`), bei A die übrigen.
+* **Tabelle 7310 selbstheilend**: war die LAN-Schnittstelle kurz weg, hat der
+  Kernel ihre Routen gelöscht; der Takt prüft im Notbetrieb die Default-Route
+  und setzt sie neu. (Wichtig, weil ein zurückkehrendes Gateway seine Adresse
+  wieder übernimmt.)
+* **Neu, geändert, aus**: eine Änderung an B lädt keepalived nur neu (`SIGHUP`)
+  – A bleibt, wo sie ist. Eine abgelöste Adresse B, die keepalived beim
+  Neuladen nicht selbst abgibt, entfernt der nächste Takt. Ausschalten,
+  Beenden, Absturz und Fehler räumen beide Adressen ab.
+* **Gemeinsamer Topf „Geräte“**: jedes Gateway zählt seine eigenen Bytes über
+  LTE (wie in Schritt 5). Der Server summiert die Gateways des Heimnetzes und
+  schickt bei voller Summe `block: 'day'|'month'` – dann sperrt jedes Gateway
+  die Geräte über LTE, ohne eigenes `house_volume`. Neuer Tag/Monat (die
+  Zähler beginnen neu) oder eine höhere Grenze heben die Sperre auf.
+* **DHCP**: `features.dhcp.house.routerB` und je Gerät `via` (siehe
+  [dhcp.md](dhcp.md)). Ändert der Server die Verteilung, wirkt das bei der
+  nächsten Lease-Verlängerung; bis dahin halten die Gateways ohnehin beide
+  Adressen.
+* **Rückfall „Lastverteilung aus“** (vom Server): zuerst nennt DHCP allen
+  Geräten Adresse A, B bleibt (`b` weiter im Config-Pull), bis die Geräte von
+  B verlängert haben; danach fehlt `b`, keepalived lädt ohne B neu.
+
+Telemetrie zusätzlich (nie Adressen):
+
+```js
+telemetry.house.lb      // true, wenn B eingerichtet ist
+telemetry.house.vips    // [{ name: 'A', role, holds, since }, { name: 'B', role, holds, since }]
+telemetry.house.blocked // 'day'|'month'|null – Sperre des gemeinsamen Topfs vom Server
+telemetry.house.problemB // 'bad_b'|'bad_vip_b'|'bad_vrid_b'|'bad_priority_b'|null – B verworfen, A läuft weiter
+telemetry.capabilities: [..., 'house-lb']
+```
+
+`holds`/`role` oben bleiben Adresse A (Vertrag aus Schritt 5). Ereignisse
+`house_role` tragen bei der Lastverteilung `vip: 'A'|'B'`; `house_path.master`
+ist `true`, wenn das Gateway A **oder** B hält.
+
 ## Tests
 
 * `tests/house_config.test.js`: Eingabe, Argumente für ip/iptables/conntrack,
@@ -259,8 +338,19 @@ DoH im Gerät. Kein eigenes RA vom Gateway. `telemetry.dns.ipv4Only =
   Netz-Namensräumen – Festnetz weg → über LTE; MASTER weg → BACKUP übernimmt;
   nopreempt; Abbruch und Ausschalten räumen ab. Mit iptables (nf_tables)
   und iptables-legacy.
+* Lastverteilung: `tests/house_config.test.js` (zwei Instanzen, gekreuzte
+  Prioritäten, `preempt_delay`, Kea-Option 3 je Gerät auch mit
+  Ausfallschutz, Rückfall auf A), `tests/house_manager.test.js` (Rolle je
+  Adresse, Verbindungen je Adresse vergessen, B aus ohne Neustart, Abräumen,
+  Absturz, gemeinsame Sperre, Tabelle neu) und `tests/live/house-lb-live.js`
+  (CI-Job `house`): zwei Gateways, zwei Adressen, zwei Geräte – normal A/B
+  verteilt; Festnetz weg → zwei NAT-Wege; Gateway 1 weg → Gateway 2 hält
+  beide; zurück → nach der Wartezeit wieder A bei 1 und B bei 2;
+  Lastverteilung aus; ausschalten.
 
   ```sh
   sudo unshare -nm node tests/live/house-live.js
   sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy node tests/live/house-live.js
+  sudo unshare -nm node tests/live/house-lb-live.js
+  sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy node tests/live/house-lb-live.js
   ```

@@ -423,3 +423,11 @@ Pool. Alle anderen Geräte bekommen weiter den Heimrouter. Ohne `house`
 genau die Konfiguration aus Schritt 3/4. Einzelheiten:
 [house-failover.md](house-failover.md) „DHCP (Kea)“.
 
+**Lastverteilung (Schritt 6):** zusätzlich `routerB` und je Gerät `via: 'A'|'B'`
+(feste Verteilung vom Server). Option 3 der Reservierung ist dann Adresse A
+oder B; beide liegen nie im Pool. Fehlt `routerB` (Lastverteilung aus,
+Rückfall läuft) oder ist es ungültig, bekommen alle ausgewählten Geräte
+Adresse A. Mit DHCP einfach und mit Ausfallschutz gleich (gleiche
+Reservierungen auf allen Partnern). Siehe
+[house-failover.md](house-failover.md) „Lastverteilung“.
+

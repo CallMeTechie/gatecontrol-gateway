@@ -14,13 +14,15 @@ const { HouseManager } = require('../src/house/house');
 const N = require('../src/house/net');
 
 const VIP = '198.51.100.10';
+const VIPB = '198.51.100.11';
 const DEV = '198.51.100.50';
+const DEV2 = '198.51.100.51';
 const HOUSE = { enabled: true, mode: 'on', gen: 1, vip: VIP, prefix: 24, vrid: 42, priority: 150, peers: ['198.51.100.21'], auth: 'Abc12345', router: '198.51.100.1', devices: [DEV], limitMb: 1, dayLimitMb: 0, rateKbit: 2048 };
 const MB = 1024 * 1024;
 
 /** Ein kleines nachgebautes Netz: Sprünge, Ketten-Inhalte, Regeln, Adressen, keepalived-Prozesse. */
 function fakeNet({ failOn = null } = {}) {
-  const net = { jumps: new Set(), chains: new Map(), rules: [], vip: false, forward: '0', pids: new Set(), nextPid: 4000, calls: [], lteBytes: { up: 0, down: 0 }, signals: [], runDir: null };
+  const net = { jumps: new Set(), chains: new Map(), rules: [], vip: false, vipB: false, forward: '0', pids: new Set(), nextPid: 4000, calls: [], lteBytes: { up: 0, down: 0 }, signals: [], runDir: null };
   const ok = (stdout = '') => ({ ok: true, stdout, stderr: '' });
   const bad = (stderr) => ({ ok: false, stdout: '', stderr });
   net.io = {
@@ -51,8 +53,8 @@ function fakeNet({ failOn = null } = {}) {
         return ok();
       }
       if (bin === 'ip') {
-        if (args.includes('addr') && args.includes('show')) return ok(`2: eth0    inet 198.51.100.20/24 scope global eth0${net.vip ? `\n2: eth0    inet ${VIP}/24 scope global secondary eth0` : ''}`);
-        if (args.includes('addr') && args.includes('del')) { net.vip = false; return ok(); }
+        if (args.includes('addr') && args.includes('show')) return ok(`2: eth0    inet 198.51.100.20/24 scope global eth0${net.vip ? `\n2: eth0    inet ${VIP}/24 scope global secondary eth0` : ''}${net.vipB ? `\n2: eth0    inet ${VIPB}/24 scope global secondary eth0` : ''}`);
+        if (args.includes('addr') && args.includes('del')) { if (args.includes(`${VIPB}/24`)) net.vipB = false; else net.vip = false; return ok(); }
         if (args.includes('rule') && args.includes('add')) { net.rules.push(Number(args.at(-1))); return ok(); }
         if (args.includes('rule') && args.includes('del')) {
           const i = net.rules.indexOf(Number(args.at(-1)));
@@ -74,7 +76,7 @@ function fakeNet({ failOn = null } = {}) {
   };
   net.proc = {
     alive: (pid) => net.pids.has(pid),
-    signal: (pid, sig) => { net.signals.push(sig); if (sig === 'SIGTERM' || sig === 'SIGKILL') { net.pids.delete(pid); net.vip = false; } return true; },
+    signal: (pid, sig) => { net.signals.push(sig); if (sig === 'SIGTERM' || sig === 'SIGKILL') { net.pids.delete(pid); net.vip = false; net.vipB = false; } return true; },
   };
   net.sys = { readText: () => `${net.forward}\n`, writeText: (_f, t) => { net.forward = String(t).trim(); } };
   return net;
@@ -389,5 +391,156 @@ describe('DNS-Filter „nur IPv4“ (src/dns/dns.js)', () => {
   it('alle anderen Geräte: unverändert', async () => {
     assert.equal(await filter('00:00:5e:00:53:99')._handle(q(wire.TYPE.AAAA), { ip: '198.51.100.60' }), 'forwarded');
     assert.equal(await filter(null)._handle(q(wire.TYPE.AAAA), { ip: '198.51.100.60' }), 'forwarded');
+  });
+});
+
+// ─── Schritt 6: Lastverteilung mit zwei Router-Adressen ───────────────────
+
+describe('Lastverteilung (zwei Router-Adressen)', () => {
+  const LB = { ...HOUSE, devices: [DEV, DEV2], limitMb: 0, b: { vip: VIPB, vrid: 43, priority: 100, devices: [DEV2] }, preemptDelayS: 60 };
+  const conntrackOf = (net) => net.calls.filter((c) => c[0] === 'conntrack').map((c) => c.at(-1));
+  const run = (f) => fs.writeFileSync(path.join(tmp, 'run', f[0]), `${f[1]} 1765400000\n`);
+
+  it('einrichten: eine keepalived-Datei mit zwei Instanzen, beide Adressen nie LAN, Weiterleiten für alle Geräte', async () => {
+    const net = fakeNet();
+    const { m, excluded } = make(net);
+    await m.apply(LB);
+    const conf = fs.readFileSync(path.join(tmp, 'run', 'keepalived.conf'), 'utf8');
+    assert.ok(conf.includes('vrrp_instance GC_HOUSE {') && conf.includes('vrrp_instance GC_HOUSE_B {'));
+    assert.ok(conf.includes('preempt_delay 60') && !conf.includes('nopreempt'));
+    assert.deepEqual(excluded.at(-1), [VIP, VIPB]);
+    assert.deepEqual(chain(net, 'GC_HOUSE_FWD'), [`-i eth0 -o eth0 -s ${DEV}/32 -j ACCEPT`, `-i eth0 -o eth0 -s ${DEV2}/32 -j ACCEPT`]);
+    const t = m.telemetry();
+    assert.equal(t.lb, true);
+    assert.deepEqual(t.vips.map((v) => v.name), ['A', 'B']);
+    assert.equal(t.problemB, null);
+  });
+
+  it('Rolle je Adresse: hält B, nicht A → Ereignis mit vip B; Weg LTE gilt auch für B (master im Ereignis)', async () => {
+    const net = fakeNet();
+    const { m, events, setUplink } = make(net);
+    await m.apply(LB);
+    net.vipB = true;
+    run(['state', 'BACKUP']);
+    run(['state.b', 'MASTER']);
+    await m.tick();
+    const t = m.telemetry();
+    assert.deepEqual(t.vips.map((v) => [v.name, v.role, v.holds]), [['A', 'backup', false], ['B', 'master', true]]);
+    assert.equal(t.holds, false, 'holds bleibt Adresse A (Vertrag aus Schritt 5)');
+    assert.ok(events.some((e) => e.kind === 'house_role' && e.vip === 'B' && e.role === 'master'));
+    assert.ok(events.some((e) => e.kind === 'house_role' && e.vip === 'A' && e.role === 'backup'));
+    setUplink({ failover: true });
+    await m.tick();
+    const p = events.find((e) => e.kind === 'house_path');
+    assert.deepEqual([p.path, p.master], ['lte', true]);
+    assert.equal(chain(net, 'GC_HOUSE_NAT', 'nat').length, 2, 'NAT für alle Geräte');
+  });
+
+  it('beide Adressen gehalten (Partner weg), dann B abgegeben → nur die Verbindungen der B-Geräte vergessen', async () => {
+    const net = fakeNet();
+    const { m, events } = make(net);
+    await m.apply(LB);
+    net.vip = true;
+    net.vipB = true;
+    run(['state', 'MASTER']);
+    run(['state.b', 'MASTER']);
+    await m.tick();
+    assert.deepEqual(m.telemetry().vips.map((v) => v.holds), [true, true]);
+    net.calls.length = 0;
+    // der Partner ist zurück und holt B nach der Wartezeit zurück
+    net.vipB = false;
+    run(['state.b', 'BACKUP']);
+    await m.tick();
+    assert.deepEqual(conntrackOf(net), [DEV2, DEV2], 'nur das Gerät an B');
+    assert.ok(events.some((e) => e.kind === 'house_role' && e.vip === 'B' && e.role === 'backup'));
+    assert.equal(m.telemetry().vips[0].holds, true, 'A bleibt');
+  });
+
+  it('Lastverteilung aus: keepalived lädt ohne B neu, A bleibt; eine liegengebliebene B wird entfernt', async () => {
+    const net = fakeNet();
+    const { m, events, excluded } = make(net);
+    await m.apply(LB);
+    net.vip = true;
+    net.vipB = true;
+    run(['state', 'MASTER']);
+    run(['state.b', 'MASTER']);
+    await m.tick();
+    const pid = [...net.pids][0];
+    const { b, preemptDelayS, ...single } = LB;
+    assert.ok(b && preemptDelayS);
+    await m.apply(single);
+    assert.ok(net.pids.has(pid), 'kein Neustart – A bleibt gehalten');
+    assert.ok(net.signals.includes('SIGHUP'));
+    const conf = fs.readFileSync(path.join(tmp, 'run', 'keepalived.conf'), 'utf8');
+    assert.equal(conf.includes('GC_HOUSE_B'), false);
+    assert.ok(conf.includes('nopreempt'));
+    assert.deepEqual(excluded.at(-1), [VIP]);
+    await m.tick();
+    assert.equal(net.vipB, false, 'B ist weg');
+    assert.equal(net.vip, true, 'A ist noch da');
+    assert.equal(fs.existsSync(path.join(tmp, 'run', 'state.b')), false);
+    assert.ok(events.some((e) => e.kind === 'house_role' && e.vip === 'B' && e.role === 'off'));
+    assert.equal(m.telemetry().lb, false);
+  });
+
+  it('ausschalten und Beenden: beide Adressen weg, state.b gelöscht', async () => {
+    const net = fakeNet();
+    const { m, events } = make(net);
+    await m.apply(LB);
+    net.vip = true;
+    net.vipB = true;
+    run(['state', 'MASTER']);
+    run(['state.b', 'BACKUP']);
+    await m.tick();
+    await m.stop();
+    assert.deepEqual([net.vip, net.vipB], [false, false]);
+    await m.apply(undefined);
+    assert.equal(fs.existsSync(path.join(tmp, 'run', 'state.b')), false);
+    assert.deepEqual(events.filter((e) => e.role === 'off').map((e) => e.vip).sort(), ['A', 'B']);
+  });
+
+  it('Absturz mit gehaltener B: der nächste Start entfernt beide Adressen', async () => {
+    const net = fakeNet();
+    const a = make(net);
+    await a.m.apply(LB);
+    net.pids.clear();
+    net.vip = true;
+    net.vipB = true;
+    const b = make(net);
+    await b.m.apply(undefined);
+    assert.deepEqual([net.vip, net.vipB], [false, false]);
+  });
+
+  it('Weg LTE: hat der Kernel die Routen der Tabelle gelöscht (Schnittstelle kurz weg), setzt der Takt sie neu', async () => {
+    const net = fakeNet();
+    const { m, setUplink } = make(net);
+    await m.apply(LB);
+    setUplink({ failover: true });
+    await m.tick();
+    net.calls.length = 0;
+    await m.tick();
+    const shown = net.calls.find((c) => c[0] === 'ip' && c.includes('show') && c.includes(String(N.TABLE)));
+    assert.ok(shown, 'Tabelle geprüft');
+    assert.ok(net.calls.some((c) => c[0] === 'ip' && c.includes('default') && c.includes('192.0.2.1') && c.includes(String(N.TABLE))), 'Default-Route neu');
+    assert.equal(N.hasDefault('192.0.2.0/24 dev eth0 scope link\ndefault via 192.0.2.1 dev eth0 src 192.0.2.254'), true);
+    assert.equal(N.hasDefault('192.0.2.0/24 dev eth0 scope link'), false);
+  });
+
+  it('gemeinsamer Topf: der Server meldet ihn voll → Geräte über LTE gesperrt, ohne eigenes Ereignis', async () => {
+    const net = fakeNet();
+    const { m, events, setUplink } = make(net);
+    await m.apply(LB);
+    setUplink({ failover: true });
+    await m.tick();
+    assert.equal(chain(net, 'GC_HOUSE_LTE').includes('-j DROP'), false);
+    await m.apply({ ...LB, block: 'month' });
+    await m.tick();
+    assert.equal(chain(net, 'GC_HOUSE_LTE')[0], '-j DROP');
+    assert.equal(m.telemetry().exhausted, true);
+    assert.equal(m.telemetry().blocked, 'month');
+    assert.equal(events.some((e) => e.kind === 'house_volume'), false);
+    await m.apply(LB);
+    await m.tick();
+    assert.equal(chain(net, 'GC_HOUSE_LTE').includes('-j DROP'), false, 'Sperre aufgehoben');
   });
 });

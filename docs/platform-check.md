@@ -49,7 +49,9 @@ Die Fähigkeiten `routing`, `vip`, `dhcp` meldet das Gateway erst in den
 Schritten, die die Funktion auch ausführen – `dhcp` seit Schritt 3,
 `dhcp-ha` seit Schritt 4 ([dhcp.md](dhcp.md)), `house-failover` seit
 Schritt 5 ([house-failover.md](house-failover.md)): das Haus-Failover läuft
-nur, wenn `routing` **und** `vip` bestanden sind. `platform-check` heißt nur: die
+nur, wenn `routing` **und** `vip` bestanden sind. `house-lb` seit Schritt 6:
+das Gateway kennt die Lastverteilung mit zwei Router-Adressen (gleiche
+Voraussetzungen, keine weitere Prüfung). `platform-check` heißt nur: die
 Einträge oben und „Erneut prüfen“ gibt es.
 
 ## Schalter (Config-Pull)

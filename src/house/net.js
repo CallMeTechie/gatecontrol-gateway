@@ -22,6 +22,7 @@ const CHAIN_LTE = 'GC_HOUSE_LTE';
 const CHAIN_OUT = 'GC_HOUSE_OUT';
 const CHAIN_NAT = 'GC_HOUSE_NAT';
 const INSTANCE = 'GC_HOUSE';
+const INSTANCE_B = 'GC_HOUSE_B';
 const HASH_UP = 'gc_house_up';
 const HASH_DOWN = 'gc_house_dn';
 
@@ -50,6 +51,9 @@ function tableRoutes({ backupRouter, backupAddress, backupPrefix, iface }) {
   ];
 }
 function flushTableArgs() { return ['-4', 'route', 'flush', 'table', String(TABLE)]; }
+function showTableArgs() { return ['-4', 'route', 'show', 'table', String(TABLE)]; }
+/** `ip -4 route show table 7310` enthält die Default-Route? (Der Kernel löscht sie, wenn die Schnittstelle kurz weg war.) */
+function hasDefault(text) { return String(text || '').split('\n').some((l) => /^default\s/.test(l.trim())); }
 function ruleMainArgs(verb, device, iface) {
   return ['-4', 'rule', verb, 'from', `${assertIpv4(device)}/32`, 'iif', assertIface(iface), 'lookup', 'main', 'suppress_prefixlength', '0', 'priority', String(PRIO_MAIN)];
 }
@@ -174,17 +178,19 @@ function conntrackArgs(device) {
 // ─── keepalived ────────────────────────────────────────────────────────
 
 /**
- * keepalived.conf der Haus-Router-Adresse: eine VRRP-Instanz, Start als BACKUP mit nopreempt (kein Zurückspringen
- * nach einem Neustart), advert_int 1 (Wechsel nach ≈ 3–4 s), Kennwort, mit Partnern Unicast und check_unicast_src
- * (nur Anzeigen der bekannten Partner zählen), Prüfskript (Gateway bereit?) und Meldeskript (Zustand in eine Datei).
+ * keepalived.conf der Haus-Router-Adresse(n): je Adresse eine VRRP-Instanz (A = GC_HOUSE, optional B = GC_HOUSE_B für
+ * die Lastverteilung, eigene Kennung und Priorität), Start als BACKUP, advert_int 1 (Wechsel nach ≈ 3–4 s), Kennwort,
+ * mit Partnern Unicast und check_unicast_src (nur Anzeigen der bekannten Partner zählen), Prüfskript (Gateway
+ * bereit?) und Meldeskript (Zustand je Instanz in eine Datei).
+ *   preemptDelay 0      → nopreempt: ein zurückkehrendes Gateway nimmt die Adresse nicht zurück (Schritt 5)
+ *   preemptDelay 1…1000 → preempt_delay: es holt „seine“ Adresse (höhere Priorität) nach so vielen Sekunden zurück –
+ *                         bei der Lastverteilung stellt sich so die normale Verteilung A/B wieder ein (Schritt 6)
  */
-function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth, runDir }) {
+function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth, runDir, b = null, preemptDelay = 0 }) {
   assertIface(iface);
-  assertIpv4(vip);
   assertPrefix(prefix);
-  assertInt(vrid, 1, 255, 'vrid');
-  assertInt(priority, 1, 254, 'priority');
   assertAuth(auth);
+  assertInt(preemptDelay, 0, 1000, 'preempt delay');
   if (!/^\/[A-Za-z0-9_/.-]{1,80}$/.test(runDir || '') || runDir.includes('..')) throw new Error('bad run dir');
   const list = (peers || []).map(assertIpv4);
   const unicast = list.length ? [
@@ -194,6 +200,35 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
     '    }',
     '    check_unicast_src',
   ] : [];
+  const instance = (name, x) => {
+    assertIpv4(x.vip);
+    assertInt(x.vrid, 1, 255, 'vrid');
+    assertInt(x.priority, 1, 254, 'priority');
+    return [
+      `vrrp_instance ${name} {`,
+      '    state BACKUP',
+      `    interface ${iface}`,
+      `    virtual_router_id ${x.vrid}`,
+      `    priority ${x.priority}`,
+      '    advert_int 1',
+      preemptDelay ? `    preempt_delay ${preemptDelay}` : '    nopreempt',
+      ...unicast,
+      '    authentication {',
+      '        auth_type PASS',
+      `        auth_pass ${auth}`,
+      '    }',
+      '    virtual_ipaddress {',
+      `        ${x.vip}/${prefix} dev ${iface}`,
+      '    }',
+      '    track_script {',
+      '        gc_house_ready',
+      '    }',
+      `    notify "${runDir}/notify.sh"`,
+      '}',
+      '',
+    ];
+  };
+  if (b && (b.vrid === vrid || b.vip === vip)) throw new Error('address B must differ from A');
   return [
     '# GateControl Haus-Failover – vom Gateway geschrieben, nicht von Hand ändern',
     'global_defs {',
@@ -211,27 +246,8 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
     '    rise 2',
     '}',
     '',
-    `vrrp_instance ${INSTANCE} {`,
-    '    state BACKUP',
-    `    interface ${iface}`,
-    `    virtual_router_id ${vrid}`,
-    `    priority ${priority}`,
-    '    advert_int 1',
-    '    nopreempt',
-    ...unicast,
-    '    authentication {',
-    '        auth_type PASS',
-    `        auth_pass ${auth}`,
-    '    }',
-    '    virtual_ipaddress {',
-    `        ${vip}/${prefix} dev ${iface}`,
-    '    }',
-    '    track_script {',
-    '        gc_house_ready',
-    '    }',
-    `    notify "${runDir}/notify.sh"`,
-    '}',
-    '',
+    ...instance(INSTANCE, { vip, vrid, priority }),
+    ...(b ? instance(INSTANCE_B, b) : []),
   ].join('\n');
 }
 
@@ -247,12 +263,16 @@ function checkScript(runDir) {
   ].join('\n');
 }
 
-/** Meldeskript: keepalived ruft es mit TYPE NAME STATE PRIORITY – der Zustand landet in `state`. */
+/**
+ * Meldeskript: keepalived ruft es mit TYPE NAME STATE PRIORITY – der Zustand landet je Instanz in einer Datei:
+ * GC_HOUSE → `state` (Adresse A), GC_HOUSE_B → `state.b` (Adresse B der Lastverteilung).
+ */
 function notifyScript(runDir) {
   return [
     '#!/bin/sh',
     'case "$3" in MASTER|BACKUP|FAULT|STOP) ;; *) exit 0 ;; esac',
-    `printf '%s %s\\n' "$3" "$(date +%s)" > ${runDir}/state.tmp && mv ${runDir}/state.tmp ${runDir}/state`,
+    `case "$2" in ${INSTANCE}) f=state ;; ${INSTANCE_B}) f=state.b ;; *) exit 0 ;; esac`,
+    `printf '%s %s\\n' "$3" "$(date +%s)" > ${runDir}/$f.tmp && mv ${runDir}/$f.tmp ${runDir}/$f`,
     '',
   ].join('\n');
 }
@@ -275,8 +295,8 @@ function parseState(text) {
 }
 
 module.exports = {
-  TABLE, PRIO_MAIN, PRIO_HOUSE, CHAIN_FWD, CHAIN_LTE, CHAIN_OUT, CHAIN_NAT, JUMPS, INSTANCE,
-  tableRoutes, flushTableArgs, ruleMainArgs, ruleHouseArgs, ruleDelPrioArgs, ourRules,
+  TABLE, PRIO_MAIN, PRIO_HOUSE, CHAIN_FWD, CHAIN_LTE, CHAIN_OUT, CHAIN_NAT, JUMPS, INSTANCE, INSTANCE_B,
+  tableRoutes, flushTableArgs, showTableArgs, hasDefault, ruleMainArgs, ruleHouseArgs, ruleDelPrioArgs, ourRules,
   newChainArgs, flushChainArgs, delChainArgs, jumpArgs, outRules, fwdRules, lteRules, throttleRules, natRules, listArgs, parseLteBytes, rateOf,
   conntrackArgs, keepalivedConf, checkScript, notifyScript, keepalivedArgs, holdsVip, parseState, parseIpv4,
 };
