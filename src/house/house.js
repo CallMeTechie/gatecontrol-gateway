@@ -393,7 +393,7 @@ class HouseManager {
       this.role = role;
       this.roleSince = this.now();
       if (role !== 'starting') {
-        this.emit({ kind: 'house_role', role, at: this.now() });
+        this.emit({ kind: 'house_role', role, path: this.path, at: this.now() });
         logger.info({ role }, 'house: router address role');
       }
       // abgegeben: NAT-Zuordnungen der Geräte gelten auf dem Partner nicht
