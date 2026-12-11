@@ -11,11 +11,14 @@
 //   vip          keepalived da, NET_RAW (VRRP und gratuitous ARP), zusätzliche Adresse (scope host,
 //                sofort wieder gelöscht), Multicast-Gruppe 224.0.0.18 beitreten und verlassen
 //   dhcp         Port 67 frei (Tabelle lesen, dann kurz binden), Broadcast, NET_RAW, Kea vorhanden?
+//                Läuft schon der eigene Kea (DHCP-Rolle), ist Port 67 von uns belegt: ok, Hinweis own_kea
+//   address      feste Adresse im Heimnetz? (nur lesen, address.js) – Voraussetzung der DHCP-Rolle
 //   dhcpServers  vorsichtiger Hinweis: ein DHCPINFORM (vergibt keine Adresse) und 3 s auf Antworten warten
 //
 // Ergebnis je Probe: { ok: true | false | null, reason, hints: [...], … } – nie eine Adresse.
 
 const { buildInform, parseReply } = require('./dhcpWire');
+const { addressMode } = require('./address');
 
 function envInt(name, dflt, min, max) {
   const n = Number(process.env[name]);
@@ -206,13 +209,17 @@ async function vip(ctx, { sys, lan }) {
 
 // ─── dhcp ────────────────────────────────────────────────────────────────
 
-async function dhcp(ctx, { sys, lan }) {
+async function dhcp(ctx, { sys, lan, ownDhcp = () => false }) {
   const hints = [];
   const out = (o) => ({ port67: null, kea: false, hints, ...o });
   if (!lan || !IFACE_RE.test(lan.iface || '')) return out({ ok: false, reason: 'no_lan' });
   const k = await ctx.exec('kea-dhcp4', ['-V']);
   const kea = !!k.ok;
   if (!kea) hints.push('kea_later');
+  // die DHCP-Rolle läuft schon: Port 67 hält unser eigener Kea (Dienst dhcp) – nicht binden
+  let own = false;
+  try { own = ownDhcp() === true; } catch (_e) { own = false; }
+  if (own) return { ok: true, reason: null, port67: 'own', kea: true, hints: ['own_kea'] };
   // 1. Port 67 belegt? Zuerst nur die Tabelle des Kernels lesen
   if (sys.udpPortBound(67)) return out({ ok: false, reason: 'port_busy', port67: 'busy', kea });
   // 2. kurz binden (nimmt nichts weg: Broadcasts gehen an alle, ein fremder Dienst hätte den Port schon)
@@ -235,6 +242,12 @@ async function dhcp(ctx, { sys, lan }) {
   const caps = sys.caps();
   if (caps && !caps.netRaw) return out({ ok: false, reason: 'no_net_raw', port67: 'free', kea });
   return { ok: true, reason: null, port67: 'free', kea, hints };
+}
+
+// ─── feste Adresse ───────────────────────────────────────────────────────
+
+async function address(ctx, { sys, lan, runtime = null, addressRecheckMs = undefined }) {
+  return addressMode({ exec: (b, a) => ctx.exec(b, a), sys, lan, runtime, sleep: (ms) => ctx.sleep(ms), recheckMs: addressRecheckMs });
 }
 
 // ─── Fremder DHCP-Server (Hinweis) ───────────────────────────────────────
@@ -306,6 +319,6 @@ async function leftovers(exec, sys, iface) {
 }
 
 module.exports = {
-  routing, vip, dhcp, dhcpServers, leftovers, broadcastOf, classifyIp, classifyIpt, bindUdp,
+  routing, vip, dhcp, dhcpServers, address, leftovers, broadcastOf, classifyIp, classifyIpt, bindUdp,
   PROBE_TABLE, PROBE_PRIO, PROBE_SRC, PROBE_DST, PROBE_ADDR, NAT_CHAIN, NFT_TABLE, VRRP_GROUP,
 };

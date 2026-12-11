@@ -15,7 +15,8 @@ Kapitel 8 „Was mein Gateway kann (Selbsttest)“. Prüfung von Hand: Server-Re
 Baut auf dem Selbsttest der Notleitung auf (`src/uplink/platform.js`,
 [uplink-failover.md](uplink-failover.md) „Selbsttest und Fähigkeit“): derselbe
 Eintrag `telemetry.platformCheck`, dazu `routing`, `vip`, `dhcp`,
-`dhcpServers`.
+`dhcpServers` und (seit Schritt 3, [dhcp.md](dhcp.md)) `address` – hat dieses
+Gateway eine feste Adresse im Heimnetz?
 
 Code: `src/platform/` – `selftest.js` (Ablauf, „Erneut prüfen“, Telemetrie),
 `guard.js` (Absicherung jeder Probe), `probes.js` (die Proben), `sys.js`
@@ -32,6 +33,7 @@ telemetry.platformCheck = {
   vip:     { ok, reason, hints, keepalived, multicast },
   dhcp:    { ok, reason, hints, port67, kea },
   dhcpServers: { ok, reason, hints, method: 'inform', servers: [{ router, vendor }], count },
+  address: { ok, reason: null|'dhcp'|'dhcp_client'|'no_lan', hints, mode, evidence },   // Schritt 3
 }
 telemetry.platformCheckRun = { at, durationMs, trigger: 'start'|'manual', handled, running, skipped }
 ```
@@ -40,7 +42,8 @@ telemetry.platformCheckRun = { at, durationMs, trigger: 'start'|'manual', handle
 `dhcpServers`: `true` = geprüft). **Nie eine Adresse.**
 
 Die Fähigkeiten `routing`, `vip`, `dhcp` meldet das Gateway erst in den
-Schritten, die die Funktion auch ausführen. `platform-check` heißt nur: die
+Schritten, die die Funktion auch ausführen – `dhcp` seit Schritt 3
+([dhcp.md](dhcp.md)). `platform-check` heißt nur: die
 Einträge oben und „Erneut prüfen“ gibt es.
 
 ## Schalter (Config-Pull)
@@ -62,7 +65,7 @@ Anfrage während eines Laufs startet danach einen weiteren.
    `GC_PROBE_NAT` (nur bei vorhandener nat-Tabelle), Prüfregel/-route der
    Notleitung.
 2. Bei „Erneut prüfen“: Selbsttest der Notleitung.
-3. Nacheinander `routing`, `vip`, `dhcp`, `dhcpServers` – jede in
+3. Nacheinander `routing`, `vip`, `dhcp`, `dhcpServers`, `address` – jede in
    `runGuarded()` mit 20 s Zeitgrenze. Abgeschaltete (`GC_SELFTEST_SKIP`)
    → `{ ok: null, reason: 'skipped' }`.
 4. Logzeile `platform check: done` mit dem Ergebnis je Baustein.
@@ -75,7 +78,8 @@ Prüfadresse `192.0.2.252/32`.
 |---|---|---|
 | `routing` | `ip_forward` lesen (+ `access(W_OK)`); `ip rule add from 192.0.2.253/32 lookup 7399`; `ip route add unreachable 198.51.100.253/32 table 7399`; `iptables -V`; MASQUERADE in der Prüfkette `GC_PROBE_NAT` der vorhandenen nat-Tabelle, sonst in der eigenen nft-Tabelle `gc_probe` (Kette ohne Hook); FORWARD-Policy lesen | Regel, Route, Kette bzw. nft-Tabelle |
 | `vip` | `keepalived --version`; `CapEff` (`NET_RAW`); `ip addr add 192.0.2.252/32 dev <if> scope host` + anzeigen; Flag `MULTICAST`; VRRP-Gruppe `224.0.0.18` beitreten und verlassen; LXC/VM erkennen | Prüfadresse, Gruppenmitgliedschaft |
-| `dhcp` | `kea-dhcp4 -V`; `/proc/net/udp(6)` auf Port 67 lesen; UDP `0.0.0.0:67` binden, `SO_BROADCAST`, schließen; Flag `BROADCAST`; `NET_RAW` | offener Port für Millisekunden (keine Antwort an Geräte) |
+| `dhcp` | `kea-dhcp4 -V` (Kea ist seit Schritt 3 im Image); läuft die DHCP-Rolle schon, hält der eigene Kea Port 67 → `ok`, Hinweis `own_kea`, kein Binden; sonst `/proc/net/udp(6)` auf Port 67 lesen; UDP `0.0.0.0:67` binden, `SO_BROADCAST`, schließen; Flag `BROADCAST`; `NET_RAW` | offener Port für Millisekunden (keine Antwort an Geräte) |
+| `address` | `ip -4 -o addr show dev <if>` (Flag `dynamic`, `valid_lft`), Port 68 in `/proc/net/udp` (zweimal im Abstand von 5 s), nativ die Netzwerk-Konfiguration (`/etc/network/interfaces`, systemd-networkd, NetworkManager, dhcpcd) | nichts (nur lesen) |
 | `dhcpServers` | Port 68 frei? Sonst nicht prüfbar. UDP `:68` binden, **ein DHCPINFORM** an die Broadcast-Adresse des Heimnetzes, 3 s auf Antworten warten; Server-Kennung = Default-Gateway? Hersteller aus `/proc/net/arp` + OUI-Liste | offener Port für 3 s; vergibt keine Adresse |
 
 ### Absicherung (`guard.js`)
@@ -104,7 +108,7 @@ Prüfadresse `192.0.2.252/32`.
 ## Abschalten
 
 `GC_SELFTEST_SKIP` (Umgebung, z. B. `gateway.env`): `routing`, `vip`, `dhcp`,
-`dhcpServers` (auch `dhcp-servers`), mehrere mit Komma, oder `all`. Der
+`dhcpServers` (auch `dhcp-servers`), `address`, mehrere mit Komma, oder `all`. Der
 Selbsttest der Notleitung bleibt.
 
 ## Tests

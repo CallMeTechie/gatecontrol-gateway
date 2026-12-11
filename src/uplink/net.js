@@ -130,7 +130,7 @@ function splitEndpoint(ep) {
 
 module.exports = {
   TABLE, PRIO_LAN, PRIO_TO, PRIO_FROM, CHAIN_IN, CHAIN_OUT,
-  parseIpv4, assertIpv4, ipToInt, intToIp, sameNet, networkOf,
+  parseIpv4, assertIpv4, ipToInt, intToIp, maskOf, sameNet, networkOf,
   addrAddArgs, addrDelArgs, addrShowArgs, tableRoutes, flushTableArgs,
   ruleFromArgs, ruleToArgs, ruleLanArgs, ruleDelPrioArgs, ruleListArgs, ourRules, hasAddress,
   chainArgs, jumpArgs, returnRuleArgs, wgDropArgs, listChainArgs, parseChainBytes, parseChainDropBytes, splitEndpoint,
