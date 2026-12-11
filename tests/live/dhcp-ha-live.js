@@ -167,10 +167,13 @@ function features(k, roles) {
   return f;
 }
 
-function tlsReq(ip, body, tls) {
+// Der Server (Kea) wird IMMER geprüft – gegen die ausdrücklich übergebene Vertrauensliste (`ca`). Die Proben
+// unterscheiden sich nur im Client-Zertifikat (keins, fremdes, das des Partners).
+function tlsReq(ip, body, { ca, cert, key }) {
+  assert.ok(ca, 'ohne Vertrauensliste keine Anfrage');
   return new Promise((resolve) => {
     const data = JSON.stringify(body);
-    const req = https.request({ host: ip, port: PORT, method: 'POST', path: '/', agent: false, timeout: 4000, rejectUnauthorized: !!tls.ca, ...tls,
+    const req = https.request({ host: ip, port: PORT, method: 'POST', path: '/', agent: false, timeout: 4000, ca, ...(cert ? { cert, key } : {}),
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
       let b = '';
       res.on('data', (d) => { b += d; });
@@ -241,11 +244,16 @@ function tlsReq(ip, body, tls) {
 
   // 5. Steuerkanal
   const bTls = { ca: fs.readFileSync(path.join(GW.b.dir, 'ha', 'peers.pem')), cert: fs.readFileSync(path.join(GW.b.dir, 'ha', 'cert.pem')), key: fs.readFileSync(path.join(GW.b.dir, 'ha', 'key.pem')) };
-  let r = await tlsReq(GW.a.ip, { command: 'ha-heartbeat', service: ['dhcp4'] }, { rejectUnauthorized: false });
+  // A wird gegen sein eigenes, vom „Server“ verteiltes Zertifikat geprüft; die Ablehnung kommt von A (Client-Zertifikat)
+  const caA = GW.a.cert;
+  const serverSide = (e) => !/SELF_SIGNED|UNABLE_TO_VERIFY|CERT_HAS_EXPIRED|ERR_TLS_CERT_ALTNAME/.test(String(e));
+  let r = await tlsReq(GW.a.ip, { command: 'ha-heartbeat', service: ['dhcp4'] }, { ca: caA });
   assert.equal(r.ok, false, `ohne Client-Zertifikat abgelehnt (${r.error})`);
+  assert.ok(serverSide(r.error), `abgelehnt von Kea, nicht von der Prüfung des Servers (${r.error})`);
   const foreign = makeSelfSigned({ commonName: 'fremd', altNames: [{ ip: OBSERVER }], clientAuth: true });
-  r = await tlsReq(GW.a.ip, { command: 'ha-heartbeat', service: ['dhcp4'] }, { rejectUnauthorized: false, cert: foreign.cert, key: foreign.key });
+  r = await tlsReq(GW.a.ip, { command: 'ha-heartbeat', service: ['dhcp4'] }, { ca: caA, cert: foreign.cert, key: foreign.key });
   assert.equal(r.ok, false, `fremdes Zertifikat abgelehnt (${r.error})`);
+  assert.ok(serverSide(r.error), `abgelehnt von Kea (${r.error})`);
   r = await tlsReq(GW.a.ip, { command: 'ha-heartbeat', service: ['dhcp4'] }, bTls);
   assert.ok(r.ok && r.json && r.json.result === 0, 'Partner-Zertifikat: ha-heartbeat');
   r = await tlsReq(GW.a.ip, { command: 'config-get', service: ['dhcp4'] }, bTls);
