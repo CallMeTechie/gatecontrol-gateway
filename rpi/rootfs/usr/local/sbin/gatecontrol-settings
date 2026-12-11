@@ -29,6 +29,8 @@ export LC_ALL=C   # Längen in Byte, Zeichenklassen = ASCII
 
 # shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
 . "${GC_LIB:-/usr/local/lib/gatecontrol}/common.sh"
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/ssh.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/ssh.sh"
 
 # Überschreibbar nur für die Tests (rpi/tests/)
 GC_VARLIB="${GC_VARLIB:-/var/lib}"
@@ -370,8 +372,10 @@ apply_ssh() {
     fail "Benutzer $ADMIN_USER ist unvollständig – SSH nicht geändert"; return 1
   fi
   [ -d "$home" ] || install -d -m 0700 -o "$uid" -g "$gid" "$home"
+  # Der eigene Schlüssel ersetzt die eigenen Zeilen; GateControls Zeile (Fernwartung per SSH,
+  # gatecontrol-ssh) bleibt stehen.
   if ! { install -d -m 0700 -o "$uid" -g "$gid" "$home/.ssh" \
-         && printf '%s\n' "$KEY_LINE" | write_atomic "$home/.ssh/authorized_keys" 0600 \
+         && { printf '%s\n' "$KEY_LINE"; gc_ssh_gc_lines "$home/.ssh/authorized_keys"; } | write_atomic "$home/.ssh/authorized_keys" 0600 \
          && chown "$uid:$gid" "$home/.ssh/authorized_keys"; }; then
     fail "authorized_keys konnte nicht geschrieben werden – SSH nicht geändert"
     return 1
@@ -397,6 +401,9 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 AuthenticationMethods publickey
 EOF
+  # Mit eigenem Schlüssel lauscht sshd wieder auch im Heimnetz (gatecontrol-ssh hatte es ggf. auf
+  # die VPN-Adresse beschränkt, solange nur GateControls Schlüssel eingetragen war).
+  rm -f "$GC_SSH_LISTEN_DROPIN"
   # Hostschlüssel fehlen im Image (werden pro Gerät erzeugt).
   if ! compgen -G "$GC_ETC/ssh/ssh_host_*_key" >/dev/null; then
     if [ "$GC_ETC" = /etc ]; then ssh-keygen -q -A; else ssh-keygen -q -A -f "${GC_ETC%/etc}"; fi \

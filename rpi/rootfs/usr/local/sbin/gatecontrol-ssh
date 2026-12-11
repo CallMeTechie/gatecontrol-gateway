@@ -1,0 +1,312 @@
+#!/bin/bash
+# GateControl Gateway — „Fernwartung per SSH“ mit dem GateControl-Schlüssel
+# (docs/deployment/raspberry-pi.md „Fernwartung per SSH“).
+#
+# Pi-Image: gestartet von gatecontrol-ssh.service über gatecontrol-ssh.path, wenn der
+# Gateway-Container (nicht root, read-only) gateway-state/ssh-apply anlegt. Proxmox-LXC (nativ, der
+# Dienst läuft als root): der Gateway-Dienst ruft dieses Skript direkt auf (GC_SSH_PLATFORM=lxc).
+#
+# Eingabe: gateway-state/ssh.want – vom Gateway geschrieben, KEY=VALUE, NIE als Shell-Code gelesen:
+#   v=1
+#   enabled=0|1
+#   from=<IPv4>      Absender aller Anmeldungen aus dem Portal (die Hub-Adresse des Servers im VPN)
+#   listen=<IPv4>    die eigene VPN-Adresse: sshd lauscht nur dort, solange kein eigener Schlüssel da ist
+#   key=ssh-ed25519 <Base64>   höchstens zwei (bei einer Erneuerung alter und neuer Schlüssel)
+#
+# Was passiert:
+#   * authorized_keys von gcadmin wird zeilenweise verwaltet: nur Zeilen mit dem Kommentar
+#     „gatecontrol:server“ schreibt dieses Skript, eigene Zeilen bleiben unverändert. Die Optionen
+#     setzt das Skript selbst (from="<Hub>",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,
+#     no-user-rc) – aus dem Wunsch kommen nur der Schlüssel (streng geprüft wie SSH_AUTHORIZED_KEY)
+#     und geprüfte IP-Adressen.
+#   * Ein: Benutzer gcadmin (sudo, kein Passwort), sshd nur mit Schlüssel, ohne eigenen Schlüssel
+#     nur auf der VPN-Adresse (ListenAddress). Aus: GateControls Zeile geht; ohne eigenen Schlüssel
+#     (und ohne SSH, das schon vorher lief) wird sshd wieder ausgeschaltet.
+#   * Ergebnis: gateway-state/ssh-status (KEY=VALUE, ohne Geheimnisse) – das Gateway meldet daraus
+#     Host-Key-Fingerprint, angewendete Schlüssel und den Zustand von sshd im Heartbeat.
+set -uo pipefail
+export LC_ALL=C
+
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/common.sh"
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/ssh.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/ssh.sh"
+
+# Überschreibbar für den Proxmox-LXC (Gateway-Dienst) und die Tests (rpi/tests/)
+GC_VARLIB="${GC_VARLIB:-/var/lib}"
+GC_STATE="${GC_STATE:-$GC_VARLIB/gatecontrol}"
+SSH_DIR_STATE="${GC_SSH_STATE_DIR:-$GC_DIR/gateway-state}"
+PLATFORM="${GC_SSH_PLATFORM:-rpi}"
+WANT="$SSH_DIR_STATE/ssh.want"
+FLAG="$SSH_DIR_STATE/ssh-apply"
+STATUS="$SSH_DIR_STATE/ssh-status"
+GC_SSH_MEMO="$GC_STATE/ssh-gatecontrol.state"
+ADMIN_USER=gcadmin
+SSHD_UNIT=ssh.service
+SUDOERS_FILE="$GC_ETC/sudoers.d/010_gatecontrol-gcadmin"
+WANT_MAX=8192
+
+ENABLED=0
+FROM=""
+LISTEN=""
+KEYS=()
+FPS=()
+ERROR=""
+
+log() { gc_log "SSH: $*"; }
+fail() { log "FEHLER: $*"; [ -n "$ERROR" ] || ERROR="$1"; }
+
+# IPv4 ohne führende Nullen; keine Null-, Loopback-, Multicast- oder Broadcast-Adresse
+valid_ipv4() {
+  local o='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])' a
+  [[ "$1" =~ ^$o\.$o\.$o\.$o$ ]] || return 1
+  a="${1%%.*}"
+  [ "$a" != 0 ] && [ "$a" != 127 ] && [ "$a" -lt 224 ]
+}
+
+write_atomic() {  # write_atomic DEST MODE — stdin nach DEST (temporär im selben Verzeichnis, dann rename)
+  local dest="$1" mode="$2" tmp
+  tmp="$(mktemp "$(dirname "$dest")/.gc-tmp.XXXXXX")" || return 1
+  if cat >"$tmp" && chmod "$mode" "$tmp" && chown root:root "$tmp" && mv -f "$tmp" "$dest"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# check_key LINE → FP (SHA256:…) oder Fehler. Nur ssh-ed25519 (der Server erzeugt nur solche).
+check_key() {
+  local type blob rest tmp info bits got
+  FP=""
+  if [ "${#1}" -gt 1024 ] || [[ "$1" =~ [[:cntrl:]] ]]; then return 1; fi
+  read -r type blob rest <<<"$1"
+  [ "$type" = ssh-ed25519 ] || return 1
+  [ -z "$rest" ] || [ "$rest" = "$GC_SSH_COMMENT" ] || return 1
+  [[ "$blob" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || return 1
+  command -v ssh-keygen >/dev/null 2>&1 || { fail ssh_keygen_missing; return 1; }
+  tmp="$(mktemp)" || return 1
+  printf '%s %s\n' "$type" "$blob" >"$tmp"
+  info="$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null)"
+  rm -f "$tmp"
+  bits="${info%% *}"
+  got="${info##*(}"
+  got="${got%)}"
+  [ -n "$info" ] && [ "$bits" = 256 ] && [ "$got" = ED25519 ] || return 1
+  FP="$(printf '%s' "$info" | awk '{ print $2 }')"
+  [[ "$FP" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || return 1
+  KEYLINE="$type $blob"
+}
+
+# Den Wunsch lesen und prüfen. Ungültiges → enabled=0 mit Fehler (lieber aus als halb).
+read_want() {
+  local line k v n=0 size
+  [ -f "$WANT" ] || { log "kein Wunsch ($WANT) – SSH über GateControl aus"; return 0; }
+  size="$(stat -c %s "$WANT" 2>/dev/null || echo 99999)"
+  if [ "$size" -gt "$WANT_MAX" ]; then fail want_invalid; return 0; fi
+  local en="" ver=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [ -z "$line" ] && continue
+    [[ "$line" == \#* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    [ "$k" = "$line" ] && continue
+    case "$k" in
+      v) ver="$v" ;;
+      enabled) en="$v" ;;
+      from) FROM="$v" ;;
+      listen) LISTEN="$v" ;;
+      key)
+        n=$((n + 1))
+        if [ "$n" -gt 2 ]; then fail want_invalid; return 0; fi
+        if check_key "$v"; then KEYS+=("$KEYLINE"); FPS+=("$FP"); else fail key_invalid; return 0; fi ;;
+      *) : ;;  # unbekannt: eine neuere Fassung des Gateways – ignorieren
+    esac
+  done <"$WANT"
+  [ "$ver" = 1 ] || { fail want_invalid; return 0; }
+  case "$en" in
+    1) ;;
+    0) return 0 ;;
+    *) fail want_invalid; return 0 ;;
+  esac
+  valid_ipv4 "$FROM" || { fail from_invalid; return 0; }
+  valid_ipv4 "$LISTEN" || { fail listen_invalid; return 0; }
+  [ "${#KEYS[@]}" -ge 1 ] || { fail key_missing; return 0; }
+  ENABLED=1
+}
+
+# Liegt die VPN-Adresse auf einer Schnittstelle? (sonst kann sshd dort nicht lauschen)
+has_local_ip() {
+  ip -4 -o addr show 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | grep -qxF -- "$1"
+}
+
+ensure_admin_user() {
+  if ! getent passwd "$ADMIN_USER" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash --comment "GateControl Admin" --groups sudo "$ADMIN_USER" || return 1
+    log "Benutzer $ADMIN_USER angelegt"
+  fi
+  usermod --append --groups sudo "$ADMIN_USER" || return 1
+  # Kein (gültiges) Passwort: Anmeldung nur mit Schlüssel, sudo ohne Passwort.
+  usermod --password '*' "$ADMIN_USER" || return 1
+  [ -d "$GC_ETC/sudoers.d" ] || install -d -m 0755 "$GC_ETC/sudoers.d"
+  printf '# GateControl: Administrator für SSH-Zugang (gatecontrol-ssh)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$ADMIN_USER" \
+    | write_atomic "$SUDOERS_FILE" 0440 || return 1
+  if command -v visudo >/dev/null 2>&1 && ! visudo -cqf "$SUDOERS_FILE" >/dev/null 2>&1; then
+    rm -f "$SUDOERS_FILE"
+    return 1
+  fi
+}
+
+admin_home() {  # → HOME_DIR UID_N GID_N oder Fehler
+  local pw
+  pw="$(getent passwd "$ADMIN_USER" 2>/dev/null)" || return 1
+  UID_N="$(printf '%s' "$pw" | cut -d: -f3)"
+  GID_N="$(printf '%s' "$pw" | cut -d: -f4)"
+  HOME_DIR="$(printf '%s' "$pw" | cut -d: -f6)"
+  [[ "$UID_N" =~ ^[0-9]+$ && "$GID_N" =~ ^[0-9]+$ ]] && [ -n "$HOME_DIR" ] && [ "$HOME_DIR" != / ]
+}
+
+# authorized_keys: eigene Zeilen unverändert, GateControls Zeile(n) neu (oder weg)
+write_authorized_keys() {
+  local ak="$HOME_DIR/.ssh/authorized_keys" k opts
+  opts="from=\"$FROM\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc"
+  install -d -m 0700 -o "$UID_N" -g "$GID_N" "$HOME_DIR/.ssh" || return 1
+  {
+    gc_ssh_own_lines "$ak"
+    if [ "$ENABLED" = 1 ]; then
+      for k in "${KEYS[@]}"; do printf '%s %s %s\n' "$opts" "$k" "$GC_SSH_COMMENT"; done
+    fi
+  } | write_atomic "$ak" 0600 || return 1
+  chown "$UID_N:$GID_N" "$ak"
+}
+
+memo() { gc_env_value "$GC_SSH_MEMO" "$1"; }
+
+sshd_active() { systemctl is-active --quiet "$SSHD_UNIT" 2>/dev/null; }
+
+restart_sshd() {
+  systemctl enable --no-reload "$SSHD_UNIT" >/dev/null 2>&1 || fail sshd_enable_failed
+  if sshd_active; then
+    # neue ListenAddress: restart (laufende Sitzungen bleiben, KillMode=process)
+    systemctl restart "$SSHD_UNIT" >/dev/null 2>&1 || fail sshd_restart_failed
+  else
+    systemctl start "$SSHD_UNIT" >/dev/null 2>&1 || fail sshd_start_failed
+  fi
+}
+
+host_key_fp() {
+  local f="$GC_ETC/ssh/ssh_host_ed25519_key.pub" info
+  [ -r "$f" ] || return 0
+  info="$(ssh-keygen -l -E sha256 -f "$f" 2>/dev/null)" || return 0
+  info="$(printf '%s' "$info" | awk '{ print $2 }')"
+  [[ "$info" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] && printf '%s' "$info"
+}
+
+write_status() {
+  local own="$1" listen="$2" sshd=inactive applied=""
+  sshd_active && sshd=active
+  if [ "$ENABLED" = 1 ] && [ -z "$ERROR" ]; then applied="$(IFS=,; printf '%s' "${FPS[*]}")"; fi
+  {
+    echo "v=1"
+    echo "at=$(date +%s)"
+    echo "platform=$PLATFORM"
+    echo "enabled=$ENABLED"
+    echo "sshd=$sshd"
+    echo "listen=$listen"
+    echo "own_keys=$own"
+    echo "applied=$applied"
+    echo "host_ed25519=$(host_key_fp)"
+    echo "error=$ERROR"
+  } | write_atomic "$STATUS" 0644 || log "Status konnte nicht geschrieben werden"
+}
+
+main() {
+  [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen" >&2; exit 1; }
+  # zuerst verbrauchen: ein neuer Wunsch des Gateways legt das Flag neu an
+  rm -f -- "$FLAG"
+  install -d -m 0700 -o root -g root "$GC_STATE"
+  read_want
+  if [ "$ENABLED" = 1 ] && ! has_local_ip "$LISTEN"; then
+    fail listen_missing
+    ENABLED=0
+  fi
+  if [ "$ENABLED" = 1 ] && ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
+    fail sshd_missing
+    ENABLED=0
+  fi
+
+  # SSH lief schon, bevor GateControl es eingeschaltet hat (LXC mit eigenem Zugang)? Dann bleibt
+  # sshd so, wie der Besitzer es eingerichtet hat: kein ListenAddress, kein Ausschalten.
+  local pre own listen=off had=0
+  pre="$(memo preexisting)"
+  if [ -z "$pre" ]; then
+    if [ "$ENABLED" = 1 ]; then
+      if sshd_active; then pre=1; else pre=0; fi
+      printf 'preexisting=%s\n' "$pre" | write_atomic "$GC_SSH_MEMO" 0600 || true
+    else
+      pre=0
+    fi
+  fi
+
+  if [ "$ENABLED" = 1 ]; then
+    ensure_admin_user || { fail user_failed; ENABLED=0; }
+  fi
+  if ! admin_home; then
+    # ohne Benutzer gibt es auch keine Zeile zu entfernen
+    own=0
+    [ "$ENABLED" = 1 ] && fail user_failed
+    ENABLED=0
+  else
+    had="$(gc_ssh_gc_lines "$HOME_DIR/.ssh/authorized_keys" | grep -c . || true)"
+    write_authorized_keys || { fail authorized_keys_failed; ENABLED=0; }
+    own="$(gc_ssh_own_count "$HOME_DIR/.ssh/authorized_keys")"
+  fi
+
+  [ -d "$GC_ETC/ssh/sshd_config.d" ] || install -d -m 0755 "$GC_ETC/ssh/sshd_config.d"
+  if [ "$ENABLED" = 1 ]; then
+    # Pi: immer nur Schlüssel, kein root (wie gatecontrol-settings). LXC: nur wenn GateControl sshd
+    # selbst einschaltet – einen Zugang des Besitzers ändert es nicht (gcadmin hat ohnehin kein Passwort).
+    if [ "$PLATFORM" = rpi ] || [ "$pre" != 1 ]; then
+      gc_ssh_sshd_dropin | write_atomic "$GC_SSH_DROPIN" 0644 || fail sshd_config_failed
+    fi
+    if [ "$own" -gt 0 ] || [ "$pre" = 1 ]; then
+      rm -f "$GC_SSH_LISTEN_DROPIN"
+      listen=all
+    else
+      printf '# GateControl (gatecontrol-ssh): nur GateControls Schlüssel – sshd nur auf der VPN-Adresse.\nListenAddress %s\n' "$LISTEN" \
+        | write_atomic "$GC_SSH_LISTEN_DROPIN" 0644 || fail sshd_config_failed
+      listen=vpn
+    fi
+    if ! compgen -G "$GC_ETC/ssh/ssh_host_*_key" >/dev/null; then
+      if [ "$GC_ETC" = /etc ]; then ssh-keygen -q -A; else ssh-keygen -q -A -f "${GC_ETC%/etc}"; fi \
+        || fail host_keys_failed
+    fi
+    if [ -f "$GC_ETC/ssh/sshd_config" ] && command -v sshd >/dev/null 2>&1 \
+       && ! sshd -t -f "$GC_ETC/ssh/sshd_config" >/dev/null 2>&1; then
+      fail sshd_config_failed
+    fi
+    restart_sshd
+    log "an: Benutzer $ADMIN_USER, ${#KEYS[@]} Schlüssel (${FPS[*]}), nur von $FROM, sshd: $listen"
+  else
+    rm -f "$GC_SSH_LISTEN_DROPIN"
+    if [ "$own" -gt 0 ] || [ "$pre" = 1 ]; then
+      # eigener Zugang bleibt: sshd lauscht wieder wie vorher
+      if sshd_active && [ "$had" -gt 0 ]; then systemctl restart "$SSHD_UNIT" >/dev/null 2>&1 || true; fi
+      listen=all
+      sshd_active || listen=off
+    elif [ "$had" -gt 0 ]; then
+      # nur wenn GateControl sshd eingeschaltet hatte – SSH aus dem Imager o. Ä. bleibt unberührt
+      systemctl disable --now "$SSHD_UNIT" >/dev/null 2>&1 || fail sshd_stop_failed
+      log "aus: GateControls Schlüssel entfernt, sshd ausgeschaltet (kein eigener Schlüssel)"
+    fi
+  fi
+  write_status "$own" "$listen"
+  exit 0
+}
+
+KEYLINE=""
+FP=""
+HOME_DIR=""
+UID_N=""
+GID_N=""
+main "$@"
