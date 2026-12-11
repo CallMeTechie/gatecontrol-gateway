@@ -57,6 +57,21 @@ jobs:
       - name: rpi/check-config.sh
         run: sudo --preserve-env=PATH,GC_TEST_NMCLI rpi/check-config.sh
 
+  ssh-live:
+    # Fernwartung per SSH (docs/deployment/raspberry-pi.md): gatecontrol-ssh gegen einen echten sshd und
+    # einen echten ssh-Client in einem eigenen Netz-Namensraum – Anmeldung mit GateControls Schlüssel nur
+    # vom Hub (from=), sshd nur auf der VPN-Adresse, keine Weiterleitung, eigener Schlüssel daneben.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: openssh-server und -client (nur die Programme; der Test startet seinen eigenen sshd)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server openssh-client
+      - name: echter sshd im Netz-Namensraum
+        run: sudo unshare -nm bash tests/live/ssh-live.sh
+
   edge-isolated:
     # Edge-Container ohne Netz (Compose: network_mode: none): der Edge-Host
     # läuft in einem leeren Netz-Namespace (unshare -n), das „Gateway“ im

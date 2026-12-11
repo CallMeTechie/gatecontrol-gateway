@@ -48,6 +48,8 @@ mapfile -t sh_files < <(
   echo "$R/usr/local/sbin/gatecontrol-office"
   echo "$R/usr/local/sbin/gatecontrol-wlan"
   echo "$R/usr/local/sbin/gatecontrol-dhcp"
+  echo "$R/usr/local/sbin/gatecontrol-ssh"
+  echo "$R/usr/local/lib/gatecontrol/ssh.sh"
   echo "src/print/office.sh"
   echo "$R/usr/local/lib/gatecontrol/common.sh"
   echo "$R/etc/update-motd.d/60-gatecontrol"
@@ -70,6 +72,7 @@ if [ "$(id -u)" = 0 ]; then
   bash rpi/tests/test-gatecontrol-start.sh || die "Erststart-Tests"
   # GC_TEST_NMCLI (optional): nmcli mit --offline für den Keyfile-Parser-Test
   bash rpi/tests/test-gatecontrol-settings.sh || die "settings.txt-Tests"
+  bash rpi/tests/test-gatecontrol-ssh.sh || die "Fernwartung-per-SSH-Tests (gatecontrol-ssh)"
 else
   echo "übersprungen (braucht root: sudo rpi/check-config.sh)"
 fi

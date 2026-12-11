@@ -417,6 +417,13 @@ apt-get install -y -q \
   openresolv keepalived conntrack
 # das Paket keepalived bringt einen eigenen Dienst mit – das Gateway startet seinen keepalived selbst
 systemctl disable --now keepalived >/dev/null 2>&1 || true
+# „Fernwartung per SSH“ (docs/deployment/raspberry-pi.md): das Gateway schaltet sshd nur auf Wunsch aus dem
+# Portal ein (nur in diesem LXC, nie auf dem Proxmox-Host). Fehlt openssh-server, kommt es dazu und bleibt aus;
+# ein schon eingerichteter SSH-Zugang des LXC bleibt, wie er ist.
+if ! dpkg -s openssh-server >/dev/null 2>&1; then
+  apt-get install -y -q openssh-server
+  systemctl disable --now ssh >/dev/null 2>&1 || true
+fi
 
 step '2/4' 'installing Node.js 24 (~60 s)'
 # gatecontrol-node.sh: pushed by the host script (build_node_script) —

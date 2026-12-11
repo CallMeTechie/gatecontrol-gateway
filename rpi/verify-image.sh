@@ -68,7 +68,7 @@ no_password_hashes() {  # Feld 2 von /etc/shadow beginnt bei echten Hashes mit "
 echo "== Dateien"
 for f in /opt/gatecontrol-gateway/docker-compose.yml /opt/gatecontrol-gateway/update.sh \
          /usr/local/sbin/gatecontrol-start /usr/local/sbin/gatecontrol-hwdetect /usr/local/sbin/gatecontrol-settings \
-         /usr/local/sbin/gatecontrol-wlan /usr/local/sbin/gatecontrol-dhcp /etc/udev/rules.d/90-gatecontrol-wlanwache.rules \
+         /usr/local/sbin/gatecontrol-wlan /usr/local/sbin/gatecontrol-dhcp /usr/local/sbin/gatecontrol-ssh /usr/local/lib/gatecontrol/ssh.sh /etc/udev/rules.d/90-gatecontrol-wlanwache.rules \
          /usr/local/lib/gatecontrol/common.sh /etc/docker/daemon.json \
          /etc/rpi/swap.conf.d/80-gatecontrol.conf /etc/systemd/journald.conf.d/40-gatecontrol.conf \
          /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/52gatecontrol-unattended-upgrades \
@@ -116,7 +116,7 @@ grep -E '^(docker-ce|containerd\.io|docker-compose-plugin|cloud-init|unattended-
 
 echo "== systemd-Units aktiviert"
 for u in docker.service containerd.service gatecontrol-settings.service gatecontrol-hwdetect.service gatecontrol-gateway.service \
-         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-wlan.path gatecontrol-dhcp.path gatecontrol-setup.path apt-daily-upgrade.timer; do
+         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-wlan.path gatecontrol-dhcp.path gatecontrol-setup.path gatecontrol-ssh.path apt-daily-upgrade.timer; do
   check "$u" enabled "$u"
 done
 check "ssh NICHT aktiviert (nur über Imager oder SSH_AUTHORIZED_KEY)" not enabled ssh.service
