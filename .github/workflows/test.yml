@@ -179,6 +179,28 @@ jobs:
       - name: DHCP-Rolle im Netz-Namensraum
         run: sudo unshare -nm "$(command -v node)" tests/live/dhcp-live.js
 
+  dhcp-ha:
+    # Ausfallschutz der DHCP-Rolle (docs/dhcp.md „Mit zwei oder mehr Gateways“): drei echte Kea-Instanzen
+    # (primary, standby, backup) mit dem HA-Hook in eigenen Netz-Namensräumen, gegenseitiges TLS – Übergang aus
+    # Schritt 3, Abgleich, Steuerkanal nur mit Partner-Zertifikat, primary aus → standby übernimmt, primary
+    # zurück → Abgleich. Dazu der Selbsttest-Baustein dhcpHa mit dem echten kea-dhcp4 -t.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
+      - run: npm ci
+        env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+      - name: Kea DHCPv4 (mit libdhcp_ha und libdhcp_lease_cmds) und busybox (udhcpc); der Dienst des Pakets bleibt aus
+        run: |
+          sudo apt-get install -y kea-dhcp4-server busybox iproute2 || (sudo apt-get update && sudo apt-get install -y kea-dhcp4-server busybox iproute2)
+          sudo systemctl disable --now kea-dhcp4-server || true
+          for p in /etc/apparmor.d/usr.sbin.kea-dhcp4 /etc/apparmor.d/usr.sbin.kea-lfc; do [ -f "$p" ] && sudo apparmor_parser -R "$p" || true; done
+          kea-dhcp4 -v; ls "$(dirname "$(dpkg -L kea-common | grep -m1 libdhcp_ha.so)")"
+      - name: Drei Gateways mit Ausfallschutz im Netz-Namensraum
+        run: sudo unshare -nm "$(command -v node)" tests/live/dhcp-ha-live.js
+
   lint:
     runs-on: ubuntu-latest
     steps:

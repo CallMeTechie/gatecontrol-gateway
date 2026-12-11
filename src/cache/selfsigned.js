@@ -61,8 +61,10 @@ function ipBytes(ip) {
 /**
  * → { cert (PEM), key (PEM), sha256 (hex, klein, über DER) }
  * altNames: [{ dns }|{ ip }] (optional; Tests, Diagnose)
+ * clientAuth: zusätzlich „TLS-Client“ (extKeyUsage clientAuth) – für gegenseitiges TLS, z. B. den
+ * Lease-Abgleich der DHCP-Partner (src/dhcp/ha.js): jeder Partner vertraut genau den Zertifikaten der anderen.
  */
-function makeSelfSigned({ commonName = 'GateControl Gateway', days = 3650, altNames = [] } = {}) {
+function makeSelfSigned({ commonName = 'GateControl Gateway', days = 3650, altNames = [], clientAuth = false } = {}) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const spki = publicKey.export({ type: 'spki', format: 'der' });
   const name = seq(derSet(seq(oid('2.5.4.3'), utf8(commonName))));
@@ -71,7 +73,8 @@ function makeSelfSigned({ commonName = 'GateControl Gateway', days = 3650, altNa
   const exts = [
     seq(oid('2.5.29.19'), octetString(seq())), // basicConstraints: kein CA
     seq(oid('2.5.29.15'), tlv(0x01, Buffer.from([0xff])), octetString(tlv(0x03, Buffer.from([0x07, 0x80])))), // keyUsage digitalSignature (kritisch)
-    seq(oid('2.5.29.37'), octetString(seq(oid('1.3.6.1.5.5.7.3.1')))), // extKeyUsage serverAuth
+    // extKeyUsage serverAuth (+ clientAuth)
+    seq(oid('2.5.29.37'), octetString(seq(oid('1.3.6.1.5.5.7.3.1'), ...(clientAuth ? [oid('1.3.6.1.5.5.7.3.2')] : [])))),
   ];
   if (altNames.length) {
     const gn = altNames.map((a) => (a.ip ? tlv(0x87, ipBytes(a.ip)) : tlv(0x82, Buffer.from(a.dns, 'ascii'))));

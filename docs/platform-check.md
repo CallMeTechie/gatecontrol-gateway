@@ -15,8 +15,9 @@ Kapitel 8 „Was mein Gateway kann (Selbsttest)“. Prüfung von Hand: Server-Re
 Baut auf dem Selbsttest der Notleitung auf (`src/uplink/platform.js`,
 [uplink-failover.md](uplink-failover.md) „Selbsttest und Fähigkeit“): derselbe
 Eintrag `telemetry.platformCheck`, dazu `routing`, `vip`, `dhcp`,
-`dhcpServers` und (seit Schritt 3, [dhcp.md](dhcp.md)) `address` – hat dieses
-Gateway eine feste Adresse im Heimnetz?
+`dhcpServers`, (seit Schritt 3, [dhcp.md](dhcp.md)) `address` – hat dieses
+Gateway eine feste Adresse im Heimnetz? – und (seit Schritt 4) `dhcpHa` – kann
+dieses Gateway Partner im Ausfallschutz der Adressvergabe sein?
 
 Code: `src/platform/` – `selftest.js` (Ablauf, „Erneut prüfen“, Telemetrie),
 `guard.js` (Absicherung jeder Probe), `probes.js` (die Proben), `sys.js`
@@ -34,6 +35,9 @@ telemetry.platformCheck = {
   dhcp:    { ok, reason, hints, port67, kea },
   dhcpServers: { ok, reason, hints, method: 'inform', servers: [{ router, vendor }], count },
   address: { ok, reason: null|'dhcp'|'dhcp_client'|'no_lan', hints, mode, evidence },   // Schritt 3
+  dhcpHa:  { ok, reason: null|'no_lan'|'no_hook'|'no_kea'|'service_update'|'hook_broken'|'port_busy'|'clock_skew'|'partner_unreachable'|'partner_tls',
+             hints, hook, port: 'free'|'busy'|'own'|null, partner: 'none'|'ok'|'unreachable'|'tls'|'unknown',
+             clock: 'ok'|'skew'|'unknown', clockSkewS, clockSource: 'partner'|'internet'|'cert_error'|null, detail },   // Schritt 4
 }
 telemetry.platformCheckRun = { at, durationMs, trigger: 'start'|'manual', handled, running, skipped }
 ```
@@ -42,8 +46,8 @@ telemetry.platformCheckRun = { at, durationMs, trigger: 'start'|'manual', handle
 `dhcpServers`: `true` = geprüft). **Nie eine Adresse.**
 
 Die Fähigkeiten `routing`, `vip`, `dhcp` meldet das Gateway erst in den
-Schritten, die die Funktion auch ausführen – `dhcp` seit Schritt 3
-([dhcp.md](dhcp.md)). `platform-check` heißt nur: die
+Schritten, die die Funktion auch ausführen – `dhcp` seit Schritt 3,
+`dhcp-ha` seit Schritt 4 ([dhcp.md](dhcp.md)). `platform-check` heißt nur: die
 Einträge oben und „Erneut prüfen“ gibt es.
 
 ## Schalter (Config-Pull)
@@ -80,6 +84,7 @@ Prüfadresse `192.0.2.252/32`.
 | `vip` | `keepalived --version`; `CapEff` (`NET_RAW`); `ip addr add 192.0.2.252/32 dev <if> scope host` + anzeigen; Flag `MULTICAST`; VRRP-Gruppe `224.0.0.18` beitreten und verlassen; LXC/VM erkennen | Prüfadresse, Gruppenmitgliedschaft |
 | `dhcp` | `kea-dhcp4 -V` (Kea ist seit Schritt 3 im Image); läuft die DHCP-Rolle schon, hält der eigene Kea Port 67 → `ok`, Hinweis `own_kea`, kein Binden; sonst `/proc/net/udp(6)` auf Port 67 lesen; UDP `0.0.0.0:67` binden, `SO_BROADCAST`, schließen; Flag `BROADCAST`; `NET_RAW` | offener Port für Millisekunden (keine Antwort an Geräte) |
 | `address` | `ip -4 -o addr show dev <if>` (Flag `dynamic`, `valid_lft`), Port 68 in `/proc/net/udp` (zweimal im Abstand von 5 s), nativ die Netzwerk-Konfiguration (`/etc/network/interfaces`, systemd-networkd, NetworkManager, dhcpcd) | nichts (nur lesen) |
+| `dhcpHa` | Dienst `dhcp` zu alt (`service_update`, nach dem Update nicht neu erstellt) bzw. ohne Hook; Hook-Ordner mit `libdhcp_ha.so` und `libdhcp_lease_cmds.so` (`/usr/lib/kea/hooks`, Debian-Pfade, `GC_KEA_HOOKS_DIR`); `kea-dhcp4 -V`; **`kea-dhcp4 -t`** mit einer Wegwerf-Konfiguration (HA-Hook, Wegwerf-Zertifikat im Temp-Ordner, Partner 192.0.2.254, keine Leases) – lädt die Bibliotheken; TCP `<LAN-Adresse>:8647` kurz binden; läuft der Ausfallschutz schon: kein `-t`, Port gehört dem eigenen Kea, **Partner** und **Uhrzeit** aus dem Herzschlag des Dienstes `dhcp` (`ha-heartbeat` über TLS); sonst Uhrzeit gegen den `Date`-Kopf einer Zeitquelle (wie die Einrichtungsseite), Grenze 10 s | Temp-Ordner (gelöscht), offener TCP-Port für Millisekunden |
 | `dhcpServers` | Port 68 frei? Sonst nicht prüfbar. UDP `:68` binden, **ein DHCPINFORM** an die Broadcast-Adresse des Heimnetzes, 3 s auf Antworten warten; Server-Kennung = Default-Gateway? Hersteller aus `/proc/net/arp` + OUI-Liste | offener Port für 3 s; vergibt keine Adresse |
 
 ### Absicherung (`guard.js`)
@@ -108,7 +113,7 @@ Prüfadresse `192.0.2.252/32`.
 ## Abschalten
 
 `GC_SELFTEST_SKIP` (Umgebung, z. B. `gateway.env`): `routing`, `vip`, `dhcp`,
-`dhcpServers` (auch `dhcp-servers`), `address`, mehrere mit Komma, oder `all`. Der
+`dhcpServers` (auch `dhcp-servers`), `address`, `dhcpHa` (auch `dhcp-ha`), mehrere mit Komma, oder `all`. Der
 Selbsttest der Notleitung bleibt.
 
 ## Tests

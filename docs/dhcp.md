@@ -1,4 +1,4 @@
-# DHCP-Rolle: Adressvergabe im Heimnetz (Schritt 3 „DHCP einfach“)
+# DHCP-Rolle: Adressvergabe im Heimnetz (Schritt 3 „DHCP einfach“, Schritt 4 „Ausfallschutz“)
 
 Ein Gateway kann die Adressvergabe (DHCP) im Heimnetz vom Heimrouter
 übernehmen – mit **ISC Kea DHCPv4**, ohne Hochverfügbarkeit: genau **ein**
@@ -13,9 +13,13 @@ Assistenten im Portal (Reiter „Notleitung & DHCP“, Karte „DHCP“).
 * Prüfung von Hand: Server-Repo `docs/testprotokoll-notleitung.md`, Teil
   „DHCP“
 
-Noch **nicht** dabei: zwei DHCP-Server (Kea-HA), schwebende Router-Adresse /
-Haus-Failover, Lastverteilung. Fällt das DHCP-Gateway länger als die
-Lease-Zeit aus, verlieren Geräte ihre Adresse (siehe „Ausfall“).
+Seit Schritt 4 optional mit **Ausfallschutz**: zwei Gateways teilen sich die
+Adressvergabe (Kea-HA hot-standby), ein drittes hält als backup eine
+Lease-Kopie – siehe [unten](#ausfallschutz-mit-zwei-oder-mehr-gateways-schritt-4).
+Noch **nicht** dabei: schwebende Router-Adresse / Haus-Failover,
+Lastverteilung, automatisches Einspringen des backup. Ohne Ausfallschutz gilt:
+Fällt das DHCP-Gateway länger als die Lease-Zeit aus, verlieren Geräte ihre
+Adresse.
 
 ## Aufbau
 
@@ -209,4 +213,200 @@ in `/state/dhcp.json`. Leases höchstens jede Minute (bei Änderung), sonst alle
 
   ```sh
   sudo unshare -nm node tests/live/dhcp-live.js
+  ```
+
+## Ausfallschutz mit zwei oder mehr Gateways (Schritt 4)
+
+Standardmäßig aus. Der Server gibt im Portal (Karte „DHCP“, Abschnitt
+„Ausfallschutz“) dem Gateway, das schon vergibt, einen **standby** und
+optional einen **backup**. Code: `src/dhcp/ha.js` (Prüfung, Kea-Teile,
+Zertifikate, Zustand, Herzschlag), dazu `config.js`, `supervisor.js`,
+`manager.js`; Selbsttest-Baustein `dhcpHa` in `src/platform/probes.js`.
+
+| Rolle | Kea-Rolle | Antwortet Geräten | Bekommt Leases | Springt ein |
+|---|---|---|---|---|
+| primary | `primary` | ja | – | – |
+| standby | `standby` | nein (nur im Zustand `partner-down`) | jede, sofort | **von selbst**, 30 s nach dem letzten Lebenszeichen des primary |
+| backup | `backup` | nein | jede, sofort | **nie von selbst** – nur über „backup einspringen lassen“ im Portal (Rollentausch) |
+
+### `features.dhcp.ha` (Config-Pull)
+
+Kommt für **jedes** Mitglied (primary, standby, backup) zusammen mit den
+gleichen Einstellungen wie in Schritt 3 (Bereich, Reservierungen, Lease-Zeiten,
+DNS); `self` ist die Adresse des jeweiligen Gateways.
+
+```js
+features.dhcp.ha = {
+  role: 'primary' | 'standby' | 'backup',
+  port: 8647,                              // Lease-Abgleich, TCP, nur auf der LAN-Adresse
+  pending: false,                          // true: der Server wartet noch (z. B. auf den primary)
+  peers: [{ name: 'gc-12', ip: '198.51.100.20', role: 'primary', cert: '-----BEGIN CERTIFICATE-----…' | null }, …],   // 2 … 3
+}
+```
+
+`ha.js normalizeHa` prüft: genau ein primary, genau ein standby, höchstens ein
+backup, Namen `a-z0-9-`, Adressen im Heimnetz und verschieden, die eigene
+Adresse gehört zur eigenen Rolle, Zertifikate lesbar (je ≤ 4 KB). Sonst
+`problem: 'bad_ha'` und die Rolle ist aus.
+
+**Pools gleich auf allen Partnern:** die Adressen aller Partner liegen nie im
+Pool, eine Reservierung auf einer Partner-Adresse fällt weg.
+
+### Sicherheit des Lease-Abgleichs
+
+* **Eigenes Schlüsselpaar je Gateway** (`ha.js ensureCert`, EC P-256,
+  10 Jahre, IP-Adresse im Zertifikat, Server- und Client-Zweck) in
+  `/gc-dhcp/ha/key.pem` und `cert.pem`, Rechte `0600`, Ordner `0700`. Der
+  private Schlüssel verlässt das Gateway nie und steht nie im Protokoll.
+* Das **öffentliche** Zertifikat geht einmal an den Server (`POST
+  /api/v1/gateway/dhcp { ha: { cert } }`, wiederholt, bis der Server es
+  bestätigt). Der Server verteilt die Zertifikate der Partner; daraus wird die
+  Vertrauensliste `/gc-dhcp/ha/peers.pem`. Der Server entscheidet also, wer
+  vertraut wird – geheime Zugangsdaten gibt es keine, die gestohlen werden
+  könnten.
+* Kea spricht mit den Partnern direkt (HA+MT, `http-dedicated-listener`) über
+  **HTTPS mit gegenseitiger Prüfung** (`require-client-certs: true`): nur ein
+  Partner mit einem Zertifikat aus der Vertrauensliste kommt durch.
+  **`restrict-commands: true`:** auch ein Partner darf nur die Befehle des
+  Abgleichs schicken (`ha-heartbeat`, `lease4-update` …), kein `config-get`,
+  kein `shutdown`.
+* Kea 2.4/2.6 kennt am eigenen Listener **keine Basic-Auth** (nur der
+  getrennte Control-Agent, der aber alle Befehle freigibt). Deshalb TLS mit
+  Client-Zertifikat statt Passwort.
+* Der Listener hängt nur an der LAN-Adresse (`https://<LAN-Adresse>:8647/`),
+  nie an `0.0.0.0` oder am Tunnel.
+* Neue LAN-Adresse → neues Zertifikat → der Server verteilt es neu; bis dahin
+  `pending`.
+
+### Ablauf beim Einschalten (Übergang aus Schritt 3)
+
+1. Das bisherige Einzel-Gateway wird **primary**; es läuft unverändert weiter
+   (gleiche Lease-Datei `/gc-dhcp/leases/kea-leases4.csv`).
+2. Alle Mitglieder bekommen `ha` mit `pending` (Zertifikate fehlen): der primary
+   vergibt weiter allein (ohne Hook), standby und backup halten Kea aus
+   (Wunsch `prepare`, Zustand `prepared`). Jedes Gateway erzeugt sein
+   Zertifikat und meldet es.
+3. Kennt der Server alle Zertifikate, kommt der HA-Hook beim **primary** dazu:
+   eine neue HA-Form startet Kea neu (nicht `SIGHUP`, erst nach dem Wächter),
+   der primary findet den standby noch nicht und geht in `partner-down` – er
+   vergibt allein weiter.
+4. Erst wenn der primary mit Hook läuft, gibt der Server dem **standby** und dem
+   **backup** ihr fertiges `ha`. Der standby holt alle Leases vom primary
+   (`syncing`, der primary pausiert dafür höchstens 60 s), dann beide
+   `hot-standby`; der backup geht in `backup`.
+
+Fehlt etwas auf dem Gateway selbst, steht der Grund in
+`telemetry.dhcp.ha.why`: `cert_unknown` (Server kennt das aktuelle eigene
+Zertifikat noch nicht), `peer_cert`, `no_hook`, `no_volume`, `server`,
+`service_update` – der Dienst `dhcp` stammt noch aus einem älteren Image (er
+folgt dem automatischen Update nicht) und kennt den Hook nicht: der primary
+vergibt dann weiter allein, standby und backup warten; abhelfen mit
+`docker compose up -d dhcp`. Der Dienst meldet dazu in `state.json`
+`caps: ['ha']` und `hooks`.
+
+### Kea-Konfiguration (`ha.js haKea`)
+
+* `hooks-libraries`: `libdhcp_lease_cmds.so` und `libdhcp_ha.so` aus dem
+  Hook-Ordner des Systems (Image: `/usr/lib/kea/hooks`; Kea 2.6.3+ lässt nur
+  diesen zu)
+* `high-availability`: `mode: hot-standby`, `heartbeat-delay` 10 s,
+  **`max-response-delay` 30 s**, **`max-unacked-clients: 0`** (ruhiges
+  Heimnetz: nicht auf wartende Geräte warten, sondern nach 30 s Stille
+  übernehmen), `max-ack-delay` 5 s, `sync-timeout` 60 s,
+  `wait-backup-ack: false` (ein fehlender backup bremst nie),
+  `auto-failover` nur für die aktiven
+* Multi-Threading (Voraussetzung des Listeners): 2 Threads, Warteschlange 16,
+  Listener und Client je 1 Thread
+* lokaler Steuer-Socket `/run/kea/ctl/kea4.sock` (Ordner `0750`, das verlangt
+  Kea 2.6.3+; `KEA_CONTROL_SOCKET_DIR`) – nur für `status-get` des Dienstes
+* Ohne `ha` oder mit `pending`: genau die Konfiguration aus Schritt 3
+
+### Dienst `dhcp`: Wächter, Zustand, Herzschlag
+
+* **Wächter:** Antworten der Partner sind keine fremden Server. Beim **Start**
+  ist nur der aktive Partner erwartet (primary ↔ standby; für den backup beide
+  aktiven) – ein antwortender backup oder ein Fremder blockiert den Start wie in
+  Schritt 3. So startet z. B. ein Gateway mit veraltetem Stand nach einem
+  Rollentausch nicht.
+* **Zustand** alle 5 s per `status-get` über den Steuer-Socket: eigener
+  HA-Zustand, bedient Geräte (`scopes`), Partner (`last-state`, `in-touch`,
+  `communication-interrupted`, `age`). Jeder Wechsel ist ein Ereignis
+  `ha_state { state, prev, role, partner }`.
+* **Herzschlag** alle 30 s: `ha-heartbeat` an den aktiven Partner über
+  denselben TLS-Weg wie Kea (`ha.js heartbeat`) → erreichbar, Zustand,
+  Zeitabweichung (Mitte der Laufzeit, 0,1 s).
+* **Störungen:** `ha_trouble { reason: 'tls' }` (Zertifikat abgelehnt),
+  `'clock'` (Abweichung ≥ 30 s; Kea warnt ab 30 s und beendet die HA ab 60 s),
+  `'terminated'` (Kea hat die HA beendet, Neustart nötig); `ha_ok` beendet sie.
+* **Beide vergeben:** im Zustand `partner-down` prüft der Wächter jede Minute;
+  antwortet der aktive Partner trotzdem (Abgleich blockiert, etwa durch eine
+  Firewall), kommt `ha_split` (`ha_split_clear` beendet es).
+* **Neue HA-Form** (Rolle, Partner, Zertifikate, an/aus) → Kea-Neustart nach
+  dem Wächter (Ereignis `reconfigured { restart: true }`); anderer Stand mit
+  gleicher Form (Reservierung, Lease-Zeit) → `SIGHUP` wie bisher.
+
+| Kea-Zustand | Bedeutung |
+|---|---|
+| `waiting` | gerade gestartet, sucht den Partner |
+| `syncing` | holt die Leases vom Partner |
+| `ready` | Abgleich fertig, wartet auf den Partner |
+| `hot-standby` | Normalbetrieb (primary antwortet, standby bekommt jede Lease) |
+| `partner-down` | der Partner schweigt seit 30 s – dieses Gateway antwortet allein |
+| `backup` | Lease-Kopie, antwortet nie |
+| `terminated` | HA beendet (meist Uhrzeit), Neustart nötig |
+
+### Telemetrie
+
+```js
+telemetry.capabilities += 'dhcp-ha'
+telemetry.dhcp.ha = {
+  role, pending, why, hook, certSha256,
+  active, state, since, serving,
+  partner: { role, state, inTouch, interrupted, age, unackedLeft },
+  beat: { reachable, ok, error: null|'tls'|'timeout'|'unreachable'|'refused_conn'|'refused', state, skewS, rttMs, at },
+  syncAt, split, trouble: null|'tls'|'clock'|'terminated',
+}
+```
+
+Nie Zertifikate, Schlüssel oder Adressen. Ereignisse an den Server zusätzlich:
+`ha_state`, `ha_trouble`, `ha_ok`, `ha_split`, `ha_split_clear`.
+
+### Ports und Firewall
+
+| Richtung | Port | Wozu |
+|---|---|---|
+| zwischen allen Partnern, beide Richtungen | **8647/TCP** (nur LAN-Adresse) | Lease-Abgleich und Herzschlag (TLS) |
+| Geräte → Gateways | 67/UDP | DHCP wie in Schritt 3 |
+
+Keine neuen Rechte, **keine Änderung der compose-Datei**: der Dienst `dhcp`
+läuft im Host-Netz, ein Port über 1024 braucht kein Recht. Im Image kommen die
+Pakete `kea-hook-ha` und `kea-hook-lease-cmds` dazu. Der Dienst `dhcp` folgt
+dem automatischen Update weiterhin nicht – **nach dem Update einmal
+`docker compose up -d dhcp`** auf jedem Partner (kurze Pause, Leases bleiben).
+`pids_limit: 32` reicht (Kea mit Multi-Threading und Node ≈ 20 Threads,
+gemessen im Live-Test).
+
+### Uhrzeit
+
+Kea vergleicht die Uhren der beiden aktiven Partner bei jedem Herzschlag
+(Warnung ab 30 s, Ende der HA ab 60 s). NTP auf allen Partnern ist Pflicht
+(Synology: Systemsteuerung › Regionale Optionen › NTP; Pi: `systemd-timesyncd`).
+Der Selbsttest misst die Abweichung (Grenze 10 s).
+
+### Tests
+
+* `tests/dhcp_ha.test.js`: Prüfung von `ha`, Pools, Kea-Konfiguration,
+  Zertifikate, Vertrauensliste, `status-get`, Herzschlag, Wächter mit Partnern,
+  Zustände und Ereignisse, Neustart bei neuer Form, Übergang aus Schritt 3,
+  Gateway-Seite (pending, Zertifikat melden), Selbsttest `dhcpHa`.
+* `tests/live/dhcp-ha-live.js` (CI-Job `dhcp-ha`): drei echte Kea-Instanzen in
+  eigenen Netz-Namensräumen (Hilfsprogramm `tests/live/dhcp-ha-node.js` je
+  Gateway): Schritt 3 → Ausfallschutz, Lease erhalten und abgeglichen,
+  Steuerkanal ohne/mit fremdem Zertifikat abgelehnt und `config-get`
+  abgelehnt, primary aus → standby übernimmt und vergibt, primary zurück →
+  Abgleich, primary antwortet wieder. Lokal auch mit Kea 2.6.5 (Alpine)
+  gelaufen.
+
+  ```sh
+  sudo unshare -nm node tests/live/dhcp-ha-live.js
   ```
