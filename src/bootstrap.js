@@ -205,6 +205,20 @@ async function bootstrap(opts = {}) {
   });
   platformCheck.start();
 
+  // Haus-Failover (docs/house-failover.md, Schritt 5): ausgewählte Geräte bekommen eine schwebende Router-Adresse
+  // (keepalived/VRRP), die normal über den Heimrouter und bei aktiver Notleitung über den Ersatzrouter weiterleitet.
+  // Standardmäßig aus; nur mit bestandenem Selbsttest routing + vip. Ereignisse gehen mit dem Bericht der Notleitung.
+  const { HouseManager } = require('./house/house');
+  const houseMgr = new HouseManager({
+    io: netIo,
+    lan: lanOf,
+    uplink: () => uplinkMgr.houseView(),
+    platform: () => platformCheck.platformCheck(),
+    emit: (e) => uplinkMgr.pushEvent(e),
+    excludeAddresses: (list) => excludeAddresses(list, 'house'),
+    stateDir: config.stateDir,
+  });
+
   // Zertifikat der VPN-Namen (docs/vpn-cert.md): nur, wenn der Server es diesem
   // Gateway weitergibt (`features.vpn_cert`); Abruf über den Tunnel.
   let vpnStatus = null; // Statusseite im VPN (unten)
@@ -249,6 +263,8 @@ async function bootstrap(opts = {}) {
     try { platformCheck.apply(cfg.features && cfg.features.platform_check); } catch (err) { logger.warn({ err: err.message }, 'platform check: apply failed'); }
     // DHCP-Rolle: fehlt features.dhcp (älterer Server, Rolle aus), bleibt Kea aus
     try { dhcpMgr.apply(cfg.features && cfg.features.dhcp); } catch (err) { logger.warn({ err: err.message }, 'dhcp: apply failed'); }
+    // Haus-Failover: fehlt features.house (älterer Server, aus), bleibt das Netz unberührt
+    try { houseMgr.apply(cfg.features && cfg.features.house); } catch (err) { logger.warn({ err: err.message }, 'house: apply failed'); }
     try {
       const f = cfg.features || {};
       vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
@@ -451,6 +467,13 @@ async function bootstrap(opts = {}) {
         // ob es hier geht, sagt platformCheck.dhcpHa
         if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('dhcp', 'dhcp-ha');
       } catch (_e) { /* best-effort */ }
+      // Haus-Failover: Rolle (master/backup), Weg (lan/lte), Topf „Geräte“ (nie Adressen); `house-failover`: dieses
+      // Gateway kennt die Funktion (ob die Plattform es kann, sagen platformCheck.routing und .vip)
+      try {
+        health.telemetry.house = houseMgr.telemetry();
+        if (health.telemetry.uplink && health.telemetry.uplink.bytes) Object.assign(health.telemetry.uplink.bytes, houseMgr.bytes());
+        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('house-failover');
+      } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
       health.config_hash = store.currentHash || null;
@@ -458,7 +481,7 @@ async function bootstrap(opts = {}) {
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck, dhcpMgr };
+  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck, dhcpMgr, houseMgr };
 }
 
 module.exports = { bootstrap };

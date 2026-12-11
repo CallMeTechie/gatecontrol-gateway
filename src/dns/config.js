@@ -15,7 +15,7 @@ const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 const LIMITS = Object.freeze({
   lists: 32, categories: 16, categoryDomains: 20_000, alwaysAllow: 1000, profiles: 32, patterns: 2000,
-  schedules: 16, macsPerProfile: 256, macsTotal: 2048, pauses: 512, name: 64,
+  schedules: 16, macsPerProfile: 256, macsTotal: 2048, pauses: 512, name: 64, ipv4Only: 64,
 });
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -144,6 +144,9 @@ function normalizeDns(raw) {
     pauses: normalizePauses(d.pauses),
     extensions: normalizePauses(d.extensions),
     blockResponse: d.blockResponse === 'nxdomain' ? 'nxdomain' : 'zero',
+    // Haus-Failover (docs/house-failover.md „IPv6“): Geräte, die nur IPv4 bekommen (keine AAAA-/HTTPS-Antworten) –
+    // sonst gingen sie über IPv6 am Gateway vorbei
+    ipv4Only: macs(d.ipv4Only, LIMITS.ipv4Only),
   };
 }
 

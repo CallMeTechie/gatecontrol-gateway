@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const logger = require('../logger');
 const { FeatureStatus, loop } = require('../features/status');
 const { normalizeMac } = require('../features/macs');
-const { cleanDomain, Policy, Resolver, MAX_LOG, Upstream, DnsStats, ListManager, ResponseCache } = require('../dnsfilter-core');
+const { cleanDomain, Policy, Resolver, MAX_LOG, Upstream, DnsStats, ListManager, ResponseCache, wire } = require('../dnsfilter-core');
 const { NeighborCache } = require('./neighbors');
 const { DnsListener, lanListenAddresses } = require('./server');
 const { VpnNamesForwarder } = require('./vpnNames');
@@ -79,7 +79,7 @@ class DnsFilter {
     });
     const exclude = tunnelIp ? [tunnelIp] : [];
     this.listener = new DnsListener({
-      handle: (m, o) => this.resolver.handle(m, o),
+      handle: (m, o) => this._handle(m, o),
       port,
       addresses: addresses || (() => lanListenAddresses({ exclude })),
     });
@@ -89,6 +89,27 @@ class DnsFilter {
     this.listenLoop = loop(() => this._reconcile(), () => listenMs);
     this.listsLoop = loop(() => this._refreshLists(), () => listsMs);
     this.reportLoop = loop(() => this.report(), () => reportMs);
+  }
+
+  /**
+   * Haus-Failover „nur IPv4“: für die ausgewählten Geräte keine AAAA- und HTTPS-Antworten (leer, NOERROR) – sie
+   * nutzen dann IPv4 über die Router-Adresse des Gateways statt IPv6 direkt über den Heimrouter. Alle anderen
+   * Anfragen wie bisher.
+   */
+  async _handle(msg, o = {}) {
+    const set = this.ipv4Only;
+    if (set && set.size && o && o.ip) {
+      const q = wire.parseQuery(msg);
+      if (q && q.opcode === 0 && q.question && q.qclass === wire.CLASS_IN && q.nameOk && (q.qtype === wire.TYPE.AAAA || q.qtype === wire.TYPE.HTTPS)) {
+        let mac = null;
+        try { mac = await this.neighbors.macFor(o.ip); } catch (_e) { mac = null; }
+        if (mac && set.has(mac)) {
+          this.ipv4OnlyAnswered = (this.ipv4OnlyAnswered || 0) + 1;
+          return wire.buildResponse(q, {});
+        }
+      }
+    }
+    return this.resolver.handle(msg, o);
   }
 
   /** Zonen der VPN-Namen, ohne eine, unter der der Server selbst liegt (er muss erreichbar bleiben). */
@@ -115,6 +136,7 @@ class DnsFilter {
   async apply(cfg) {
     const was = this.cfg.enabled;
     this.cfg = cfg;
+    this.ipv4Only = new Set(Array.isArray(cfg.ipv4Only) ? cfg.ipv4Only : []);
     this.status.setEnabled(cfg.enabled);
     if (!cfg.enabled) {
       if (was) this._shutdown();
@@ -261,6 +283,8 @@ class DnsFilter {
         routed: this.vpnForwarder.reachable(this.cfg.vpnNames.server), ...this.vpnForwarder.telemetry(),
       } : null,
       cacheEntries: this.cache.size,
+      // Haus-Failover „nur IPv4“: Geräte (Anzahl) und unterdrückte AAAA-/HTTPS-Antworten seit dem Start
+      ipv4Only: { devices: this.ipv4Only ? this.ipv4Only.size : 0, answered: this.ipv4OnlyAnswered || 0 },
       totals: { ...this.stats.total },
       logQueries: this.cfg.logQueries === true,
       lastReportAt: this.lastReportAt,

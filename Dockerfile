@@ -170,9 +170,11 @@ FROM node-base
 # wenn der Server diesem Gateway die Rolle gibt. Der Gateway-Container selbst ruft nur `kea-dhcp4 -V` und `-t` (Selbsttest).
 # kea-hook-ha + kea-hook-lease-cmds (≈ 2 MB): Ausfallschutz mit zwei Gateways (docs/dhcp.md „Mit zwei oder mehr
 # Gateways“) – Kea lädt sie nur, wenn der Server dem Gateway eine Rolle im Ausfallschutz gibt.
+# conntrack-tools (≈ 0,3 MB): Haus-Failover (docs/house-failover.md) – beim Wechsel Heimrouter ↔ LTE vergisst das
+# Gateway die Verbindungen der ausgewählten Geräte (`conntrack -D -s <Gerät>`), damit keine alte NAT-Zuordnung hängt.
 # hadolint ignore=DL3018
 RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation iw \
-      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 kea-hook-ha kea-hook-lease-cmds && \
+      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 kea-hook-ha kea-hook-lease-cmds conntrack-tools && \
     addgroup -S gateway && adduser -S -G gateway -H -s /sbin/nologin gateway && \
     mkdir -p /config /var/log/gateway && \
     chown -R gateway:gateway /var/log/gateway

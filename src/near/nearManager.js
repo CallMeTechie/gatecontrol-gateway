@@ -4,6 +4,7 @@ const { buildRedirectRuleArgs } = require('./redirect');
 const logger = require('../logger');
 
 const RUN_DIR = '/run/keepalived';
+const PID_FILE = `${RUN_DIR}/keepalived.pid`;
 
 class NearManager {
   constructor({ io, iface, selfLanIp, peerLanIps, hubTunnelIp }) {
@@ -39,8 +40,10 @@ class NearManager {
     return { instances, conf, healthScript };
   }
 
+  // Nur der eigene keepalived (PID-Datei): das Haus-Failover (src/house) betreibt einen zweiten mit eigenen
+  // PID-Dateien – ein `pkill keepalived` würde dessen Router-Adresse mitnehmen.
   async _keepalivedRunning() {
-    const r = await this.io.exec('sh', ['-c', 'pgrep keepalived >/dev/null 2>&1 && echo yes || echo no']);
+    const r = await this.io.exec('sh', ['-c', `p=$(cat ${PID_FILE} 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo yes || echo no`]);
     return r.ok && (r.stdout || '').includes('yes');
   }
 
@@ -69,7 +72,7 @@ class NearManager {
     const running = await this._keepalivedRunning();
 
     if (p.instances.length === 0) {
-      if (running) await this.io.exec('sh', ['-c', 'pkill keepalived 2>/dev/null || true']);
+      if (running) await this.io.exec('sh', ['-c', `p=$(cat ${PID_FILE} 2>/dev/null) && kill "$p" 2>/dev/null; true`]);
       for (const { vip, toPort } of this._activeRedirects.values()) {
         await this._delRedirect(vip, toPort);
       }
@@ -96,9 +99,9 @@ class NearManager {
     if (!running) {
       // NOTE: NO `-n` (no-daemonize) — foreground keepalived never exits, execFile's
       // 6s timeout would kill it → restart loop (Review-Critical). Let it daemonize.
-      await this.io.exec('keepalived', ['-l', '-f', `${RUN_DIR}/keepalived.conf`, '-p', `${RUN_DIR}/keepalived.pid`, '-D']);
+      await this.io.exec('keepalived', ['-l', '-f', `${RUN_DIR}/keepalived.conf`, '-p', PID_FILE, '-r', `${RUN_DIR}/vrrp.pid`, '-c', `${RUN_DIR}/checkers.pid`, '-D']);
     } else {
-      await this.io.exec('sh', ['-c', 'pkill -HUP keepalived 2>/dev/null']);
+      await this.io.exec('sh', ['-c', `p=$(cat ${PID_FILE} 2>/dev/null) && kill -HUP "$p" 2>/dev/null; true`]);
     }
 
     // Reconcile REDIRECTs: add new, remove stale, re-ensure all desired (idempotent)

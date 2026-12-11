@@ -410,3 +410,16 @@ Der Selbsttest misst die Abweichung (Grenze 10 s).
   ```sh
   sudo unshare -nm node tests/live/dhcp-ha-live.js
   ```
+
+## Haus-Failover (Schritt 5)
+
+Mit eingeschaltetem Haus-Failover kommt `features.dhcp.house = { router, dns,
+devices: [{ mac, ip }] }` dazu – auf jedem Gateway mit DHCP-Rolle gleich
+(primary, standby, backup). Die Reservierung der ausgewählten Geräte trägt
+Option 3 (`routers` = schwebende Router-Adresse) und Option 6 (die
+DNS-Filter der Gateways mit Router-Adresse); ein Gerät ohne Reservierung
+bekommt eine mit der Adresse vom Server. Die Router-Adresse liegt nie im
+Pool. Alle anderen Geräte bekommen weiter den Heimrouter. Ohne `house`
+genau die Konfiguration aus Schritt 3/4. Einzelheiten:
+[house-failover.md](house-failover.md) „DHCP (Kea)“.
+
