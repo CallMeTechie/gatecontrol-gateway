@@ -17,6 +17,12 @@
 //     devices: [IPv4],               Adressen der ausgewählten Geräte (feste Adressen, ≤ 64)
 //     limitMb, dayLimitMb,           Topf „Geräte“: Monat / Tag (0 = ohne Grenze) für Verkehr über LTE
 //     rateKbit,                      Drosselung je Gerät und Richtung über LTE (0 = ohne)
+//     b: { vip, vrid, priority,      Schritt 6 (Lastverteilung, optional): zweite schwebende Router-Adresse B mit eigener
+//          devices: [IPv4] },        VRRP-Kennung und Priorität (gekreuzt: normal hält jedes Gateway eine Adresse);
+//                                    devices = die Geräte, die per DHCP Adresse B bekommen (Teilmenge von devices)
+//     preemptDelayS,                 0 = nopreempt (Schritt 5); 1 … 1000 = ein zurückkehrendes Gateway mit höherer
+//                                    Priorität holt „seine“ Adresse nach so vielen Sekunden zurück (Lastverteilung)
+//     block: 'day'|'month'|null,     der Server sieht den gemeinsamen Topf „Geräte“ aller Gateways voll → Geräte sperren
 //   }
 
 const { parseIpv4, ipToInt, maskOf } = require('../uplink/net');
@@ -50,6 +56,23 @@ function int(v, min, max, d) { return Number.isInteger(v) && v >= min && v <= ma
 
 function off(problem) { return { enabled: false, mode: 'off', gen: 0, problem: problem || null }; }
 
+/**
+ * Zweite Router-Adresse (Lastverteilung) prüfen → { b, problemB }. Ein ungültiges B schaltet nie das Ganze ab:
+ * Adresse A läuft weiter, B bleibt weg und `problemB` nennt den Grund.
+ */
+function normalizeB(raw, a) {
+  if (raw === undefined || raw === null) return { b: null, problemB: null };
+  if (!isObj(raw)) return { b: null, problemB: 'bad_b' };
+  const vip = typeof raw.vip === 'string' ? raw.vip.trim() : '';
+  if (!hostInNet(vip, a.vip, a.prefix) || vip === a.vip || vip === a.router || a.peers.includes(vip) || a.devices.includes(vip)) return { b: null, problemB: 'bad_vip_b' };
+  const vrid = int(raw.vrid, 1, 255, null);
+  if (vrid === null || vrid === a.vrid) return { b: null, problemB: 'bad_vrid_b' };
+  const priority = int(raw.priority, 1, 254, null);
+  if (priority === null) return { b: null, problemB: 'bad_priority_b' };
+  const want = new Set((Array.isArray(raw.devices) ? raw.devices : []).filter((x) => typeof x === 'string').map((x) => x.trim()));
+  return { b: { vip, vrid, priority, devices: a.devices.filter((d) => want.has(d)) }, problemB: null };
+}
+
 function normalizeHouse(raw) {
   if (!isObj(raw) || raw.enabled !== true) return off(null);
   const mode = raw.mode === 'drain' ? 'drain' : 'on';
@@ -69,6 +92,8 @@ function normalizeHouse(raw) {
     .filter((x) => hostInNet(x, vip, prefix) && x !== vip && x !== router))].slice(0, MAX_PEERS);
   const devices = [...new Set((Array.isArray(raw.devices) ? raw.devices : []).filter((x) => typeof x === 'string').map((x) => x.trim())
     .filter((x) => hostInNet(x, vip, prefix) && x !== vip && x !== router && !peers.includes(x)))].slice(0, MAX_DEVICES);
+  const base = { vip, prefix, router, vrid, peers, devices };
+  const { b, problemB } = normalizeB(raw.b, base);
   return {
     enabled: true,
     mode,
@@ -85,7 +110,13 @@ function normalizeHouse(raw) {
     limitMb: int(raw.limitMb, 0, 1_000_000, LIMIT_DEFAULT_MB),
     dayLimitMb: int(raw.dayLimitMb, 0, 1_000_000, DAY_LIMIT_DEFAULT_MB),
     rateKbit: int(raw.rateKbit, 0, 1_000_000, RATE_DEFAULT_KBIT),
+    b,
+    // Geräte, die Adresse A nutzen (ohne B: alle) – fürs Vergessen der Verbindungen, wenn A abgegeben wird
+    devicesA: b ? devices.filter((d) => !b.devices.includes(d)) : devices.slice(),
+    preemptDelayS: int(raw.preemptDelayS, 0, 1000, 0),
+    block: raw.block === 'day' || raw.block === 'month' ? raw.block : null,
     problem: null,
+    problemB,
   };
 }
 

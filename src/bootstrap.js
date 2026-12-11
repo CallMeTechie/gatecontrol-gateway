@@ -472,7 +472,8 @@ async function bootstrap(opts = {}) {
       try {
         health.telemetry.house = houseMgr.telemetry();
         if (health.telemetry.uplink && health.telemetry.uplink.bytes) Object.assign(health.telemetry.uplink.bytes, houseMgr.bytes());
-        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('house-failover');
+        // `house-lb`: kennt die Lastverteilung mit zwei Router-Adressen (Schritt 6, features.house.b)
+        if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('house-failover', 'house-lb');
       } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
