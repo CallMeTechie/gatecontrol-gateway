@@ -158,6 +158,40 @@ ENTRYPOINT ["/bin/sh", "-c", "while [ ! -s /gc-umw/umwandeln.sh ]; do sleep 2; d
 # hadolint ignore=DL3006
 FROM umwandeln-${UMW_FFMPEG} AS umwandeln
 
+# --- Stage: Container-Gateway für CON10ER (GC_PROFILE=container) ---
+# Image ghcr.io/callmetechie/gatecontrol-gateway-container (Release-Workflow,
+# target container; docs/feature-con10er-integration.md, Abschnitt 7). Nur der
+# Kern: node:alpine + wireguard-go + wireguard-tools (Modus tunnel); ohne
+# iptables, Kea, keepalived, ffmpeg, OCR, Drucken, Edge und Einrichtungsseite.
+# Läuft als Benutzer node; nur der Modus tunnel braucht root mit NET_ADMIN
+# (docker-compose.container.example.yml). /config gehört node, Gruppe root (0770):
+# root ohne CAP_DAC_OVERRIDE (Modus tunnel) kommt über die Gruppe hinein; die
+# gateway.env gehört dem Benutzer des Modus (tunnel 0, sonst 1000). Liegt VOR der Laufzeit-Stage, damit
+# der Standard-Build (ohne target) unverändert das Home-Gateway baut.
+FROM node-base AS container
+# hadolint ignore=DL3018
+RUN apk add --no-cache wireguard-tools iproute2 tini && \
+    install -d -m 0770 -o node -g root /config
+COPY --from=wg-build /wireguard-go /usr/local/bin/wireguard-go
+COPY --from=node-build /build/node_modules /app/node_modules
+COPY --from=node-build /build/src /app/src
+COPY package.json /app/package.json
+WORKDIR /app
+# WireGuard-Konfiguration und Sockets nur im tmpfs /run (Dateisystem read_only)
+ENV GC_PROFILE=container \
+    GATEWAY_ENV_PATH=/config/gateway.env \
+    GATEWAY_STATE_DIR=/config/state \
+    GC_WG_CONFIG_DIR=/run/wireguard \
+    WG_QUICK_USERSPACE_IMPLEMENTATION=wireguard-go \
+    NODE_ENV=production
+USER node
+VOLUME ["/config"]
+# proxy_port, api_port, GC_DIRECT_PORT (nur im Modus direct veröffentlicht)
+EXPOSE 8080 9876 8443
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "src/healthcheck.js"]
+ENTRYPOINT ["/sbin/tini", "--", "node", "src/index.js"]
+
 # --- Stage 3: runtime ---
 FROM node-base
 # poppler-utils + font-liberation (≈ 23 MB): „Drucken & Scannen“ wandelt PDF für

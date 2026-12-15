@@ -1,8 +1,9 @@
 'use strict';
 
-const { bootstrap } = require('./bootstrap');
-const logger = require('./logger');
-const wireguard = require('./wireguard');
+const fs = require('node:fs');
+const logger = require('./core/logger');
+const wireguard = require('./core/wireguard');
+const { resolveProfile, parseEnvFile } = require('./core/config');
 
 // Safety net: an unhandled promise rejection — e.g. an async EventEmitter
 // listener that rejects (TcpProxyManager.setRoutes failing to bind during a
@@ -65,7 +66,65 @@ function restartForNewAccess() {
   if (shutdownFn) shutdownFn('new-access', 1); else process.exit(1);
 }
 
+/**
+ * Profil wählen (docs/feature-con10er-integration.md, Abschnitt 7): GC_PROFILE
+ * aus der Umgebung, sonst aus der gateway.env, sonst home.
+ */
+function selectProfile() {
+  let kv = {};
+  try { kv = parseEnvFile(fs.readFileSync(ENV_PATH, 'utf8')); } catch (_e) { /* noch keine gateway.env */ }
+  return resolveProfile(process.env, kv);
+}
+
+/** Profil container: nur der Kern (src/profiles/container.js). */
+async function mainContainer() {
+  const { startContainer } = require('./profiles/container');
+  let ctx;
+  try {
+    ctx = await startContainer({ envPath: ENV_PATH, onRestart: () => restartForNewAccess() });
+    logger.info('Container gateway running');
+  } catch (err) {
+    logger.fatal({ err: err.message, stack: err.stack }, 'Container gateway start failed — exiting');
+    process.exit(1);
+  }
+  async function shutdown(signal, exitCode = 0) {
+    logger.info({ signal }, 'Shutting down');
+    try {
+      ctx?.hb?.stop();
+      ctx?.rekey?.stop();
+      ctx?.certMgr?.stop();
+      await require('./core/shutdownNotice').notifyGoingDown(ctx?.config);
+      ctx?.poller?.stop();
+      if (ctx?.direct) await ctx.direct.close();
+      for (const s of ctx?.extraApiServers || []) await new Promise(r => s.close(r));
+      if (ctx?.apiServer) await new Promise(r => ctx.apiServer.close(r));
+      if (ctx?.httpProxyServer) await new Promise(r => ctx.httpProxyServer.close(r));
+      if (ctx?.tcpMgr) await ctx.tcpMgr.stopAll();
+      if (ctx?.udpMgr) await ctx.udpMgr.stopAll();
+      if (ctx?.config?.transport === 'tunnel') await wireguard.bringDown();
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Shutdown error');
+    }
+    process.exit(exitCode);
+  }
+  shutdownFn = shutdown;
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
 async function main() {
+  let profile;
+  try { profile = selectProfile(); } catch (err) {
+    logger.fatal({ err: err.message }, 'Invalid GC_PROFILE — exiting');
+    process.exit(1);
+  }
+  if (profile === 'container') return mainContainer();
+  return mainHome();
+}
+
+/** Profil home (Standard): Home-Gateway mit Einrichtungsseite (src/profiles/home.js). */
+async function mainHome() {
+  const { bootstrap } = require('./profiles/home');
   let ctx;
   const setup = startSetupPage();
   let config = setup ? setup.controller.load() : null;
@@ -112,7 +171,7 @@ async function main() {
       ctx?.rekey?.stop();
       // Tell the server first (≤ 2 s): it shows "Update läuft" / "startet neu"
       // right away instead of "online" until the heartbeat goes stale.
-      await require('./shutdownNotice').notifyGoingDown(ctx?.config);
+      await require('./core/shutdownNotice').notifyGoingDown(ctx?.config);
       await ctx?.edgeLink?.stop();
       ctx?.featureMgr?.stop();
       // Selbsttest: laufende Probe abbrechen, Rückbau abwarten (≤ 8 s)

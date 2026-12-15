@@ -13,7 +13,8 @@ const http = require('node:http');
 const envPath = process.env.GATEWAY_ENV_PATH || '/config/gateway.env';
 
 let ip;
-let port = 9876;
+let port = Number(process.env.GC_API_PORT) || 9876;
+let profile = process.env.GC_PROFILE || '';
 try {
   const raw = fs.readFileSync(envPath, 'utf8');
   for (const line of raw.split('\n')) {
@@ -25,13 +26,18 @@ try {
     const v = t.slice(i + 1).trim();
     if (k === 'GC_TUNNEL_IP') ip = v;
     else if (k === 'GC_API_PORT') port = Number(v) || port;
+    else if (k === 'GC_PROFILE' && !profile) profile = v;
   }
 } catch {
   ip = undefined;
 }
 
 let url = `http://${ip}:${port}/api/health`;
-if (!ip) {
+if (profile.trim().toLowerCase() === 'container') {
+  // Container-Profil (docs/feature-con10er-integration.md, 7): kurzer Status auf
+  // Loopback, auch vor der Kopplung (dann paired:false)
+  url = `http://127.0.0.1:${port}/api/status`;
+} else if (!ip) {
   if (/^(off|0|false|no)$/i.test(process.env.GC_SETUP_PAGE || '')) process.exit(1);
   const setupPort = Number(process.env.GC_SETUP_PORT) || 8642;
   url = `http://127.0.0.1:${setupPort}/healthz`;
