@@ -9,11 +9,11 @@
   "coverageAnalysis": "perTest",
   "mutate": [
     "src/wol.js",
-    "src/sync/configStore.js",
-    "src/sync/poller.js",
-    "src/api/middleware/auth.js",
-    "src/config.js",
-    "src/proxy/router.js"
+    "src/core/sync/configStore.js",
+    "src/core/sync/poller.js",
+    "src/core/api/middleware/auth.js",
+    "src/core/config.js",
+    "src/core/proxy/router.js"
   ],
   "thresholds": { "high": 90, "low": 80, "break": 45 },
   "timeoutMS": 10000,
