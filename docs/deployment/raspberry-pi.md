@@ -476,11 +476,11 @@ aktualisiert sein (normales Update in GateControl):
 
 <!-- nachruesten-befehl -->
 ```sh
-sudo docker run --rm --pull never --network none --entrypoint cat ghcr.io/callmetechie/gatecontrol-gateway:latest /opt/rpi-host-bundle/nachruesten > ~/gc-nachruesten && sudo python3 -I ~/gc-nachruesten --nachruesten; rm -f ~/gc-nachruesten
+sudo docker run --rm --pull never --network none --entrypoint cat "$(sudo docker inspect -f '{{.Image}}' gatecontrol-gateway-gateway-1)" /opt/rpi-host-bundle/nachruesten > ~/gc-nachruesten && sudo python3 -I ~/gc-nachruesten --nachruesten; rm -f ~/gc-nachruesten
 ```
 
-Der Befehl lädt nichts aus dem Internet: er liest den Installer aus dem Gateway-Image,
-das schon auf dem Pi liegt (`--pull never`, ohne Netz). Der Installer prüft dann selbst
+Der Befehl lädt nichts aus dem Internet: er liest den Installer aus genau dem Image des
+laufenden Gateway-Containers (per Image-ID, `--pull never`, ohne Netz). Der Installer prüft dann selbst
 das Image des laufenden Gateways (Herkunft `ghcr.io/callmetechie/gatecontrol-gateway`),
 liest das Bundle daraus und spielt es ein wie oben – mit Sicherung und Rollback.
 deCONZ-Daten, Zigbee-Kopplungen und Einstellungen bleiben; ist die Compose-Datei neu,

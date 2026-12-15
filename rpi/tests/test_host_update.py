@@ -43,7 +43,9 @@ case "$*" in
     cp -a "$FAKE/bundle" "$3" ;;
   "rm -f -v fedcba987654") : ;;
   "inspect --format {{if .State.Health}}"*) cat "$FAKE/health" ;;
-  "run --rm --pull never --network none --entrypoint cat ghcr.io/callmetechie/gatecontrol-gateway:latest /opt/rpi-host-bundle/nachruesten")
+  "inspect -f {{.Image}} gatecontrol-gateway-gateway-1") [ -f "$FAKE/no_gateway" ] || cat "$FAKE/image_id" ;;
+  "run --rm --pull never --network none --entrypoint cat $(cat "$FAKE/image_id") /opt/rpi-host-bundle/nachruesten")
+    [ -f "$FAKE/bundle/nachruesten" ] || { echo "cat: can't open '/opt/rpi-host-bundle/nachruesten': No such file or directory" >&2; exit 1; }
     cat "$FAKE/bundle/nachruesten" ;;
   *) echo "unerwarteter Aufruf: docker $*" >&2; exit 99 ;;
 esac
@@ -367,7 +369,22 @@ class InstallTest(Base):
         self.assert_user_files_untouched()
         self.assertFalse(os.path.exists(os.path.join(self.t, "gc-nachruesten")), "Hilfsdatei aufgeräumt")
 
-    def test_documented_command_on_image_without_bundle(self):
+    def test_documented_command_fails_cleanly_without_bundle(self):
+        with open(DOC, encoding="utf-8") as fh:
+            cmd = re.search(r"<!-- nachruesten-befehl -->\s*```sh\n(.+?)\n```", fh.read(), re.S).group(1).strip()
+        sudo = os.path.join(self.bin, "sudo")
+        with open(sudo, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\nexec "$@"\n')
+        os.chmod(sudo, 0o755)
+        shutil.rmtree(self.bundle)
+        before = tree(self.root)
+        r = subprocess.run(["bash", "-c", cmd], env=dict(self.env(), HOME=self.t), capture_output=True, text=True, timeout=60)
+        self.assertNotIn("Fertig", r.stdout)
+        self.assertIn("No such file", r.stderr)
+        self.assertEqual(tree(self.root), before)
+        self.assertFalse(os.path.exists(os.path.join(self.t, "gc-nachruesten")))
+
+    def test_installer_on_image_without_bundle(self):
         shutil.rmtree(self.bundle)
         before = tree(self.root)
         r = self.run_installer("--nachruesten")
