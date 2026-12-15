@@ -5,6 +5,7 @@ const net = require('node:net');
 const httpProxy = require('http-proxy');
 const logger = require('../logger');
 const { getPinnedAgent, PIN_MISMATCH_CODE } = require('./tlsPin');
+const { selectTarget } = require('./router');
 
 // Body of the plain-text error returned when a route asks for certificate
 // pinning but the configured fingerprint is unusable. Same shape as the
@@ -34,7 +35,7 @@ function targetUrl(scheme, host, port) {
  * On ECONNREFUSED, if wolMac is present, fires the WoL trigger via
  * onUpstreamUnreachable.
  */
-function createHttpProxy({ router, onUpstreamUnreachable }) {
+function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null }) {
   // secure:false disables LAN-cert verification. LAN HTTPS targets
   // (DSM on :5001, Proxmox on :8006, router admin UIs, etc.) almost always
   // use self-signed certs — verifying them against a public CA would reject
@@ -150,6 +151,29 @@ function createHttpProxy({ router, onUpstreamUnreachable }) {
     return options;
   };
 
+  // Effective upstream of a request: the longest matching path route (or the
+  // route's default target), with `strip_prefix` applied to req.url
+  // (docs/feature-con10er-integration.md, 5.3). With a host guard (container
+  // profile, 5.2) the target name is resolved here and the checked address is
+  // what gets dialled; a target outside the attached networks yields null.
+  // Without paths and guard this is the route entry itself (home profile).
+  const withTarget = (req, target, cb) => {
+    if (!hostGuard && !(target.paths && target.paths.length)) return cb(target);
+    const sel = selectTarget(target, req.url);
+    req.url = sel.url;
+    const eff = { ...target, host: sel.host, port: sel.port };
+    if (!hostGuard) return cb(eff);
+    hostGuard.check(sel.host).then((r) => {
+      if (r.ok) return cb({ ...eff, host: r.address });
+      logger.warn({ domain: req._targetDomain, routeId: target.routeId, target: `${sel.host}:${sel.port}`, address: r.address, reason: r.reason },
+        'target_outside_attached_networks — request refused');
+      return cb(null);
+    }, (err) => {
+      logger.warn({ domain: req._targetDomain, err: err.message }, 'Host guard failed — request refused');
+      cb(null);
+    });
+  };
+
   const server = http.createServer((req, res) => {
     const target = targetFor(req);
     if (!target) {
@@ -164,7 +188,13 @@ function createHttpProxy({ router, onUpstreamUnreachable }) {
       res.writeHead(502, { 'Content-Type': 'text/plain' });
       return res.end(`Gateway upstream error: ${PIN_CONFIG_CODE}`);
     }
-    proxy.web(req, res, proxyOptionsFor(target, { upgrade: false }));
+    withTarget(req, target, (eff) => {
+      if (!eff) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        return res.end('Gateway upstream error: target_outside_attached_networks');
+      }
+      proxy.web(req, res, proxyOptionsFor(eff, { upgrade: false }));
+    });
   });
 
   server.on('upgrade', (req, socket, head) => {
@@ -176,7 +206,10 @@ function createHttpProxy({ router, onUpstreamUnreachable }) {
       socket.destroy();
       return;
     }
-    proxy.ws(req, socket, head, proxyOptionsFor(target, { upgrade: true }));
+    withTarget(req, target, (eff) => {
+      if (!eff) { socket.destroy(); return; }
+      proxy.ws(req, socket, head, proxyOptionsFor(eff, { upgrade: true }));
+    });
   });
 
   return server;

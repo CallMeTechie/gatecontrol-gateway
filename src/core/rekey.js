@@ -24,9 +24,9 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { parseConfig, parseEnvFile } = require('../config');
-const pairing = require('./pairing');
-const { checkConfigWritable } = require('./checks');
+const { parseConfig, parseEnvFile } = require('./config');
+const pairing = require('../setup/pairing');
+const { checkConfigWritable } = require('../setup/checks');
 
 const REKEY_PATH = '/api/v1/gateway/rekey';
 const REKEY_TIMEOUT_MS = 15_000;

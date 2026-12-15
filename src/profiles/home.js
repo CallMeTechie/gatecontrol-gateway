@@ -1,48 +1,38 @@
 'use strict';
 
-const { loadConfig } = require('./config');
-const wireguard = require('./wireguard');
-const { ConfigStore } = require('./sync/configStore');
-const { Poller, createConfigFetcher } = require('./sync/poller');
-const { fetchConfig, checkHash } = require('./sync/syncClient');
-const { Router } = require('./proxy/router');
-const { createHttpProxy } = require('./proxy/http');
-const { TcpProxyManager } = require('./proxy/tcp');
-const { UdpProxyManager, udpOptionsFromEnv } = require('./proxy/udp');
-const { EgressProxyManager } = require('./proxy/egress');
-const { createApiServer } = require('./api/server');
-const { createConfigChangedRouter } = require('./api/routes/configChanged');
-const { createWolRouter } = require('./api/routes/wol');
-const { createSelfUpdateRouter } = require('./api/routes/selfUpdate');
-const { createStatusRouter } = require('./api/routes/status');
-const { createProbeRouter } = require('./api/routes/probe');
-const { makeDiscoveryClient } = require('./discovery/discoveryClient');
-const { discoverMdns } = require('./discovery/mdns');
-const { discoverSsdp } = require('./discovery/ssdp');
-const { sweep } = require('./discovery/tcpSweep');
-const { runScan } = require('./discovery/scanEngine');
-const { ScanManager } = require('./discovery/scanManager');
-const { createLanScanRouter } = require('./api/routes/lanScan');
-const { createSelfCheckRunner } = require('./health/selfCheckRunner');
-const { tcpProbe } = require('./health/selfCheck');
-const { collectTelemetry, defaultGatewayIp } = require('./health/telemetry');
-const { MdnsNameProbe } = require('./health/mdnsName');
-const { sendMagicPacket, waitForReachable } = require('./wol');
-const { startHeartbeatTicker } = require('./heartbeat');
+// Profil „home“ (Standard, GC_PROFILE=home): das Home-Gateway – der Kern
+// (src/core/index.js) und dazu die Heimnetz-Module: Edge/MQTT, Discovery,
+// Funktionen (features), Notleitung, Selbsttest der Plattform, DHCP-Rolle,
+// Haus-Failover, VPN-Zertifikat, Statusseite im VPN, Scan-Egress und Near.
+// Früher src/bootstrap.js; das Verhalten ist unverändert.
+
+const { loadConfig } = require('../core/config');
+const wireguard = require('../core/wireguard');
+const { startCore } = require('../core');
+const { EgressProxyManager } = require('../proxy/egress');
+const { createWolRouter } = require('../api/routes/wol');
+const { makeDiscoveryClient } = require('../discovery/discoveryClient');
+const { discoverMdns } = require('../discovery/mdns');
+const { discoverSsdp } = require('../discovery/ssdp');
+const { sweep } = require('../discovery/tcpSweep');
+const { runScan } = require('../discovery/scanEngine');
+const { ScanManager } = require('../discovery/scanManager');
+const { createLanScanRouter } = require('../api/routes/lanScan');
+const { collectTelemetry, defaultGatewayIp } = require('../health/telemetry');
+const { MdnsNameProbe } = require('../health/mdnsName');
+const { sendMagicPacket, waitForReachable } = require('../wol');
 const { computeConfigHash: libComputeHash } = require('@callmetechie/gatecontrol-config-hash');
-const logger = require('./logger');
+const logger = require('../core/logger');
 const os = require('node:os');
-const { lanSubnets, ipInCidr } = require('./discovery/lanInterfaces');
-const { EdgeLink } = require('./edge/gatewayLink');
-const { createFeatureManager } = require('./features/manager');
-const { configHash } = require('./features/config');
-const { createFeaturesRouter } = require('./api/routes/features');
-const { createCamerasRouter } = require('./api/routes/cameras');
-const { createTranscodeRouter } = require('./api/routes/transcode');
-const { VpnCertManager } = require('./vpncert/vpnCert');
-const { createVpnStatusServer } = require('./setup/vpnHttps');
-const { createStatusPageRouter } = require('./api/routes/statusPage');
-const { createRekeyManager } = require('./setup/rekey');
+const { lanSubnets, ipInCidr, primaryLanIp: _primaryLanIp } = require('../discovery/lanInterfaces');
+const { EdgeLink } = require('../edge/gatewayLink');
+const { createFeatureManager } = require('../features/manager');
+const { createFeaturesRouter } = require('../api/routes/features');
+const { createCamerasRouter } = require('../api/routes/cameras');
+const { createTranscodeRouter } = require('../api/routes/transcode');
+const { VpnCertManager } = require('../vpncert/vpnCert');
+const { createVpnStatusServer } = require('../setup/vpnHttps');
+const { createStatusPageRouter } = require('../api/routes/statusPage');
 const path = require('node:path');
 
 const DEFAULT_ENV_PATH = process.env.GATEWAY_ENV_PATH || '/config/gateway.env';
@@ -79,319 +69,229 @@ async function bootstrap(opts = {}) {
   const config = opts.config || loadConfig(envPath);
   logger.info({ tunnelIp: config.tunnelIp, apiPort: config.apiPort, proxyPort: config.proxyPort }, 'Starting GateControl Home Gateway');
 
-  // 1. Bring up WireGuard
-  await wireguard.writeConfAndBringUp(config);
-  hooks.onStage?.('wg_up');
+  // Heimnetz-Module: in init() angelegt, von den übrigen Erweiterungen genutzt
+  let edgeLink, egressMgr, nearMgr, scanMgr, featureMgr, uplinkMgr, dhcpMgr, platformCheck, houseMgr, vpnCert, brokerMqtt, mdnsName;
+  let vpnStatus = null; // Statusseite im VPN
 
-  // 1b. Edge-Container (optional, docs/edge.md): Gateway-Socket für den
-  //     Edge-Container (Relay zum Server, Pakete, gc.lan/mDNS/MQTT per RPC)
-  //     und – für alte Compose-Dateien mit Edge im Host-Netz – die Netzgrenze
-  //     des Edge-Benutzers. Ohne Edge-Dienst in der Compose-Datei tut das nichts.
-  const edgeLink = new EdgeLink({ config });
-  if (edgeLink.deployed()) {
-    try { await edgeLink.sync(); } catch (err) { logger.warn({ err: err.message }, 'edge: initial sync failed'); }
-    await edgeLink.start();
-  }
-
-  // 2. In-memory state
-  const store = new ConfigStore();
-  const router = new Router();
-  const tcpMgr = new TcpProxyManager({ bindIp: config.tunnelIp });
-  // UDP-Routen (docs/udp.md): Leerlauf GC_UDP_IDLE_TIMEOUT_S, Obergrenze GC_UDP_MAX_SESSIONS
-  const udpMgr = new UdpProxyManager({ bindIp: config.tunnelIp, ...udpOptionsFromEnv() });
-  const egressMgr = new EgressProxyManager();
-
-  const { NearManager } = require('./near/nearManager');
-  const fsp = require('node:fs/promises');
-  const { execFile } = require('node:child_process');
-  const nearIO = {
-    writeFile: fsp.writeFile, chmod: fsp.chmod, mkdir: fsp.mkdir,
-    exec: (bin, args) => new Promise(r => execFile(bin, args, { timeout: 6000 }, (e, so) => r({ ok: !e, stdout: so || '' }))),
-  };
-  // LAN-Kontext aus den bestehenden Discovery-Helfern (NICHT 'eth0' hartkodieren — Review-I2/I3):
-  const { primaryLanIp: _primaryLanIp } = require('./discovery/lanInterfaces');
-  const _gwIp = defaultGatewayIp();
-  const _primarySubnet = lanSubnets(_gwIp).find(s => s.primary);
-  // Hub = WG-Server-Peer-IP (fix pro Topologie); überschreibbar via env, Default 10.8.0.1.
-  const HUB_TUNNEL_IP = process.env.GC_HUB_TUNNEL_IP || '10.8.0.1';
-  const nearMgr = new NearManager({
-    io: nearIO,
-    iface: _primarySubnet?.iface || 'eth0',     // eth0 nur als Last-Resort-Fallback
-    selfLanIp: _primaryLanIp(_gwIp),
-    peerLanIps: [],                              // fallback only; server delivers near_peers per-route inside egress_routes
-    hubTunnelIp: HUB_TUNNEL_IP,
-  });
-
-  const discoveryClient = makeDiscoveryClient({ serverUrl: config.serverUrl, apiToken: config.apiToken });
-  const scanMgr = new ScanManager({
-    config, discoveryClient, runScan,
-    sources: { discoverMdns, discoverSsdp, sweep },
-  });
-
-  // Phase 3a: Netzwerk-Wächter, Internetqualität, Anwesenheit, USV — gesteuert
-  // über `features` im Config-Pull (fehlt es, bleibt alles aus).
-  const featureMgr = createFeatureManager({ config, defaultGatewayIp });
-  // Funk: zigbee2mqtt spricht mit dem MQTT-Broker des Gateways (nur mit dem Edge-Volume)
-  try { featureMgr.radio.attachMqtt(edgeLink.bridge ? edgeLink.bridge.mqtt : null); } catch (err) { logger.warn({ err: err.message }, 'radio: mqtt not attached'); }
-  // DNS-Filter/Zeitzone mit der letzten Einstellung starten, bevor der erste
-  // Config-Pull läuft (der Gateway-Host kann selbst auf den Filter zeigen).
-  try { await featureMgr.restoreBoot(); } catch (err) { logger.warn({ err: err.message }, 'features: boot restore failed'); }
-
-  // Notleitung (docs/uplink-failover.md): Ersatz-Internet über einen LTE-/5G-Router im Heimnetz.
-  // Standardmäßig aus; der Selbsttest läuft trotzdem, damit das Portal zeigen kann, ob es hier geht.
-  const { UplinkManager } = require('./uplink/uplink');
-  const { excludeAddresses } = require('./discovery/lanInterfaces');
-  // ohne Shell, mit Fehlertext (die Selbsttests unterscheiden daran die Gründe)
-  const netIo = { exec: (bin, args) => new Promise((r) => execFile(bin, args, { timeout: 6000 }, (e, so, se) => r({ ok: !e, stdout: so || '', stderr: se || (e ? e.message : ''), code: e ? (e.code ?? 1) : 0 }))) };
-  const uplinkMgr = new UplinkManager({
-    config,
-    io: netIo,
-    reporter: require('./features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
-    stateDir: config.stateDir,
-    lan: () => {
-      const gwIp = defaultGatewayIp();
-      const s = lanSubnets(gwIp).find((x) => x.primary);
-      return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp) } : null;
+  const ext = {
+    // 1b. Edge-Container (optional, docs/edge.md): Gateway-Socket für den
+    //     Edge-Container (Relay zum Server, Pakete, gc.lan/mDNS/MQTT per RPC)
+    //     und – für alte Compose-Dateien mit Edge im Host-Netz – die Netzgrenze
+    //     des Edge-Benutzers. Ohne Edge-Dienst in der Compose-Datei tut das nichts.
+    afterTransportUp: async () => {
+      edgeLink = new EdgeLink({ config });
+      if (edgeLink.deployed()) {
+        try { await edgeLink.sync(); } catch (err) { logger.warn({ err: err.message }, 'edge: initial sync failed'); }
+        await edgeLink.start();
+      }
     },
-    homeRouter: defaultGatewayIp,
-    resolve: (host) => require('node:dns').promises.resolve4(host),
-    excludeAddresses,
-  });
-  uplinkMgr.runSelfTest().catch((err) => logger.warn({ err: err.message }, 'uplink: self-test failed'));
 
-  // Selbsttest „Was dieses Gateway kann“ (docs/platform-check.md): baut auf dem der Notleitung auf
-  // und prüft die Bausteine der späteren Heimnetz-Schritte (routing, vip, dhcp, wer vergibt heute
-  // Adressen). Ändert nichts dauerhaft; „Erneut prüfen“ kommt als features.platform_check.
-  // DHCP-Rolle (docs/dhcp.md, Schritt 3 „DHCP einfach“): standardmäßig aus; Kea läuft im eigenen Dienst
-  // dhcp (Volume /gc-dhcp) und startet nur, wenn der Server diesem Gateway die Rolle gibt.
-  const { DhcpManager } = require('./dhcp/manager');
-  const platformSys = require('./platform/sys');
-  const { runtimeKind } = require('./health/telemetry');
-  const gwRuntime = runtimeKind();
-  const lanOf = () => {
-    const gwIp = defaultGatewayIp();
-    const s = lanSubnets(gwIp).find((x) => x.primary);
-    return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
-  };
-  const dhcpMgr = new DhcpManager({
-    reporter: require('./features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
-    stateDir: config.stateDir,
-    lan: lanOf,
-    homeRouter: defaultGatewayIp,
-    macOf: (iface) => platformSys.macOf(iface),
-    addressCheck: () => require('./platform/address').addressMode({ exec: (b, a) => netIo.exec(b, a), sys: platformSys, lan: lanOf(), runtime: gwRuntime }),
-  });
-  dhcpMgr.start();
+    init: async ({ tcpMgr }) => {
+      egressMgr = new EgressProxyManager();
+      const { NearManager } = require('../near/nearManager');
+      const fsp = require('node:fs/promises');
+      const { execFile } = require('node:child_process');
+      const nearIO = {
+        writeFile: fsp.writeFile, chmod: fsp.chmod, mkdir: fsp.mkdir,
+        exec: (bin, args) => new Promise(r => execFile(bin, args, { timeout: 6000 }, (e, so) => r({ ok: !e, stdout: so || '' }))),
+      };
+      // LAN-Kontext aus den bestehenden Discovery-Helfern (NICHT 'eth0' hartkodieren — Review-I2/I3):
+      const _gwIp = defaultGatewayIp();
+      const _primarySubnet = lanSubnets(_gwIp).find(s => s.primary);
+      // Hub = WG-Server-Peer-IP (fix pro Topologie); überschreibbar via env, Default 10.8.0.1.
+      const HUB_TUNNEL_IP = process.env.GC_HUB_TUNNEL_IP || '10.8.0.1';
+      nearMgr = new NearManager({
+        io: nearIO,
+        iface: _primarySubnet?.iface || 'eth0',     // eth0 nur als Last-Resort-Fallback
+        selfLanIp: _primaryLanIp(_gwIp),
+        peerLanIps: [],                              // fallback only; server delivers near_peers per-route inside egress_routes
+        hubTunnelIp: HUB_TUNNEL_IP,
+      });
 
-  const { PlatformCheck } = require('./platform/selftest');
-  const platformCheck = new PlatformCheck({
-    io: netIo,
-    uplink: uplinkMgr,
-    lan: () => {
-      const gwIp = defaultGatewayIp();
-      const s = lanSubnets(gwIp).find((x) => x.primary);
-      return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
+      const discoveryClient = makeDiscoveryClient({ serverUrl: config.serverUrl, apiToken: config.apiToken });
+      scanMgr = new ScanManager({
+        config, discoveryClient, runScan,
+        sources: { discoverMdns, discoverSsdp, sweep },
+      });
+
+      // Phase 3a: Netzwerk-Wächter, Internetqualität, Anwesenheit, USV — gesteuert
+      // über `features` im Config-Pull (fehlt es, bleibt alles aus).
+      featureMgr = createFeatureManager({ config, defaultGatewayIp });
+      // Funk: zigbee2mqtt spricht mit dem MQTT-Broker des Gateways (nur mit dem Edge-Volume)
+      try { featureMgr.radio.attachMqtt(edgeLink.bridge ? edgeLink.bridge.mqtt : null); } catch (err) { logger.warn({ err: err.message }, 'radio: mqtt not attached'); }
+      // DNS-Filter/Zeitzone mit der letzten Einstellung starten, bevor der erste
+      // Config-Pull läuft (der Gateway-Host kann selbst auf den Filter zeigen).
+      try { await featureMgr.restoreBoot(); } catch (err) { logger.warn({ err: err.message }, 'features: boot restore failed'); }
+
+      // Notleitung (docs/uplink-failover.md): Ersatz-Internet über einen LTE-/5G-Router im Heimnetz.
+      // Standardmäßig aus; der Selbsttest läuft trotzdem, damit das Portal zeigen kann, ob es hier geht.
+      const { UplinkManager } = require('../uplink/uplink');
+      const { excludeAddresses } = require('../discovery/lanInterfaces');
+      // ohne Shell, mit Fehlertext (die Selbsttests unterscheiden daran die Gründe)
+      const netIo = { exec: (bin, args) => new Promise((r) => execFile(bin, args, { timeout: 6000 }, (e, so, se) => r({ ok: !e, stdout: so || '', stderr: se || (e ? e.message : ''), code: e ? (e.code ?? 1) : 0 }))) };
+      uplinkMgr = new UplinkManager({
+        config,
+        io: netIo,
+        reporter: require('../features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
+        stateDir: config.stateDir,
+        lan: () => {
+          const gwIp = defaultGatewayIp();
+          const s = lanSubnets(gwIp).find((x) => x.primary);
+          return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp) } : null;
+        },
+        homeRouter: defaultGatewayIp,
+        resolve: (host) => require('node:dns').promises.resolve4(host),
+        excludeAddresses,
+      });
+      uplinkMgr.runSelfTest().catch((err) => logger.warn({ err: err.message }, 'uplink: self-test failed'));
+
+      // Selbsttest „Was dieses Gateway kann“ (docs/platform-check.md): baut auf dem der Notleitung auf
+      // und prüft die Bausteine der späteren Heimnetz-Schritte (routing, vip, dhcp, wer vergibt heute
+      // Adressen). Ändert nichts dauerhaft; „Erneut prüfen“ kommt als features.platform_check.
+      // DHCP-Rolle (docs/dhcp.md, Schritt 3 „DHCP einfach“): standardmäßig aus; Kea läuft im eigenen Dienst
+      // dhcp (Volume /gc-dhcp) und startet nur, wenn der Server diesem Gateway die Rolle gibt.
+      const { DhcpManager } = require('../dhcp/manager');
+      const platformSys = require('../platform/sys');
+      const { runtimeKind } = require('../health/telemetry');
+      const gwRuntime = runtimeKind();
+      const lanOf = () => {
+        const gwIp = defaultGatewayIp();
+        const s = lanSubnets(gwIp).find((x) => x.primary);
+        return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
+      };
+      dhcpMgr = new DhcpManager({
+        reporter: require('../features/reporter').makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }),
+        stateDir: config.stateDir,
+        lan: lanOf,
+        homeRouter: defaultGatewayIp,
+        macOf: (iface) => platformSys.macOf(iface),
+        addressCheck: () => require('../platform/address').addressMode({ exec: (b, a) => netIo.exec(b, a), sys: platformSys, lan: lanOf(), runtime: gwRuntime }),
+      });
+      dhcpMgr.start();
+
+      const { PlatformCheck } = require('../platform/selftest');
+      platformCheck = new PlatformCheck({
+        io: netIo,
+        uplink: uplinkMgr,
+        lan: () => {
+          const gwIp = defaultGatewayIp();
+          const s = lanSubnets(gwIp).find((x) => x.primary);
+          return s ? { iface: s.iface, lanIp: _primaryLanIp(gwIp), cidr: s.cidr } : null;
+        },
+        homeRouter: defaultGatewayIp,
+        stateDir: config.stateDir,
+        oui: (() => { const o = require('../netwatch/oui').makeOuiLookup(); return (mac) => (mac ? o.lookup(mac) : null); })(),
+        // DHCP-Rolle: läuft der eigene Kea, ist Port 67 von uns belegt; „feste Adresse“ geht an die Rolle
+        ownDhcp: () => dhcpMgr.ownKea(),
+        runtime: gwRuntime,
+        onAddress: (r) => dhcpMgr.setAddress(r),
+        // Ausfallschutz (Schritt 4): Rolle und Herzschlag der DHCP-Rolle; Uhrzeit notfalls gegen eine Zeitquelle
+        haInfo: () => dhcpMgr.haInfo(),
+        clockProbe: () => require('../setup/checks').probeHttps('1.1.1.1'),
+      });
+      platformCheck.start();
+
+      // Haus-Failover (docs/house-failover.md, Schritt 5): ausgewählte Geräte bekommen eine schwebende Router-Adresse
+      // (keepalived/VRRP), die normal über den Heimrouter und bei aktiver Notleitung über den Ersatzrouter weiterleitet.
+      // Standardmäßig aus; nur mit bestandenem Selbsttest routing + vip. Ereignisse gehen mit dem Bericht der Notleitung.
+      const { HouseManager } = require('../house/house');
+      houseMgr = new HouseManager({
+        io: netIo,
+        lan: lanOf,
+        uplink: () => uplinkMgr.houseView(),
+        platform: () => platformCheck.platformCheck(),
+        emit: (e) => uplinkMgr.pushEvent(e),
+        excludeAddresses: (list) => excludeAddresses(list, 'house'),
+        stateDir: config.stateDir,
+      });
+
+      // Zertifikat der VPN-Namen (docs/vpn-cert.md): nur, wenn der Server es diesem
+      // Gateway weitergibt (`features.vpn_cert`); Abruf über den Tunnel.
+      // MQTT-TLS mit dem Gerätezertifikat (docs/vpn-cert.md „MQTT mit dem Gerätezertifikat“): nur der
+      // Broker, dessen Dateien dieser Container schreibt (neue Compose-Datei); Standard aus (features.mqtt_tls.vpn_cert)
+      brokerMqtt = edgeLink.bridge && edgeLink.bridge.mqtt && typeof edgeLink.bridge.mqtt.attachVpnCert === 'function' ? edgeLink.bridge.mqtt : null;
+      vpnCert = new VpnCertManager({
+        dir: path.join(config.stateDir, 'vpn-cert'),
+        apiToken: config.apiToken,
+        tunnelIp: config.tunnelIp,
+        serverIp: HUB_TUNNEL_IP,
+        logger,
+        // neues/entferntes Zertifikat → Statusseite im VPN und MQTT-TLS neu ausrichten
+        onChange: () => {
+          if (vpnStatus) vpnStatus.refresh();
+          try { if (brokerMqtt) brokerMqtt.refresh(); } catch (err) { logger.warn({ err: err.message }, 'edge: MQTT TLS not refreshed'); }
+        },
+      });
+      try {
+        if (brokerMqtt) brokerMqtt.attachVpnCert({ vpnCert, tunnelIp: config.tunnelIp, portTaken: (port) => tcpMgr.listListenerPorts().includes(port) });
+      } catch (err) { logger.warn({ err: err.message }, 'edge: device certificate not attached to MQTT'); }
+      // Statusseite zusätzlich per HTTPS aus dem VPN (docs/setup-page.md): nur mit
+      // Statusseite (nicht mit GC_SETUP_PAGE=off), Standard aus (features.setup_page.vpn_https)
+      vpnStatus = typeof hooks.snapshotForVpn === 'function' ? createVpnStatusServer({
+        snapshot: () => hooks.snapshotForVpn(),
+        vpnCert,
+        tunnelIp: config.tunnelIp,
+        wgAddress: config.wg && config.wg.address,
+        wgAllowedIps: config.wg && config.wg.allowedIps,
+        port: vpnStatusPort(),
+        logger,
+      }) : null;
+      try { hooks.attachVpnCert?.(() => vpnCert.status()); } catch (err) { logger.warn({ err: err.message }, 'setup page: vpn cert status not attached'); }
     },
-    homeRouter: defaultGatewayIp,
-    stateDir: config.stateDir,
-    oui: (() => { const o = require('./netwatch/oui').makeOuiLookup(); return (mac) => (mac ? o.lookup(mac) : null); })(),
-    // DHCP-Rolle: läuft der eigene Kea, ist Port 67 von uns belegt; „feste Adresse“ geht an die Rolle
-    ownDhcp: () => dhcpMgr.ownKea(),
-    runtime: gwRuntime,
-    onAddress: (r) => dhcpMgr.setAddress(r),
-    // Ausfallschutz (Schritt 4): Rolle und Herzschlag der DHCP-Rolle; Uhrzeit notfalls gegen eine Zeitquelle
-    haInfo: () => dhcpMgr.haInfo(),
-    clockProbe: () => require('./setup/checks').probeHttps('1.1.1.1'),
-  });
-  platformCheck.start();
 
-  // Haus-Failover (docs/house-failover.md, Schritt 5): ausgewählte Geräte bekommen eine schwebende Router-Adresse
-  // (keepalived/VRRP), die normal über den Heimrouter und bei aktiver Notleitung über den Ersatzrouter weiterleitet.
-  // Standardmäßig aus; nur mit bestandenem Selbsttest routing + vip. Ereignisse gehen mit dem Bericht der Notleitung.
-  const { HouseManager } = require('./house/house');
-  const houseMgr = new HouseManager({
-    io: netIo,
-    lan: lanOf,
-    uplink: () => uplinkMgr.houseView(),
-    platform: () => platformCheck.platformCheck(),
-    emit: (e) => uplinkMgr.pushEvent(e),
-    excludeAddresses: (list) => excludeAddresses(list, 'house'),
-    stateDir: config.stateDir,
-  });
-
-  // Zertifikat der VPN-Namen (docs/vpn-cert.md): nur, wenn der Server es diesem
-  // Gateway weitergibt (`features.vpn_cert`); Abruf über den Tunnel.
-  let vpnStatus = null; // Statusseite im VPN (unten)
-  // MQTT-TLS mit dem Gerätezertifikat (docs/vpn-cert.md „MQTT mit dem Gerätezertifikat“): nur der
-  // Broker, dessen Dateien dieser Container schreibt (neue Compose-Datei); Standard aus (features.mqtt_tls.vpn_cert)
-  const brokerMqtt = edgeLink.bridge && edgeLink.bridge.mqtt && typeof edgeLink.bridge.mqtt.attachVpnCert === 'function' ? edgeLink.bridge.mqtt : null;
-  const vpnCert = new VpnCertManager({
-    dir: path.join(config.stateDir, 'vpn-cert'),
-    apiToken: config.apiToken,
-    tunnelIp: config.tunnelIp,
-    serverIp: HUB_TUNNEL_IP,
-    logger,
-    // neues/entferntes Zertifikat → Statusseite im VPN und MQTT-TLS neu ausrichten
-    onChange: () => {
-      if (vpnStatus) vpnStatus.refresh();
-      try { if (brokerMqtt) brokerMqtt.refresh(); } catch (err) { logger.warn({ err: err.message }, 'edge: MQTT TLS not refreshed'); }
+    // 3. On config change → apply (Heimnetz-Teil vor den Routen)
+    onConfig: async (cfg) => {
+      try { featureMgr.apply(cfg.features); } catch (err) { logger.warn({ err: err.message }, 'features: apply failed'); }
+      // Notleitung: fehlt features.uplink (älterer Server, aus), bleibt das Netz unberührt
+      try { uplinkMgr.apply(cfg.features && cfg.features.uplink); } catch (err) { logger.warn({ err: err.message }, 'uplink: apply failed'); }
+      // „Erneut prüfen“ (neue Kennung in features.platform_check.run)
+      try { platformCheck.apply(cfg.features && cfg.features.platform_check); } catch (err) { logger.warn({ err: err.message }, 'platform check: apply failed'); }
+      // DHCP-Rolle: fehlt features.dhcp (älterer Server, Rolle aus), bleibt Kea aus
+      try { dhcpMgr.apply(cfg.features && cfg.features.dhcp); } catch (err) { logger.warn({ err: err.message }, 'dhcp: apply failed'); }
+      // Haus-Failover: fehlt features.house (älterer Server, aus), bleibt das Netz unberührt
+      try { houseMgr.apply(cfg.features && cfg.features.house); } catch (err) { logger.warn({ err: err.message }, 'house: apply failed'); }
+      try {
+        const f = cfg.features || {};
+        vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
+      } catch (err) { logger.warn({ err: err.message }, 'vpn cert: apply failed'); }
+      try { if (vpnStatus) vpnStatus.apply(cfg.features && cfg.features.setup_page); } catch (err) { logger.warn({ err: err.message }, 'status page over the VPN: apply failed'); }
+      try { if (brokerMqtt) brokerMqtt.applyVpnCert(cfg.features && cfg.features.mqtt_tls); } catch (err) { logger.warn({ err: err.message }, 'edge: MQTT TLS with the device certificate: apply failed'); }
+      try { hooks.onConfig?.(cfg); } catch (err) { logger.warn({ err: err.message }, 'setup page: config not applied'); }
     },
-  });
-  try {
-    if (brokerMqtt) brokerMqtt.attachVpnCert({ vpnCert, tunnelIp: config.tunnelIp, portTaken: (port) => tcpMgr.listListenerPorts().includes(port) });
-  } catch (err) { logger.warn({ err: err.message }, 'edge: device certificate not attached to MQTT'); }
-  // Statusseite zusätzlich per HTTPS aus dem VPN (docs/setup-page.md): nur mit
-  // Statusseite (nicht mit GC_SETUP_PAGE=off), Standard aus (features.setup_page.vpn_https)
-  vpnStatus = typeof hooks.snapshotForVpn === 'function' ? createVpnStatusServer({
-    snapshot: () => hooks.snapshotForVpn(),
-    vpnCert,
-    tunnelIp: config.tunnelIp,
-    wgAddress: config.wg && config.wg.address,
-    wgAllowedIps: config.wg && config.wg.allowedIps,
-    port: vpnStatusPort(),
-    logger,
-  }) : null;
-  try { hooks.attachVpnCert?.(() => vpnCert.status()); } catch (err) { logger.warn({ err: err.message }, 'setup page: vpn cert status not attached'); }
+    afterRoutes: async (cfg) => {
+      await egressMgr.setRoutes(cfg.egress_routes || []);
+      await nearMgr.apply(cfg.egress_routes || []);
+    },
 
-  // 3. On config change → apply
-  store.on('change', async ({ cfg, hash }) => {
-    logger.info({ hash, httpRoutes: cfg.routes.length, l4Routes: cfg.l4_routes.length, udpRoutes: store.udpRoutes.length }, 'Applying new config');
-    try { featureMgr.apply(cfg.features); } catch (err) { logger.warn({ err: err.message }, 'features: apply failed'); }
-    // Notleitung: fehlt features.uplink (älterer Server, aus), bleibt das Netz unberührt
-    try { uplinkMgr.apply(cfg.features && cfg.features.uplink); } catch (err) { logger.warn({ err: err.message }, 'uplink: apply failed'); }
-    // „Erneut prüfen“ (neue Kennung in features.platform_check.run)
-    try { platformCheck.apply(cfg.features && cfg.features.platform_check); } catch (err) { logger.warn({ err: err.message }, 'platform check: apply failed'); }
-    // DHCP-Rolle: fehlt features.dhcp (älterer Server, Rolle aus), bleibt Kea aus
-    try { dhcpMgr.apply(cfg.features && cfg.features.dhcp); } catch (err) { logger.warn({ err: err.message }, 'dhcp: apply failed'); }
-    // Haus-Failover: fehlt features.house (älterer Server, aus), bleibt das Netz unberührt
-    try { houseMgr.apply(cfg.features && cfg.features.house); } catch (err) { logger.warn({ err: err.message }, 'house: apply failed'); }
-    try {
-      const f = cfg.features || {};
-      vpnCert.apply(f.vpn_cert, { serverIp: f.internal_dns && f.internal_dns.server });
-    } catch (err) { logger.warn({ err: err.message }, 'vpn cert: apply failed'); }
-    try { if (vpnStatus) vpnStatus.apply(cfg.features && cfg.features.setup_page); } catch (err) { logger.warn({ err: err.message }, 'status page over the VPN: apply failed'); }
-    try { if (brokerMqtt) brokerMqtt.applyVpnCert(cfg.features && cfg.features.mqtt_tls); } catch (err) { logger.warn({ err: err.message }, 'edge: MQTT TLS with the device certificate: apply failed'); }
-    try { hooks.onConfig?.(cfg); } catch (err) { logger.warn({ err: err.message }, 'setup page: config not applied'); }
-    router.setRoutes(cfg.routes);
-    await tcpMgr.setRoutes(cfg.l4_routes);
-    await udpMgr.setRoutes(store.udpRoutes);
-    await egressMgr.setRoutes(cfg.egress_routes || []);
-    await nearMgr.apply(cfg.egress_routes || []);
-  });
-
-  // „Schlüssel erneuern“ (docs/key-rotation.md): Signal aus Config-Check/-Pull,
-  // Heartbeat-Antwort und config-changed-Push → neue gateway.env holen, neu starten.
-  const rekey = createRekeyManager({
-    envPath,
-    getConfig: () => config,
-    logger,
-    onRestart: typeof opts.onRestart === 'function' ? opts.onRestart : () => process.exit(1),
-  });
-
-  // 4. Declare Poller (initial fetch runs LATER, after servers listen)
-  const poller = new Poller({
-    intervalMs: config.pollIntervalS * 1000,
-    debounceMs: 500,
-    fetcher: createConfigFetcher({
-      store,
-      getConfig: () => config,
-      checkHash,
-      fetchConfig,
-      // Mit `features` rechnet der Server den Hash wie configHash() (Vertrag Phase 3a).
-      computeHash: (cfgBody) => configHash(cfgBody, libComputeHash),
-      onRekey: (source) => rekey.signal(source),
-    }),
-  });
-
-  // 5. HTTP Proxy (listen BEFORE first poll — so config-change events during
-  //    initial poll don't hit a non-listening proxy)
-  const httpProxyServer = createHttpProxy({
-    router,
     onUpstreamUnreachable: ({ domain, target }) => {
       if (target.wolMac) {
         logger.info({ domain, mac: target.wolMac }, 'Triggering WoL for unreachable upstream');
         sendMagicPacket(target.wolMac).catch(() => {});
       }
     },
-  });
-  await new Promise(r => httpProxyServer.listen(config.proxyPort, config.tunnelIp, r));
-  logger.info({ bind: `${config.tunnelIp}:${config.proxyPort}` }, 'HTTP proxy listening');
 
-  // Shared self-check runner — used by /api/status AND the heartbeat ticker.
-  // Centralised so the route-list, DNS resolver and reachability probe are
-  // wired up once instead of duplicated at each call-site.
-  const runHealthCheck = createSelfCheckRunner({ config, store, tcpMgr, udpMgr, wireguard });
-
-  // 6. Management API
-  const apiApp = createApiServer({
-    bindIp: config.tunnelIp,
-    port: config.apiPort,
-    expectedToken: config.gatewayToken,
-    routerFactories: {
-      '/api': () => {
-        const mergeRouter = require('express').Router();
-        mergeRouter.use(createConfigChangedRouter({ poller }));
-        mergeRouter.use(createWolRouter({
-          configStore: store,
-          sendMagicPacket,
-          waitForReachable,
-        }));
-        mergeRouter.use(createStatusRouter({
-          getSelfCheckResult: runHealthCheck,
-        }));
-        mergeRouter.use(createProbeRouter({
-          lanProbeFn: async () => {
-            if (!config.lanProbeTarget) return { skipped: true };
-            const [host, port = 80] = config.lanProbeTarget.split(':');
-            return tcpProbe(host, parseInt(port, 10));
-          },
-          tcpProbe: async (h, p) => (await tcpProbe(h, p)).reachable,
-          isHostAllowed: makeHostGuard(defaultGatewayIp()),
-        }));
-        mergeRouter.use(createSelfUpdateRouter({ stateDir: config.stateDir }));
-        mergeRouter.use(createLanScanRouter({ scanMgr, defaultGatewayIp }));
-        mergeRouter.use(createFeaturesRouter({ featureMgr }));
-        mergeRouter.use(createCamerasRouter({ featureMgr }));
-        mergeRouter.use(createTranscodeRouter({ featureMgr }));
-        mergeRouter.use(createStatusPageRouter({ getVpnStatus: () => vpnStatus }));
-        return mergeRouter;
-      },
+    apiRoutesEarly: (mergeRouter, { store }) => {
+      mergeRouter.use(createWolRouter({
+        configStore: store,
+        sendMagicPacket,
+        waitForReachable,
+      }));
     },
-  });
-  const apiServer = apiApp.listen(config.apiPort, config.tunnelIp, () => {
-    logger.info({ bind: `${config.tunnelIp}:${config.apiPort}` }, 'Management API listening');
-  });
-
-  // 7. Initial config-poll NOW (servers are listening). Tolerate first-poll
-  //    failures: gateway can start with empty route-table and fill it on next
-  //    successful poll (exponential backoff handled by Poller).
-  try {
-    await poller._runOnce();
-    logger.info('Initial config poll successful');
-  } catch (err) {
-    logger.warn({ err: err.message }, 'Initial config poll failed — gateway starting with empty route table; Poller will retry with backoff');
-  }
-  poller.start();
-
-  // mDNS name of this host ("pi-keller.local") — reported only once it really
-  // answers in the LAN (health/mdnsName.js); asked again every few minutes.
-  const mdnsName = new MdnsNameProbe({ getInterface: () => _primaryLanIp(defaultGatewayIp()), logger });
-
-  // 8. Heartbeat LAST — so if an earlier step throws, the ticker is never
-  //    started and shutdown handler needn't defend against undefined ctx.hb.
-  const hb = startHeartbeatTicker({
-    serverUrl: config.serverUrl,
-    apiToken: config.apiToken,
-    intervalMs: config.heartbeatIntervalS * 1000,
-    onResult: (r) => {
-      try { hooks.onHeartbeat?.(r); } catch (err) { logger.warn({ err: err.message }, 'setup page: heartbeat result not applied'); }
-      if (r && r.ok && r.rekey) rekey.signal('heartbeat');
+    apiRoutes: (mergeRouter) => {
+      mergeRouter.use(createLanScanRouter({ scanMgr, defaultGatewayIp }));
+      mergeRouter.use(createFeaturesRouter({ featureMgr }));
+      mergeRouter.use(createCamerasRouter({ featureMgr }));
+      mergeRouter.use(createTranscodeRouter({ featureMgr }));
+      mergeRouter.use(createStatusPageRouter({ getVpnStatus: () => vpnStatus }));
     },
-    getHealth: async () => {
-      // reconcile=true: the heartbeat tick doubles as the self-heal driver —
-      // a detected L4 listener deficit (bind failed, config hash unchanged →
-      // 'change' never re-fires) triggers a re-apply of the route table.
-      const health = await runHealthCheck({ reconcile: true });
+
+    afterPoll: async () => {
+      // mDNS name of this host ("pi-keller.local") — reported only once it really
+      // answers in the LAN (health/mdnsName.js); asked again every few minutes.
+      mdnsName = new MdnsNameProbe({ getInterface: () => _primaryLanIp(defaultGatewayIp()), logger });
+    },
+
+    extendHealth: async (health, { store, rekey }) => {
       // Egress self-heal: re-apply egress routes each reconcile tick so a
       // transiently-failed bind (IP not yet present, port briefly taken) is
       // retried — parity with the L4 reconcile that runHealthCheck performs.
@@ -477,12 +377,25 @@ async function bootstrap(opts = {}) {
       } catch (_e) { /* best-effort */ }
       // Schlüssel erneuern: config_writable (echte Schreibprobe) und Fähigkeit „rekey“
       try { rekey.telemetry(health.telemetry); } catch (_e) { /* best-effort */ }
-      health.config_hash = store.currentHash || null;
-      return health;
+    },
+  };
+
+  const ctx = await startCore({
+    config,
+    envPath,
+    onRestart: opts.onRestart,
+    hooks,
+    libComputeHash,
+    ext,
+    transport: {
+      bindIp: config.tunnelIp,
+      wireguard,
+      hostGuard: null,
+      probeHostAllowed: makeHostGuard(defaultGatewayIp()),
     },
   });
 
-  return { config, poller, httpProxyServer, apiServer, tcpMgr, udpMgr, egressMgr, nearMgr, hb, edgeLink, featureMgr, vpnCert, vpnStatus, rekey, uplinkMgr, platformCheck, dhcpMgr, houseMgr };
+  return { ...ctx, egressMgr, nearMgr, edgeLink, featureMgr, vpnCert, vpnStatus, uplinkMgr, platformCheck, dhcpMgr, houseMgr };
 }
 
 module.exports = { bootstrap };

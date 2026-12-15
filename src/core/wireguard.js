@@ -112,6 +112,8 @@ function runCommand(cmd, args, opts = {}) {
 async function writeConfAndBringUp(config) {
   const confPath = path.join(CONFIG_DIR, `${WG_INTERFACE}.conf`);
   const ini = buildWgConfFile(config);
+  // Container-Profil: GC_WG_CONFIG_DIR liegt im tmpfs /run und fehlt beim Start
+  await fs.mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 });
   await fs.writeFile(confPath, ini, { mode: 0o600 });
   logger.info({ interface: WG_INTERFACE, path: confPath }, 'Wrote WireGuard config, bringing up');
   await runCommand('wg-quick', ['up', confPath]);

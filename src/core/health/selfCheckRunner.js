@@ -11,7 +11,12 @@ const logger = require('../logger');
  * so the boilerplate around routes, dnsResolveFn and reachabilityFn stays
  * in one place — the call-sites just `await runHealthCheck()`.
  */
-function createSelfCheckRunner({ config, store, tcpMgr, udpMgr = null, wireguard }) {
+/**
+ * `bindIp`: Adresse der Listener (Standard: Tunnel-IP). `l4ViaSni`: Modus direct
+ * des Container-Profils – L4-Routen laufen über den TLS-Listener (SNI), es gibt
+ * keine eigenen Listener, also auch keine fehlenden.
+ */
+function createSelfCheckRunner({ config, store, tcpMgr, udpMgr = null, wireguard, bindIp = config.tunnelIp, l4ViaSni = false }) {
   const serverHostname = new URL(config.serverUrl).hostname;
 
   const buildRoutes = () => [
@@ -30,7 +35,7 @@ function createSelfCheckRunner({ config, store, tcpMgr, udpMgr = null, wireguard
     proxyPort: config.proxyPort,
     apiPort: config.apiPort,
     tcpPorts: tcpMgr.listListenerPorts(),
-    l4RouteCount: store.l4Routes.length,
+    l4RouteCount: l4ViaSni ? 0 : store.l4Routes.length,
     l4Issues: typeof tcpMgr.listListenerIssues === 'function' ? tcpMgr.listListenerIssues() : [],
     l4Direct: typeof tcpMgr.listDirectRoutes === 'function' ? tcpMgr.listDirectRoutes() : [],
     // UDP-Routen (docs/udp.md): zählen bei den Listenern der TCP/UDP-Routen mit;
@@ -40,7 +45,7 @@ function createSelfCheckRunner({ config, store, tcpMgr, udpMgr = null, wireguard
     udpIssues: udpMgr ? udpMgr.listListenerIssues() : [],
     udpDirect: udpMgr ? udpMgr.listDirectRoutes() : [],
     udpStatus: udpMgr ? udpMgr.getStatus() : [],
-    bindIp: config.tunnelIp,
+    bindIp,
     wgStatus: () => wireguard.getStatus(),
     dnsResolveFn: () => dns.resolve4(serverHostname),
     reachabilityFn: async (h, p) => {
@@ -65,7 +70,7 @@ function createSelfCheckRunner({ config, store, tcpMgr, udpMgr = null, wireguard
     // listeners untouched, missing ones rebound), so re-applying is safe.
     // A route served directly by its target service on this host is not
     // missing (selfCheck.js) — it triggers no re-apply.
-    if (reconcile && result.l4_listeners_missing > 0) {
+    if (reconcile && !l4ViaSni && result.l4_listeners_missing > 0) {
       logger.warn(
         { missing: result.l4_listeners_missing, configured: result.l4_routes_configured, issues: result.l4_listener_issues },
         'L4 listener deficit detected — re-applying route table to retry missing binds',

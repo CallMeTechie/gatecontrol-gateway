@@ -54,8 +54,11 @@ const sameRoute = (a, b) => a.listen_port === b.listen_port
   && a.target_lan_host === b.target_lan_host && a.target_lan_port === b.target_lan_port;
 
 class TcpProxyManager {
-  constructor({ bindIp, localAddrs = localAddresses, probe = probeTcp }) {
+  constructor({ bindIp, localAddrs = localAddresses, probe = probeTcp, hostGuard = null }) {
     this.bindIp = bindIp;
+    // Container-Profil (docs/feature-con10er-integration.md, 5.2): Ziel vor jeder
+    // Verbindung prüfen und genau die geprüfte Adresse anwählen
+    this._hostGuard = hostGuard;
     this._localAddrs = localAddrs;
     this._probe = probe;
     this._listeners = new Map(); // id → { server, port, target }
@@ -206,6 +209,10 @@ class TcpProxyManager {
   }
 
   _handleConnection(clientSocket, route) {
+    if (this._hostGuard) {
+      pipeGuarded(clientSocket, route.target_lan_host, route.target_lan_port, this._hostGuard, { routeId: route.id });
+      return;
+    }
     const upstream = net.connect(route.target_lan_port, route.target_lan_host);
     clientSocket.pipe(upstream);
     upstream.pipe(clientSocket);
@@ -228,4 +235,42 @@ class TcpProxyManager {
   }
 }
 
-module.exports = { TcpProxyManager, DUAL_BIND_OVERLAP_MS, isSelfTarget, bindReason };
+/**
+ * Verbindung zum Ziel über den Host-Guard: erst prüfen, dann genau die geprüfte
+ * Adresse anwählen und beide Seiten verbinden. Abgelehnt → Client schließen,
+ * Log `target_outside_attached_networks`. Auch für die L4-Routen per SNI
+ * (Modus direct, src/core/transport/direct.js).
+ */
+function pipeGuarded(clientSocket, host, port, hostGuard, ctx = {}) {
+  clientSocket.pause();
+  let closed = false;
+  const onEarlyClose = () => { closed = true; };
+  clientSocket.once('close', onEarlyClose);
+  clientSocket.on('error', () => { closed = true; });
+  hostGuard.check(host).then((r) => {
+    clientSocket.off('close', onEarlyClose);
+    if (closed) return;
+    if (!r.ok) {
+      logger.warn({ ...ctx, target: `${host}:${port}`, address: r.address, reason: r.reason }, 'target_outside_attached_networks — connection refused');
+      clientSocket.destroy();
+      return;
+    }
+    const upstream = net.connect(port, r.address);
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+    clientSocket.resume();
+    const onCloseOrError = () => {
+      try { upstream.destroy(); } catch (_e) { /* already destroyed */ }
+      try { clientSocket.destroy(); } catch (_e) { /* already destroyed */ }
+    };
+    upstream.on('error', onCloseOrError);
+    clientSocket.on('error', onCloseOrError);
+    clientSocket.on('close', onCloseOrError);
+    upstream.on('close', onCloseOrError);
+  }, (err) => {
+    logger.warn({ ...ctx, err: err.message }, 'Host guard failed — connection refused');
+    clientSocket.destroy();
+  });
+}
+
+module.exports = { TcpProxyManager, DUAL_BIND_OVERLAP_MS, isSelfTarget, bindReason, pipeGuarded };

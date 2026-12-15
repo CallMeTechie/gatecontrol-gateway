@@ -3,6 +3,15 @@
 const fs = require('node:fs');
 const { z } = require('zod');
 
+// Profile (docs/feature-con10er-integration.md, Abschnitt 7): home = Home-Gateway
+// mit allen Heimnetz-Modulen (Standard), container = nur der Kern (CON10ER).
+const PROFILES = Object.freeze(['home', 'container']);
+// Wie GateControl das Gateway erreicht (Abschnitt 6): tunnel = WireGuard,
+// direct = mTLS auf GC_DIRECT_PORT, local = Klartext im Netz con10er-gc.
+const TRANSPORTS = Object.freeze(['tunnel', 'direct', 'local']);
+const DEFAULT_DIRECT_PORT = 8443;
+const DEFAULT_LOCAL_NETWORK = 'con10er-gc';
+
 const ConfigSchema = z.object({
   GC_SERVER_URL: z.string().url(),
   GC_API_TOKEN: z.string().regex(/^gc_gw_[a-f0-9]{64}$/, 'GC_API_TOKEN must be gc_gw_<64-hex>'),
@@ -28,6 +37,33 @@ const ConfigSchema = z.object({
   WG_ALLOWED_IPS: z.string().default('10.8.0.0/24'),
 });
 
+// Container-Profil: die Felder des Modus. Bei tunnel gilt zusätzlich das volle
+// Schema oben (Tunnel-IP und WireGuard-Schlüssel); direct und local kommen ohne
+// WireGuard-Werte (Abschnitt 4.3, Kopplung).
+const NETWORK_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const ContainerSchema = z.object({
+  GC_TRANSPORT: z.enum(TRANSPORTS).default('tunnel'),
+  GC_DIRECT_PORT: z.coerce.number().int().min(1024).max(65535).default(DEFAULT_DIRECT_PORT),
+  GC_LOCAL_NETWORK: z.string().regex(NETWORK_NAME_RE, 'GC_LOCAL_NETWORK must be a Docker network name').default(DEFAULT_LOCAL_NETWORK),
+  GC_LOCAL_ADDRESS: z.string().regex(/^\d+\.\d+\.\d+\.\d+$/, 'GC_LOCAL_ADDRESS must be IPv4').optional(),
+});
+const ServerSchema = ConfigSchema.pick({
+  GC_SERVER_URL: true, GC_API_TOKEN: true, GC_GATEWAY_TOKEN: true, GC_PROXY_PORT: true, GC_API_PORT: true,
+  GC_HEARTBEAT_INTERVAL_S: true, GC_POLL_INTERVAL_S: true, GC_LAN_PROBE_TARGET: true,
+  GC_DISCOVERY_MAX_PREFIX: true, GC_DISCOVERY_TIMEOUT_MS: true, GC_DISCOVERY_CONCURRENCY: true,
+});
+
+/**
+ * Profil wählen: GC_PROFILE aus der Umgebung des Prozesses (das Container-Image
+ * setzt es), sonst aus der gateway.env, sonst home. Ein unbekannter Wert ist ein
+ * Fehler – lieber nicht starten als mit dem falschen Profil.
+ */
+function resolveProfile(env = process.env, fileKv = {}) {
+  const raw = String(env.GC_PROFILE || fileKv.GC_PROFILE || 'home').trim().toLowerCase();
+  if (!PROFILES.includes(raw)) throw new Error(`GC_PROFILE must be one of ${PROFILES.join('|')} (got ${JSON.stringify(raw)})`);
+  return raw;
+}
+
 function parseEnvFile(contents) {
   const out = {};
   for (const line of contents.split('\n')) {
@@ -44,20 +80,50 @@ function loadConfig(path) {
   return parseConfig(fs.readFileSync(path, 'utf8'));
 }
 
-/** Inhalt einer gateway.env prüfen und in die Konfiguration übersetzen (wirft bei ungültigem Inhalt). */
-function parseConfig(raw) {
+/**
+ * Inhalt einer gateway.env prüfen und in die Konfiguration übersetzen (wirft bei ungültigem Inhalt).
+ * `opts.env`: Umgebung für GC_PROFILE/GC_TRANSPORT (Standard process.env; Tests).
+ */
+function parseConfig(raw, opts = {}) {
+  const env = opts.env || process.env;
   const kv = parseEnvFile(raw);
-  const parsed = ConfigSchema.parse(kv);
+  const profile = resolveProfile(env, kv);
+  if (profile === 'container') return parseContainerConfig(kv, env);
+  return { ...parseTunnelConfig(kv), profile, transport: 'tunnel' };
+}
 
-  if (!isTunnelIpValid(parsed.GC_TUNNEL_IP)) {
-    throw new Error(`GC_TUNNEL_IP cannot be 0.0.0.0 (binding to all interfaces is forbidden)`);
+function parseContainerConfig(kv, env) {
+  // Werte der gateway.env gelten vor denen des Prozesses (CON10ER schreibt sie beim Koppeln)
+  const pick = (k) => (kv[k] !== undefined ? kv[k] : env[k]);
+  const c = ContainerSchema.parse({
+    GC_TRANSPORT: pick('GC_TRANSPORT'),
+    GC_DIRECT_PORT: pick('GC_DIRECT_PORT'),
+    GC_LOCAL_NETWORK: pick('GC_LOCAL_NETWORK'),
+    GC_LOCAL_ADDRESS: pick('GC_LOCAL_ADDRESS'),
+  });
+  const extra = {
+    profile: 'container',
+    transport: c.GC_TRANSPORT,
+    directPort: c.GC_DIRECT_PORT,
+    localNetwork: c.GC_LOCAL_NETWORK,
+    localAddress: c.GC_LOCAL_ADDRESS || null,
+  };
+  if (c.GC_TRANSPORT === 'tunnel') {
+    const t = parseTunnelConfig(kv);
+    // Kein DNS aus WireGuard: im Container löst Docker (127.0.0.11) die Ziele auf,
+    // wg-quick würde resolv.conf überschreiben (und braucht dafür Schreibrechte)
+    t.wg.dns = null;
+    return { ...t, ...extra };
   }
+  const parsed = ServerSchema.parse(kv);
+  return { ...baseFields(parsed), tunnelIp: null, wg: null, ...extra };
+}
 
+function baseFields(parsed) {
   return {
     serverUrl: parsed.GC_SERVER_URL,
     apiToken: parsed.GC_API_TOKEN,
     gatewayToken: parsed.GC_GATEWAY_TOKEN,
-    tunnelIp: parsed.GC_TUNNEL_IP,
     proxyPort: parsed.GC_PROXY_PORT,
     apiPort: parsed.GC_API_PORT,
     heartbeatIntervalS: parsed.GC_HEARTBEAT_INTERVAL_S,
@@ -67,6 +133,19 @@ function parseConfig(raw) {
     discoveryTimeoutMs: parsed.GC_DISCOVERY_TIMEOUT_MS,
     discoveryConcurrency: parsed.GC_DISCOVERY_CONCURRENCY,
     stateDir: process.env.GATEWAY_STATE_DIR || '/state',
+  };
+}
+
+function parseTunnelConfig(kv) {
+  const parsed = ConfigSchema.parse(kv);
+
+  if (!isTunnelIpValid(parsed.GC_TUNNEL_IP)) {
+    throw new Error(`GC_TUNNEL_IP cannot be 0.0.0.0 (binding to all interfaces is forbidden)`);
+  }
+
+  return {
+    ...baseFields(parsed),
+    tunnelIp: parsed.GC_TUNNEL_IP,
     wg: {
       privateKey: parsed.WG_PRIVATE_KEY,
       publicKey: parsed.WG_PUBLIC_KEY,
@@ -95,4 +174,7 @@ function isTunnelIpValid(ip) {
   return ip !== '0.0.0.0' && /^\d+\.\d+\.\d+\.\d+$/.test(ip);
 }
 
-module.exports = { loadConfig, parseConfig, parseEnvFile, isRfc1918, isTunnelIpValid };
+module.exports = {
+  loadConfig, parseConfig, parseEnvFile, isRfc1918, isTunnelIpValid, resolveProfile,
+  PROFILES, TRANSPORTS, DEFAULT_DIRECT_PORT, DEFAULT_LOCAL_NETWORK,
+};

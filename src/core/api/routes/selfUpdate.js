@@ -13,9 +13,18 @@ const COOLDOWN_MS = 60_000;
 let _lastRequestAt = 0;
 function lastRequestAt() { return _lastRequestAt; }
 
-function createSelfUpdateRouter({ stateDir }) {
+/**
+ * `managed`: Container-Profil (docs/feature-con10er-integration.md, E8) – das
+ * Image tauscht CON10ER aus; das Gateway schreibt keine Flag-Datei und meldet
+ * `skipped: 'managed'` (200, damit ein älterer Server es nicht als Fehler zählt).
+ */
+function createSelfUpdateRouter({ stateDir, managed = false }) {
   const router = express.Router();
   router.post('/self-update', async (req, res) => {
+    if (managed) {
+      logger.info('Self-update requested — this gateway is managed by CON10ER, nothing to do');
+      return res.status(200).json({ ok: true, skipped: 'managed', managed: true });
+    }
     const { request_id, target_version } = req.body || {};
     if (!request_id || typeof request_id !== 'string') {
       return res.status(400).json({ error: 'request_id_required' });

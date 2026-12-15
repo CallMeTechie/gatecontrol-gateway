@@ -121,7 +121,8 @@ class UdpProxyManager {
    * @param {{ bindIp: string, idleTimeoutMs?: number, maxSessions?: number,
    *   localAddrs?: () => string[], now?: () => number, sweepIntervalMs?: number }} opts
    */
-  constructor({ bindIp, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, localAddrs, now = Date.now, sweepIntervalMs } = {}) {
+  constructor({ bindIp, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxSessions = DEFAULT_MAX_SESSIONS, localAddrs, now = Date.now, sweepIntervalMs, hostGuard = null } = {}) {
+    this._hostGuard = hostGuard;
     this.bindIp = bindIp;
     this.idleTimeoutMs = idleTimeoutMs;
     this.maxSessions = maxSessions;
@@ -350,19 +351,33 @@ class UdpProxyManager {
       });
     });
     upstream.on('error', (err) => this._onUpstreamError(l, s, err));
-    try {
-      upstream.connect(target.target_lan_port, target.target_lan_host, (err) => {
-        if (s.closed) return;
-        if (err) { this._onUpstreamError(l, s, err); return; }
-        s.connected = true;
-        const queued = s.pending;
-        s.pending = [];
-        for (const m of queued) this._sendUpstream(l, s, m);
-      });
-    } catch (err) {
-      // synchroner Fehler (ungültige Adresse) – wie ein Fehler zum Ziel behandeln
-      setImmediate(() => this._onUpstreamError(l, s, err));
+    const connectTo = (address) => {
+      try {
+        upstream.connect(target.target_lan_port, address, (err) => {
+          if (s.closed) return;
+          if (err) { this._onUpstreamError(l, s, err); return; }
+          s.connected = true;
+          const queued = s.pending;
+          s.pending = [];
+          for (const m of queued) this._sendUpstream(l, s, m);
+        });
+      } catch (err) {
+        // synchroner Fehler (ungültige Adresse) – wie ein Fehler zum Ziel behandeln
+        setImmediate(() => this._onUpstreamError(l, s, err));
+      }
+    };
+    if (!this._hostGuard) {
+      connectTo(target.target_lan_host);
+      return s;
     }
+    // Container-Profil (5.2): erst prüfen, dann genau die geprüfte Adresse anwählen
+    this._hostGuard.check(target.target_lan_host, { family: type === 'udp6' ? 6 : 4 }).then((r) => {
+      if (s.closed) return;
+      if (r.ok) { connectTo(r.address); return; }
+      logger.warn({ routeId: l.route.id, target: `${target.target_lan_host}:${target.target_lan_port}`, address: r.address, reason: r.reason },
+        'target_outside_attached_networks — UDP session refused');
+      this._onUpstreamError(l, s, Object.assign(new Error(r.reason), { code: r.reason }));
+    }, (err) => this._onUpstreamError(l, s, err));
     return s;
   }
 

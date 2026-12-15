@@ -91,6 +91,23 @@ jobs:
             ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.tag }}
             ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.version }}
 
+      # Container-Gateway für CON10ER (docs/feature-con10er-integration.md, Abschnitt 7):
+      # nur der Kern (GC_PROFILE=container), Stage container im Dockerfile – eigenes Image,
+      # CON10ER pinnt es per Digest
+      - name: Build multi-arch container-gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: container
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          build-args: |
+            GH_PACKAGES_TOKEN=${{ secrets.GH_PACKAGES_TOKEN }}
+          tags: |
+            ghcr.io/callmetechie/gatecontrol-gateway-container:latest
+            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.v.outputs.tag }}
+            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.v.outputs.version }}
+
       # Dienst office („Office-Dateien drucken“, docs/print.md): nur LibreOffice ohne
       # Oberfläche, Stage office im Dockerfile – geladen nur von Gateways mit dieser Funktion
       - name: Build multi-arch office image
