@@ -58,6 +58,19 @@
       cert_e_fingerprint_mismatch: 'Fingerabdruck passte nicht – verworfen', cert_e_other: 'Fehler {code}',
       tunnel_since: 'steht seit {dur}', tunnel_up: 'steht', tunnel_down: 'wird aufgebaut …',
       open_gc: 'In GateControl öffnen',
+      svc_title: 'Dienste auf diesem Gateway', svc_count: '{n} eingeschaltet',
+      svc_zigbee: 'Zigbee', svc_zigbee_deconz: 'Zigbee · Phoscon', svc_thread: 'Thread', svc_ble: 'Bluetooth',
+      svc_wlanguard: 'WLAN-Wächter', svc_netwatch: 'Netzwerk-Wächter', svc_presence: 'Anwesenheit', svc_inetq: 'Internetqualität',
+      svc_ups: 'USV', svc_dns: 'DNS-Filter', svc_cache: 'Zwischenspeicher', svc_print: 'Drucken & Scannen', svc_ai: 'Lokale KI',
+      svc_cameras: 'Kameras', svc_transcode: 'Videos umwandeln',
+      st_running: 'läuft', st_starting: 'startet', st_problem: 'gestört', st_on: 'eingeschaltet',
+      d_problem: 'Einzelheiten in GateControl', d_channel: 'Kanal {n}', d_devices_1: '1 Gerät', d_devices_n: '{n} Geräte',
+      d_sensors_1: '1 Sensor', d_sensors_n: '{n} Sensoren', d_listen: 'hört nur zu', d_watched_1: 'wacht über 1 Gerät', d_watched_n: 'wacht über {n} Geräte',
+      d_dns: 'für dieses Heimnetz', d_printers_1: '1 Drucker', d_printers_n: '{n} Drucker', d_scanners_1: '1 Scanner', d_scanners_n: '{n} Scanner',
+      phoscon_warn: 'Phoscon hat noch kein eigenes Passwort.',
+      phoscon_warn_sub: 'Bis du eins setzt, kann jeder im Heimnetz dein Zigbee-Netz übernehmen. Öffne Phoscon und lege beim ersten Mal ein Passwort an.',
+      phoscon_open: 'Phoscon öffnen', smarthome: 'Im Smart Home einbinden',
+      phoscon_vpn: 'Phoscon öffnest du im Heimnetz unter der Adresse dieses Gateways, Port 8090.',
       ok_note: 'Funktionen und Einstellungen verwaltest du in GateControl. Erneuerst du dort den Zugang, fragt diese Seite von selbst nach einem neuen Code.',
       inv_title: 'Neuen Code eingeben',
       inv_text: '{server} nimmt den Zugang dieses Gateways nicht mehr an. Wähle in GateControl beim Gateway „Zugang erneuern“ und gib den neuen Einrichtungscode hier ein.',
@@ -138,6 +151,19 @@
       cert_e_fingerprint_mismatch: 'Fingerprint did not match – discarded', cert_e_other: 'Error {code}',
       tunnel_since: 'up for {dur}', tunnel_up: 'up', tunnel_down: 'being set up …',
       open_gc: 'Open in GateControl',
+      svc_title: 'Services on this gateway', svc_count: '{n} switched on',
+      svc_zigbee: 'Zigbee', svc_zigbee_deconz: 'Zigbee · Phoscon', svc_thread: 'Thread', svc_ble: 'Bluetooth',
+      svc_wlanguard: 'Wi-Fi guard', svc_netwatch: 'Network watch', svc_presence: 'Presence', svc_inetq: 'Internet quality',
+      svc_ups: 'UPS', svc_dns: 'DNS filter', svc_cache: 'Cache', svc_print: 'Print & scan', svc_ai: 'Local AI',
+      svc_cameras: 'Cameras', svc_transcode: 'Convert videos',
+      st_running: 'running', st_starting: 'starting', st_problem: 'disturbed', st_on: 'switched on',
+      d_problem: 'Details in GateControl', d_channel: 'channel {n}', d_devices_1: '1 device', d_devices_n: '{n} devices',
+      d_sensors_1: '1 sensor', d_sensors_n: '{n} sensors', d_listen: 'only listens', d_watched_1: 'watches 1 device', d_watched_n: 'watches {n} devices',
+      d_dns: 'for this home network', d_printers_1: '1 printer', d_printers_n: '{n} printers', d_scanners_1: '1 scanner', d_scanners_n: '{n} scanners',
+      phoscon_warn: 'Phoscon has no password of its own yet.',
+      phoscon_warn_sub: 'Until you set one, anyone in the home network can take over your Zigbee network. Open Phoscon and create a password the first time.',
+      phoscon_open: 'Open Phoscon', smarthome: 'Add to Smart Home',
+      phoscon_vpn: 'Open Phoscon in the home network at the address of this gateway, port 8090.',
       ok_note: 'Features and settings are managed in GateControl. If you renew the access there, this page asks for a new code by itself.',
       inv_title: 'Enter a new code',
       inv_text: '{server} no longer accepts the access of this gateway. In GateControl choose “Renew access” for the gateway and enter the new setup code here.',
@@ -459,6 +485,70 @@
       row(t('k_cert_error'), c.retryInS !== null && c.retryInS !== undefined ? t('cert_retry', { err: err, dur: dur(Math.max(1, c.retryInS)) }) : err);
     }
   }
+  // ── Dienste auf diesem Gateway (docs/setup-page.md): nur Name und grober Zustand ──
+  function many(key, n) { return t(n === 1 ? key + '_1' : key + '_n', { n: n }); }
+  function num(n) { return typeof n === 'number' && isFinite(n) && n >= 0; }
+  /** Phoscon auf diesem Gateway: dieselbe Adresse wie diese Seite, Port 8090 – nur im Heimnetz (http). */
+  function phosconUrl() {
+    if (state.via === 'vpn') return null;
+    try {
+      var u = new URL(window.location.href);
+      if (u.protocol !== 'http:') return null;
+      u.port = '8090'; u.pathname = '/'; u.search = ''; u.hash = '';
+      return u.href;
+    } catch (e) { return null; }
+  }
+  function svcDetail(x) {
+    var parts = [];
+    if (x.state === 'problem') return t('d_problem');
+    if (x.id === 'zigbee') {
+      if (x.model) parts.push(x.model);
+      parts.push(x.stack === 'zigbee2mqtt' ? 'zigbee2mqtt' : 'deCONZ');
+      if (num(x.channel)) parts.push(t('d_channel', { n: x.channel }));
+      if (num(x.devices)) parts.push(many('d_devices', x.devices));
+    } else if (x.id === 'ble') {
+      if (num(x.sensors)) parts.push(many('d_sensors', x.sensors));
+      parts.push(t('d_listen'));
+    } else if (x.id === 'wlanguard') {
+      if (num(x.watched)) parts.push(many('d_watched', x.watched));
+    } else if (x.id === 'dns') {
+      parts.push(t('d_dns'));
+    } else if (x.id === 'print') {
+      if (num(x.printers)) parts.push(many('d_printers', x.printers));
+      if (num(x.scanners)) parts.push(many('d_scanners', x.scanners));
+    }
+    return parts.join(' · ');
+  }
+  function svcRow(x) {
+    var st = ['running', 'starting', 'problem', 'on'].indexOf(x.state) >= 0 ? x.state : 'on';
+    var name = x.id === 'zigbee' && x.stack === 'deconz' ? t('svc_zigbee_deconz') : t('svc_' + x.id);
+    var detail = svcDetail(x);
+    var kids = [h('div', { class: 'svc-main' }, [h('b', { text: name }), detail ? h('small', { text: detail }) : null]),
+      h('span', { class: 'svc-st ' + st, text: t('st_' + st) })];
+    var extra = [];
+    if (x.id === 'zigbee' && x.stack === 'deconz' && x.state === 'running') {
+      if (x.phoscon && x.phoscon.factoryPassword === true) {
+        extra.push(h('div', { class: 'note warn', role: 'note', 'data-phoscon-warn': '' }, [h('b', { text: t('phoscon_warn') }), h('span', { text: t('phoscon_warn_sub') })]));
+      }
+      var links = [];
+      var ph = phosconUrl();
+      if (ph) links.push(h('a', { class: 'btn', href: ph, target: '_blank', rel: 'noopener noreferrer', 'data-phoscon': '' }, [t('phoscon_open'), icon('i-ext')]));
+      else if (state.via === 'vpn') extra.push(h('span', { class: 'hint', text: t('phoscon_vpn') }));
+      if (/^https:\/\//.test(state.smarthomeUrl || '')) {
+        links.push(h('a', { class: 'btn ghost', href: state.smarthomeUrl, target: '_blank', rel: 'noopener noreferrer', 'data-smarthome': '' }, [t('smarthome'), icon('i-ext')]));
+      }
+      if (links.length) extra.push(h('div', { class: 'row' }, links));
+    }
+    return h('li', { class: 'svc-row', 'data-service': x.id }, [h('div', { class: 'svc-line' }, kids)].concat(extra));
+  }
+  function servicesCard() {
+    var list = Array.isArray(state.services) ? state.services.filter(function (x) { return x && typeof x.id === 'string' && TEXT.de['svc_' + x.id]; }) : [];
+    if (!list.length) return null;
+    return h('section', { class: 'card svc', 'aria-labelledby': 'svc-h' }, [
+      h('h2', { id: 'svc-h' }, [t('svc_title'), ' ', h('small', { text: '· ' + t('svc_count', { n: list.length }) })]),
+      h('ul', { class: 'svc-list' }, list.map(svcRow))
+    ]);
+  }
   function viewConnected() {
     var kv = h('dl', { class: 'kv' }, []);
     function row(k, v) { if (v) { kv.appendChild(h('dt', { text: k })); kv.appendChild(h('dd', { text: v })); } }
@@ -474,7 +564,7 @@
       kv,
       /^https?:\/\//.test(state.openUrl || '') ? h('div', { class: 'row' }, [h('a', { class: 'btn', href: state.openUrl, target: '_blank', rel: 'noopener noreferrer' }, [t('open_gc'), icon('i-ext')])]) : null
     ]);
-    return [top(state.name || state.device, 'ok', t('pill_connected')), card, h('div', { class: 'note help' }, [h('span', { text: t('ok_note') })]), vpnNote(), foot([])];
+    return [top(state.name || state.device, 'ok', t('pill_connected')), card, servicesCard(), h('div', { class: 'note help' }, [h('span', { text: t('ok_note') })]), vpnNote(), foot([])];
   }
 
   function render() {
