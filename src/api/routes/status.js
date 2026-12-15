@@ -1,14 +1,4 @@
 'use strict';
 
-const express = require('express');
-
-function createStatusRouter({ getSelfCheckResult }) {
-  const router = express.Router();
-  router.get('/status', async (req, res) => {
-    const result = await getSelfCheckResult();
-    res.json(result);
-  });
-  return router;
-}
-
-module.exports = { createStatusRouter };
+// Verschoben nach core/api/routes/status.js (Kern, docs/feature-con10er-integration.md) – dieser Pfad bleibt für bestehende Aufrufer.
+module.exports = require('../../core/api/routes/status');

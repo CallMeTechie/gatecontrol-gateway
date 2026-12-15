@@ -118,6 +118,31 @@ for the exact `lxc.conf` patches applied.
    Im Browser im Heimnetz `http://<Adresse des Hosts>:8642` öffnen und Serveradresse und Einrichtungscode aus dem Assistenten eingeben – siehe [Einrichtungsseite](docs/setup-page.md). Der bisherige Weg (`gateway.env` nach `config/` legen) funktioniert weiter.
 4. Fertig — Gateway meldet sich beim Server. In der UI kannst du jetzt Routes mit `target_kind=gateway` anlegen.
 
+## Container-Profil (CON10ER)
+
+Neben dem Home-Gateway baut dieselbe Codebasis ein schlankes **Container-Gateway** für [CON10ER](docs/feature-con10er-integration.md): `GC_PROFILE=container` startet nur den Kern (`src/core/`: Config-Pull, HTTP/TCP/UDP-Proxy, Verwaltungs-API, Herzschlag, Selbsttest, Rekey, optional WireGuard), keines der Heimnetz-Module. Standard bleibt `GC_PROFILE=home` (`src/profiles/home.js`, das frühere `bootstrap.js`, unverändert).
+
+- **Image:** `ghcr.io/callmetechie/gatecontrol-gateway-container:<version>` (Dockerfile-Target `container`: node:alpine, wireguard-go, wireguard-tools, Benutzer `node`). CON10ER legt den Container an, pinnt das Image per Digest, hängt ihn an die Projektnetze und schreibt `/config/gateway.env` (aus `POST /api/v1/gateway/pair` mit `profile: "container"`). Self-Update gibt es nicht (`skipped: "managed"`).
+- **Ziele** sind Docker-DNS-Namen, am besten `<dienst>.<netz>` (z. B. `web.shop-prod_default`), sonst der Containername. Der **Host-Guard** löst jedes Ziel selbst auf und lässt nur Adressen in den angehängten Netzen zu (Liste höchstens 5 s alt); Loopback, Link-Local, Metadaten-IPs, der Docker-Host, das Gateway selbst und das Netz `con10er-gc` sind gesperrt (502, Log `target_outside_attached_networks`).
+- **Pfad-Routen:** `paths` an HTTP-Routen, längster Präfix an der Segmentgrenze, optional `strip_prefix`.
+- **Transporte** (`GC_TRANSPORT` in der `gateway.env`):
+
+| Modus | GateControl erreicht das Gateway | Rechte |
+|---|---|---|
+| `tunnel` | WireGuard (wireguard-go im Bridge-Netz), Tunnel-IP | UID 0, nur `NET_ADMIN` + `/dev/net/tun` |
+| `direct` | TLS 1.3 auf `GC_DIRECT_PORT` (8443), Client-Zertifikat der Gateway-CA mit CN `gatecontrol`; SNI `http.gw.internal`, `api.gw.internal`, `l4-<routeId>.gw.internal`. Schlüssel bleibt im Gateway (`/config/direct/`), Zertifikat per CSR an `POST /api/v1/gateway/cert`, Erneuerung ab 30 Tagen Rest | keine Capabilities, UID 1000 |
+| `local` | Klartext auf der eigenen Adresse im Netz `con10er-gc` (`local_address`) | keine Capabilities, UID 1000 |
+
+UDP-Routen gibt es nur im Modus `tunnel`. Alle Modi: `read_only`, `no-new-privileges`, `cap_drop: ALL`, kein Docker-Socket, kein Host-Netz – Beispiel: [`docker-compose.container.example.yml`](docker-compose.container.example.yml). Healthcheck: `GET http://127.0.0.1:9876/api/status` → `{"ok":true,"transport":…,"paired":…,"server_reachable":…,"version":…}`.
+
+Lokal bauen (mit Zugriff auf die private Paket-Registry):
+
+```bash
+docker build --target container --build-arg GH_PACKAGES_TOKEN=… -t gatecontrol-gateway-container:local .
+```
+
+Spike zu Docker-DNS und wireguard-go im Bridge-Netz: `IMAGE=gatecontrol-gateway-container:local tests/live/container-profile-spike.sh`.
+
 ## Security Hardening
 
 - Einrichtungs-/Statusseite (Port 8642): nur aus dem Heimnetz erreichbar, nie über den Tunnel, zeigt keine Geheimnisse – [docs/setup-page.md](docs/setup-page.md); optional (Standard aus) zusätzlich nur lesend per HTTPS aus dem VPN unter `<name>.<Bereich des Wildcards>:8643` (z. B. `gw-keller.geraete.<zone>`), nur mit Anmeldung über GateControl
