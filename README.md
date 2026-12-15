@@ -143,7 +143,8 @@ npm test
 # Run with coverage
 npm run test:coverage
 
-# Mutation testing
+# Mutation testing (Stryker, TAP-Runner: ein Mutant läuft nur gegen die Testdateien,
+# die ihn erreichen; der Probelauf braucht LibreOffice, tesseract und poppler wie npm test)
 npm run test:mutation
 
 # Lint
