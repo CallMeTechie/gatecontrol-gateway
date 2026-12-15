@@ -1,7 +1,12 @@
 {
   "$schema": "https://stryker-mutator.io/schema/stryker-schema.json",
-  "testRunner": "command",
-  "commandRunner": { "command": "node --test --test-force-exit 'tests/**/*.test.js'" },
+  "testRunner": "tap",
+  "tap": {
+    "testFiles": ["tests/**/*.test.js"],
+    "nodeArgs": ["--test-force-exit", "-r", "{{hookFile}}", "{{testFile}}"],
+    "forceBail": true
+  },
+  "coverageAnalysis": "perTest",
   "mutate": [
     "src/wol.js",
     "src/sync/configStore.js",
