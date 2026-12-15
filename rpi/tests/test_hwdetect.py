@@ -289,5 +289,59 @@ class WlanTest(unittest.TestCase):
             self.assertEqual(got["wlan"][0]["chip"], "MT7601U")
 
 
+
+class HostBundleTest(unittest.TestCase):
+    def test_host_bundle_part(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            upd = os.path.join(d, "gatecontrol-host-update")
+            st = os.path.join(d, "host-bundle.json")
+            # altes Image: kein Host-Updater, kein Stand
+            self.assertEqual(hw.host_bundle_part(upd, st),
+                             {"updater": False, "version": None, "ok": None, "at": None, "error": None})
+            open(upd, "w").close()
+            with open(st, "w", encoding="utf-8") as fh:
+                json.dump({"installed": {"version": "1.64.0"}, "last": {"ok": False, "at": 17, "error": "x" * 400}}, fh)
+            self.assertEqual(hw.host_bundle_part(upd, st),
+                             {"updater": True, "version": "1.64.0", "ok": False, "at": 17, "error": "x" * 160})
+            with open(st, "w", encoding="utf-8") as fh:
+                json.dump({"installed": {"version": "1.64"}, "last": {"ok": "ja", "at": True}}, fh)
+            self.assertEqual(hw.host_bundle_part(upd, st),
+                             {"updater": True, "version": None, "ok": None, "at": None, "error": None})
+            with open(st, "w", encoding="utf-8") as fh:
+                fh.write("kaputt")
+            self.assertTrue(hw.host_bundle_part(upd, st)["updater"])
+        p = hw.hardware_profile({"kind": "zigbee", "device": None, "mode": "auto"}, [])
+        self.assertIn("host_bundle", p)
+
+    def test_refresh_keeps_radios_and_skips_serial(self):
+        import json
+        import tempfile
+        orig = hw.probe_deconz
+        hw.probe_deconz = lambda *a, **k: self.fail("--refresh darf die serielle Schnittstelle nicht anfassen")
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                state = os.path.join(d, "state")
+                os.makedirs(state)
+                radio = {"kind": "zigbee", "type": "raspbee2-conbee2", "device": "/dev/ttyAMA0",
+                         "firmware": "0x26780700", "detected": True, "enabled": True, "mode": "auto"}
+                with open(os.path.join(state, "hardware.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"schema": 1, "radios": [radio], "image_version": "1.59.0"}, fh)
+                self.assertEqual(hw.main_refresh(state, os.path.join(d, "sys"), iw=lambda phy: None), 0)
+                with open(os.path.join(state, "hardware.json"), encoding="utf-8") as fh:
+                    got = json.load(fh)
+                self.assertEqual(got["radios"], [radio])
+                self.assertIn("host_bundle", got)
+                self.assertIs(got["raspbee_reset"], True)
+                # ohne hardware.json: trotzdem ein Profil
+                os.unlink(os.path.join(state, "hardware.json"))
+                self.assertEqual(hw.main_refresh(state, os.path.join(d, "sys"), iw=lambda phy: None), 0)
+                with open(os.path.join(state, "hardware.json"), encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["radios"], [])
+        finally:
+            hw.probe_deconz = orig
+
+
 if __name__ == "__main__":
     unittest.main()

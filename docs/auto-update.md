@@ -68,7 +68,7 @@ The `.path` unit re-arms automatically after the flag is removed (consumed on lo
 
 ### Raspberry Pi image
 
-The [Raspberry Pi image](deployment/raspberry-pi.md) ships this already set up: `update.sh` at `/opt/gatecontrol-gateway/update.sh` and the units `gatecontrol-gateway-update.path` (watches `/opt/gatecontrol-gateway/gateway-state/pending-update` on the host) + `gatecontrol-gateway-update.timer` (every 5 min as a safety net), both with `GATEWAY_STATE_DIR=/opt/gatecontrol-gateway/gateway-state`. Nothing to install.
+The [Raspberry Pi image](deployment/raspberry-pi.md) ships this already set up: `update.sh` at `/opt/gatecontrol-gateway/update.sh` and the units `gatecontrol-gateway-update.path` (watches `/opt/gatecontrol-gateway/gateway-state/pending-update` on the host) + `gatecontrol-gateway-update.timer` (every 5 min as a safety net), both with `GATEWAY_STATE_DIR=/opt/gatecontrol-gateway/gateway-state`. Nothing to install. After a good update `update.sh` also starts `gatecontrol-host-update.service`, which renews the host parts of the image (systemd units, `/usr/local/sbin/gatecontrol-*`, `update.sh` itself, the compose file) from the bundle in the new gateway image – checked, with backup and rollback ([details](deployment/raspberry-pi.md#host-teile-mit-dem-update)). Images older than 1.64.0 need a one-off [retrofit command](deployment/raspberry-pi.md#nachrüsten-pi-mit-älterem-image).
 
 ---
 

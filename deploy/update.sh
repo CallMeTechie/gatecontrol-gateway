@@ -9,6 +9,9 @@
 # as well, each only if it is in the compose file and in use on this host.
 # The radio sensor wlanwache (docs/wlanguard.md) runs the gateway image like
 # edge: if its container exists here it follows the update and the rollback.
+# Raspberry-Pi-Image: after a good update gatecontrol-host-update.service is started
+# (it runs once this script has finished) and renews the host parts — systemd units,
+# scripts, this update.sh, the compose file — from the new image (docs/deployment/raspberry-pi.md).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" && pwd)"
@@ -165,4 +168,16 @@ log "wrote last-pull ok=$ok digest=${RUN_DIGEST:-none}"
 if [ "$ok" = true ]; then
   update_side "$OFFICE_SERVICE" || log "$OFFICE_SERVICE: update step failed"
   update_side "$UMW_SERVICE" || log "$UMW_SERVICE: update step failed"
+fi
+
+# Raspberry-Pi-Image: Host-Teile aus dem neuen Image nachziehen. Eigener Dienst, der erst nach diesem
+# Skript läuft (After=gatecontrol-gateway-update.service) und das Bundle selbst aus dem Image liest;
+# ohne gatecontrol-host-update (Synology, Linux, Pi ohne Nachrüstung) passiert hier nichts.
+HOST_UPDATER="${GC_GW_HOST_UPDATER:-/usr/local/sbin/gatecontrol-host-update}"
+if [ "$ok" = true ] && [ -x "$HOST_UPDATER" ] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl start --no-block "${GC_GW_HOST_UPDATE_UNIT:-gatecontrol-host-update.service}" >>"$LOG" 2>&1; then
+    log "host parts: gatecontrol-host-update queued"
+  else
+    log "host parts: could not start gatecontrol-host-update"
+  fi
 fi

@@ -164,6 +164,23 @@ function _storage(dir) {
   }
 }
 
+/**
+ * Host-Teile des Raspberry-Pi-Images (gatecontrol-host-update, docs/deployment/raspberry-pi.md):
+ * updater = der Host-Updater ist installiert (die Host-Teile kommen mit dem Gateway-Update),
+ * version = installierte Fassung, ok/at/error = letzter Lauf. null ohne Angabe (ältere Images).
+ */
+function _hostBundle(hb) {
+  if (!hb || typeof hb !== 'object' || Array.isArray(hb)) return null;
+  const v = typeof hb.version === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(hb.version) ? hb.version : null;
+  return {
+    updater: hb.updater === true,
+    version: v,
+    ok: typeof hb.ok === 'boolean' ? hb.ok : null,
+    at: Number.isSafeInteger(hb.at) && hb.at > 0 ? hb.at : null,
+    error: _str(hb.error, 160),
+  };
+}
+
 function hardwareProfile() {
   const host = _readHostProfile();
   const radios = Array.isArray(host?.radios)
@@ -187,6 +204,7 @@ function hardwareProfile() {
     radios,
     platform: _str(host?.source, 32),
     image_version: _str(host?.image_version, 32),
+    host_bundle: _hostBundle(host?.host_bundle),
     host_os: _str(host?.os),
   };
 }

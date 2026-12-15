@@ -56,6 +56,15 @@ jobs:
           echo "GC_TEST_NMCLI=$d/nmcli" >> "$GITHUB_ENV"
       - name: rpi/check-config.sh
         run: sudo --preserve-env=PATH,GC_TEST_NMCLI rpi/check-config.sh
+      - name: Host-Bundle im Image-Bau (Dockerfile, Stage rpi-host-bundle) = rpi/make-host-bundle.sh
+        run: |
+          docker build --target rpi-host-bundle -t gc-rpi-host-bundle-test .
+          cid="$(docker create gc-rpi-host-bundle-test)"
+          docker cp "$cid:/out" "$RUNNER_TEMP/bundle-image"
+          docker rm "$cid"
+          bash rpi/make-host-bundle.sh "$RUNNER_TEMP/bundle-host"
+          diff -r "$RUNNER_TEMP/bundle-image" "$RUNNER_TEMP/bundle-host"
+          jq '{version, files: (.files | length), enable, packages}' "$RUNNER_TEMP/bundle-image/manifest.json"
 
   ssh-live:
     # Fernwartung per SSH (docs/deployment/raspberry-pi.md): gatecontrol-ssh gegen einen echten sshd und

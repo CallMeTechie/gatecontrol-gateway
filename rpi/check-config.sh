@@ -65,8 +65,19 @@ done
 echo ok
 
 step "Python (hwdetect, Imager-Repository)"
-python3 -m py_compile "$R/usr/local/sbin/gatecontrol-hwdetect" rpi/make-imager-repo.py
+python3 -m py_compile "$R/usr/local/sbin/gatecontrol-hwdetect" "$R/usr/local/sbin/gatecontrol-host-update" rpi/make-imager-repo.py
 python3 -m unittest discover -s rpi/tests -p 'test_*.py' || die "Python-Tests"
+
+step "Host-Bundle (rpi/make-host-bundle.sh, im Gateway-Image unter /opt/rpi-host-bundle)"
+HB="$(mktemp -d)"
+if bash rpi/make-host-bundle.sh "$HB/out" >/dev/null; then
+  python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["schema"] == 1 and m["files"] and m["enable"]' "$HB/out/manifest.json" \
+    && echo ok || die "Host-Bundle: manifest.json"
+else
+  die "rpi/make-host-bundle.sh"
+fi
+rm -rf "$HB"
+grep -q '^COPY --from=rpi-host-bundle /out /opt/rpi-host-bundle$' Dockerfile || die "Dockerfile: Host-Bundle nicht im Gateway-Image"
 
 step "Erststart-Logik (gatecontrol-start) und settings.txt (gatecontrol-settings)"
 if [ "$(id -u)" = 0 ]; then

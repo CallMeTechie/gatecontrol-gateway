@@ -192,6 +192,20 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD ["node", "src/healthcheck.js"]
 ENTRYPOINT ["/sbin/tini", "--", "node", "src/index.js"]
 
+# --- Stage: Host-Teile des Raspberry-Pi-Images (rpi/make-host-bundle.sh) ---
+# systemd-Units, /usr/local/sbin/gatecontrol-*, update.sh und Compose-Datei des Pi-Images mit
+# manifest.json (SHA-256 je Datei). Auf dem Pi liest gatecontrol-host-update sie nach einem
+# Gateway-Update aus diesem Image (docs/deployment/raspberry-pi.md „Host-Teile“); auf anderen
+# Hosts liegen sie ungenutzt im Image (≈ 0,2 MB).
+FROM alpine:${ALPINE_VERSION} AS rpi-host-bundle
+# hadolint ignore=DL3018
+RUN apk add --no-cache bash coreutils
+WORKDIR /src
+COPY package.json ./
+COPY deploy/update.sh deploy/update.sh
+COPY rpi/ rpi/
+RUN bash rpi/make-host-bundle.sh /out
+
 # --- Stage 3: runtime ---
 FROM node-base
 # poppler-utils + font-liberation (≈ 23 MB): „Drucken & Scannen“ wandelt PDF für
@@ -232,6 +246,8 @@ COPY --from=wlanwache /gc-wlanwache /usr/local/bin/gc-wlanwache
 COPY --from=node-build /build/node_modules /app/node_modules
 COPY --from=node-build /build/src /app/src
 COPY --chown=gateway:gateway package.json /app/package.json
+# Host-Teile des Raspberry-Pi-Images (gatecontrol-host-update liest sie nur aus dem Image, nie aus dem laufenden Container)
+COPY --from=rpi-host-bundle /out /opt/rpi-host-bundle
 
 # legacy iptables (statisch) — DSM-Kernel spricht nur x_tables, nicht nft.
 COPY --from=ipt-legacy /opt/ipt/sbin/xtables-legacy-multi /usr/local/bin/xtables-legacy-multi

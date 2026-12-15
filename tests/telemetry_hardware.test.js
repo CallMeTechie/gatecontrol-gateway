@@ -70,3 +70,26 @@ test('hardware profile treats the host file as untrusted (clamped, bad input ign
   assert.notEqual(hw.model, 'big'); // oversized file is ignored as a whole
   delete process.env.GATEWAY_STATE_DIR;
 });
+
+test('hardware profile reports the host parts of the Pi image (host_bundle), clamped', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  const file = path.join(dir, 'hardware.json');
+  const { hardwareProfile } = freshTelemetry(dir);
+
+  fs.writeFileSync(file, JSON.stringify({ source: 'rpi-image', image_version: '1.59.0' }));
+  assert.equal(hardwareProfile().host_bundle, null, 'older image: no statement');
+
+  fs.writeFileSync(file, JSON.stringify({
+    source: 'rpi-image', image_version: '1.59.0',
+    host_bundle: { updater: true, version: '1.64.0', ok: true, at: 1765800000000, error: null },
+  }));
+  assert.deepEqual(hardwareProfile().host_bundle, { updater: true, version: '1.64.0', ok: true, at: 1765800000000, error: null });
+
+  fs.writeFileSync(file, JSON.stringify({
+    host_bundle: { updater: 'yes', version: '1.64', ok: 'no', at: -5, error: 'x'.repeat(500) },
+  }));
+  assert.deepEqual(hardwareProfile().host_bundle, { updater: false, version: null, ok: null, at: null, error: 'x'.repeat(160) });
+  fs.writeFileSync(file, JSON.stringify({ host_bundle: [1] }));
+  assert.equal(hardwareProfile().host_bundle, null);
+  delete process.env.GATEWAY_STATE_DIR;
+});
