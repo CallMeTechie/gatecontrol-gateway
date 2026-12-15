@@ -23,7 +23,7 @@ fährt ohne Neustart des Containers hoch. Die bisherigen Wege bleiben:
 | B | Voraussetzung fehlt | was fehlt und wie man es behebt; „Verbinden“ ist gesperrt, die Seite prüft alle 10 s neu |
 | C | Verbindung wird aufgebaut | Code angenommen → Zugangsdaten gespeichert → VPN-Tunnel → GateControl meldet online |
 | D | Code abgelehnt | Fehler am Feld mit dem, was hilft („Prüfe die Serveradresse“, „Erzeuge einen neuen Code“, „Zu viele Versuche“) |
-| E | Verbunden | reine Statusanzeige: Server, letzter Kontakt, Name, Tunnel, Version, Adresse – keine Eingaben |
+| E | Verbunden | reine Statusanzeige: Server, letzter Kontakt, Name, Tunnel, Version, Adresse, darunter die eingeschalteten Dienste – keine Eingaben |
 | F | Zugang ungültig | Code-Eingabe mit **fester** Serveradresse |
 
 Die Seite ist Deutsch oder Englisch (nach Browser, unten umschaltbar) und hell
@@ -89,6 +89,60 @@ beschreibbar ist, ohne diesen Zustand: das Gateway holt die neuen Schlüssel
 selbst ab, ersetzt die `gateway.env` und startet neu
 ([key-rotation.md](key-rotation.md)). Nur der Rückfallweg („Neu koppeln mit
 neuen Schlüsseln“) oder ein Fehler nach der Umstellung führt hierher.
+
+### Dienste auf diesem Gateway
+
+Im Zustand E steht unter der Statuskarte der Abschnitt **„Dienste auf diesem
+Gateway“** – auf Raspberry Pi, Synology und Linux gleich. Er zeigt nur, was in
+GateControl eingeschaltet ist (Zigbee „automatisch“ zählt, sobald ein
+Funkmodul erkannt ist), je Dienst **Name und groben Zustand** (`läuft`,
+`startet`, `gestört`, `eingeschaltet`) und höchstens kleine Zahlen:
+
+| Dienst | Zusatz |
+|---|---|
+| Zigbee mit deCONZ („Zigbee · Phoscon“) | Funkmodul (z. B. RaspBee II), Kanal, Zahl der Geräte |
+| Zigbee mit zigbee2mqtt | Funkmodul, Kanal, Zahl der Geräte – ohne Link |
+| Bluetooth | Zahl der Sensoren, „hört nur zu“ |
+| WLAN-Wächter | Zahl der überwachten Geräte |
+| DNS-Filter | „für dieses Heimnetz“ |
+| Drucken & Scannen | Zahl der Drucker und Scanner |
+| Thread, Netzwerk-Wächter, Anwesenheit, Internetqualität, USV, Zwischenspeicher, Lokale KI, Kameras, Videos umwandeln | nur der Zustand |
+
+Die Seite ist im Heimnetz ohne Anmeldung offen. Deshalb kommen über
+`/api/state` (`services`) nie Gerätenamen, MAC- oder IP-Adressen anderer
+Geräte, Schlüssel, Pfade, Listen oder Fehlertexte; bei `gestört` steht nur
+„Einzelheiten in GateControl“. Anwesenheit und Kameras ohne Zahl (sie sagten
+etwas über die Bewohner). Der Zustand wird höchstens alle 5 s neu gelesen
+(`src/setup/services.js`).
+
+**Phoscon öffnen.** Läuft Zigbee mit deCONZ, führt „Phoscon öffnen“ in einem
+neuen Tab zu Phoscon auf diesem Gateway: dieselbe Adresse, unter der die Seite
+geöffnet ist, Port 8090. Aus dem VPN (HTTPS) gibt es den Link nicht – dort
+steht nur der Hinweis auf Adresse und Port im Heimnetz.
+
+**Hinweis auf das Passwort.** Solange in Phoscon noch das Werkspasswort
+(`delight`) gilt, steht darüber gelb: „Phoscon hat noch kein eigenes Passwort.
+Bis du eins setzt, kann jeder im Heimnetz dein Zigbee-Netz übernehmen. Öffne
+Phoscon und lege beim ersten Mal ein Passwort an.“ Das Gateway prüft das mit
+derselben Anmeldung, die es für seinen eigenen Schlüssel nutzt
+(`POST /api` mit `delight`, den Probeschlüssel löscht es gleich wieder; nimmt
+deCONZ auch ein falsches Passwort an, ist es nur entsperrt → unbekannt, kein
+Hinweis). Geprüft wird nur in der Abfrage alle 60 s und nur, wenn es fällig
+ist – solange das Werkspasswort gilt alle 5 Minuten, danach alle 6 Stunden,
+nie beim Aufruf der Seite und nicht im eigenen Entsperr-Fenster. Lehnt deCONZ
+das Werkspasswort schon beim eigenen Schlüssel ab, gilt ein eigenes Passwort.
+Nach dem Setzen verschwindet der Hinweis also spätestens nach 5 Minuten.
+
+**Im Smart Home einbinden.** Der Knopf führt nur nach GateControl
+(`https://<Server>/gateways#gw/<Kennung>/radio/smarthome`, neuer Tab): dort
+öffnet sich das Gateway im Reiter „Funk“ und fragt nach der Anmeldung, ob es
+ins Smart Home eingebunden werden soll. Die Seite selbst löst nichts aus. Der
+Knopf erscheint nur, wenn deCONZ läuft, der Server `https` spricht und
+GateControl es für dieses Gateway anbietet (`features.setup_page.smarthome:
+true` im Config-Pull – das Smart-Home-Plugin ist installiert und dieses
+Gateway dort noch nicht eingebunden). Das Gateway meldet dafür die Capability
+`setup-page-smarthome`; ältere Server schicken das Feld nicht, dann fehlt nur
+der Knopf.
 
 ## Sicherheit
 
@@ -247,8 +301,12 @@ Seite antwortet (`/healthz`).
 
 `src/setup/`: `net.js` (wer darf, Eingaben), `checks.js` (Selbstprüfungen),
 `pairing.js` (Einlösen, Schreiben), `controller.js` (Zustände A–F,
-Versuchszähler, Erkennung „Zugang ungültig“), `server.js` (HTTP),
+Versuchszähler, Erkennung „Zugang ungültig“), `services.js` („Dienste auf
+diesem Gateway“), `server.js` (HTTP),
 `vpnHttps.js` (HTTPS aus dem VPN, Ticket und Sitzung), `ui/` (Seite);
 `src/api/routes/statusPage.js` (Ticket über die Management-API). `src/index.js` startet die Seite vor allem anderen und wartet
 ohne `gateway.env` auf den Code; `bootstrap()` meldet Tunnel, Heartbeat und
-Config-Pull über `hooks` zurück. Tests: `tests/setup_*.test.js` (aus dem VPN: `tests/setup_vpn_https.test.js`).
+Config-Pull über `hooks` zurück. Tests: `tests/setup_*.test.js` (aus dem VPN: `tests/setup_vpn_https.test.js`;
+Dienste: `tests/setup_services.test.js`, die gezeichnete Seite mit einem
+nachgebauten DOM `tests/setup_ui_services.test.js`, Phoscon-Passwort
+`tests/radio_phoscon.test.js`).

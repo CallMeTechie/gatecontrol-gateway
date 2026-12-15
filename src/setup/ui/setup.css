@@ -80,6 +80,8 @@ input:focus-visible,.btn:focus-visible,a:focus-visible,button:focus-visible{outl
 .note.crit{background:var(--crit-bg);border:1px solid var(--crit-bd)}
 .note.crit b{color:var(--crit)}
 .note.help{background:var(--surface-2);border:1px solid var(--line)}
+.note.warn{background:var(--warn-bg);border:1px solid var(--warn)}
+.note.warn b{color:var(--warn)}
 .note span{color:var(--muted)}
 .note ol{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:3px;color:var(--muted)}
 .note code,.kv code{font:600 12.5px var(--mono);background:var(--surface-3);padding:1px 6px;border-radius:6px;color:var(--text);overflow-wrap:anywhere}
@@ -90,6 +92,20 @@ input:focus-visible,.btn:focus-visible,a:focus-visible,button:focus-visible{outl
 .big .ring{width:42px;height:42px;border-radius:50%;background:var(--good-bg);color:var(--good);display:grid;place-items:center;flex:none}
 .big b{font:700 18px/1.25 var(--display);display:block;overflow-wrap:anywhere}
 .big span{color:var(--muted);font-size:14px}
+/* Dienste auf diesem Gateway */
+.svc h2 small{font:600 13px var(--font);color:var(--faint);letter-spacing:0}
+.svc-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.svc-row{display:flex;flex-direction:column;gap:10px;padding:12px 0;border-top:1px solid var(--line)}
+.svc-row:first-child{border-top:0;padding-top:0}
+.svc-row:last-child{padding-bottom:0}
+.svc-line{display:flex;align-items:center;gap:10px}
+.svc-main{min-width:0;flex:1 1 auto}
+.svc-main b{display:block;font-weight:700;font-size:14.5px}
+.svc-main small{display:block;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.svc-st{flex:none;padding:3px 9px;border-radius:999px;font-weight:600;font-size:12px;color:var(--muted);border:1px solid var(--line-2);white-space:nowrap}
+.svc-st.running{color:var(--good);background:var(--good-bg);border-color:transparent}
+.svc-st.starting{color:var(--warn);background:var(--warn-bg);border-color:transparent}
+.svc-st.problem{color:var(--crit);background:var(--crit-bg);border-color:transparent}
 .foot{margin-top:auto;padding-top:4px;color:var(--faint);font-size:12.5px;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center}
 .foot .lang{margin-left:auto;display:inline-flex;gap:2px}
 .foot button{border:0;background:none;color:inherit;font:inherit;padding:6px 6px;border-radius:6px;cursor:pointer}

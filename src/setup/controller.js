@@ -19,6 +19,7 @@ const { parseCode, parseServer, parseCidrs } = require('./net');
 const { createChecks, ready } = require('./checks');
 const pairing = require('./pairing');
 const { detectPlatform } = require('./platform');
+const { collectServices } = require('./services');
 
 const RATE_MAX = 5;
 const RATE_WINDOW_MS = 5 * 60 * 1000;
@@ -30,6 +31,7 @@ const INVALID_ERRORS = new Set(['invalid_token', 'invalid_token_format', 'missin
 const HANDSHAKE_FRESH_S = 180;
 const WG_STATUS_TTL_MS = 5_000;
 const PREFS_FILE = 'setup-page.json';
+const SERVICES_TTL_MS = 5_000;
 
 function gatewayVersion() {
   try { return require('../../package.json').version; } catch { return null; }
@@ -61,10 +63,14 @@ function createSetupController({
     invalidCount: 0,
     invalidSince: 0,
     statusPage: readPrefs().status !== false,
+    peerId: null,        // Kennung dieses Gateways in GateControl (Config-Pull)
+    smarthomeLink: false, // GateControl bietet „Im Smart Home einbinden“ für dieses Gateway an (features.setup_page.smarthome)
   };
   let pairWaiter = null;
   let wgCache = { at: 0, fresh: false };
   let vpnCertStatus = null; // () → VpnCertManager.status() (src/vpncert/vpnCert.js)
+  let featureSource = null; // () → FeatureManager (src/features/manager.js), für „Dienste auf diesem Gateway“
+  let servicesCache = { at: 0, list: [] };
 
   function readPrefs() {
     try { const j = JSON.parse(fs.readFileSync(path.join(stateDir, PREFS_FILE), 'utf8')); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
@@ -203,9 +209,15 @@ function createSetupController({
         changed();
       }
     },
-    /** Config-Pull: `features.setup_page.status === false` schaltet die Statusseite ab (Standard an). */
+    /**
+     * Config-Pull: `features.setup_page.status === false` schaltet die Statusseite ab (Standard an);
+     * `features.setup_page.smarthome === true`: GateControl kann dieses Gateway ins Smart Home einbinden
+     * (Knopf auf der Seite, führt nur nach GateControl).
+     */
     onConfig(cfg) {
       const f = cfg && cfg.features && cfg.features.setup_page;
+      s.peerId = cfg && Number.isSafeInteger(cfg.peer_id) && cfg.peer_id > 0 ? cfg.peer_id : null;
+      s.smarthomeLink = !!(f && typeof f === 'object' && f.smarthome === true);
       const on = !(f && typeof f === 'object' && f.status === false);
       if (on === s.statusPage) return;
       s.statusPage = on;
@@ -219,6 +231,11 @@ function createSetupController({
     /** Zustand des Zertifikats der VPN-Namen für die Statusseite (docs/vpn-cert.md). */
     attachVpnCert(fn) {
       vpnCertStatus = typeof fn === 'function' ? fn : null;
+    },
+    /** Die Funktionen des Gateways für „Dienste auf diesem Gateway“ (profiles/home.js). */
+    attachServices(fn) {
+      featureSource = typeof fn === 'function' ? fn : null;
+      servicesCache = { at: 0, list: [] };
     },
     startFailed() {
       s.startFailed = true;
@@ -273,6 +290,7 @@ function createSetupController({
       return { ...base, checks: c, ready: s.mode === 'invalid' ? c.config : ready(c), busy: s.busy, attemptsLeft: rate.left, retryAfterS: rate.retryAfterS };
     }
     const up = await tunnelFresh();
+    const services = s.mode === 'connected' ? servicesView(t) : [];
     if (s.mode === 'connecting') {
       return { ...base, steps: { ...s.steps }, startFailed: s.startFailed };
     }
@@ -283,7 +301,32 @@ function createSetupController({
       tunnelSinceS: up && s.tunnelSince ? Math.max(0, Math.round((t - s.tunnelSince) / 1000)) : null,
       openUrl: s.server ? `${s.server.origin}/gateways` : null,
       vpnCert: vpnCertView(t),
+      services,
+      smarthomeUrl: smarthomeUrl(services),
     };
+  }
+
+  /** Eingeschaltete Dienste (services.js), höchstens alle 5 s neu gelesen – die Seite fragt alle 5 s. */
+  function servicesView(t) {
+    if (!featureSource) return [];
+    if (servicesCache.at && t - servicesCache.at < SERVICES_TTL_MS) return servicesCache.list;
+    let list = [];
+    try { list = collectServices(featureSource()); } catch (err) {
+      logger.debug({ err: err.message }, 'setup page: services not read');
+    }
+    servicesCache = { at: t, list };
+    return list;
+  }
+
+  /**
+   * „Im Smart Home einbinden“: nur ein Link nach GateControl (Gateway › Funk, Aktion einbinden) –
+   * nur wenn GateControl es anbietet, Zigbee mit deCONZ läuft und die Kennung bekannt ist.
+   */
+  function smarthomeUrl(services) {
+    if (!s.smarthomeLink || !s.peerId || !s.server || !s.server.https) return null;
+    const z = services.find((x) => x.id === 'zigbee');
+    if (!z || z.stack !== 'deconz' || z.state !== 'running') return null;
+    return `${s.server.origin}/gateways#gw/${s.peerId}/radio/smarthome`;
   }
 
   /** Zertifikat der VPN-Namen: Zustand, Name, Fingerabdruck, Ablauf, letzter Abruf, Fehler – nie der Schlüssel, nie ein Pfad. */

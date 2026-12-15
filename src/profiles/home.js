@@ -237,6 +237,8 @@ async function bootstrap(opts = {}) {
         logger,
       }) : null;
       try { hooks.attachVpnCert?.(() => vpnCert.status()); } catch (err) { logger.warn({ err: err.message }, 'setup page: vpn cert status not attached'); }
+      // Statusseite: „Dienste auf diesem Gateway“ (src/setup/services.js – nur Name und grober Zustand)
+      try { hooks.attachServices?.(() => featureMgr); } catch (err) { logger.warn({ err: err.message }, 'setup page: services not attached'); }
     },
 
     // 3. On config change → apply (Heimnetz-Teil vor den Routen)
@@ -344,6 +346,8 @@ async function bootstrap(opts = {}) {
           }
           // Capability nur, wenn die Seite wirklich läuft (GC_SETUP_PAGE=off: nicht schaltbar)
           if (Array.isArray(health.telemetry.capabilities)) health.telemetry.capabilities.push('setup-page');
+          // „Dienste auf diesem Gateway“ mit dem Knopf „Im Smart Home einbinden“ (features.setup_page.smarthome)
+          if (Array.isArray(health.telemetry.capabilities) && hooks.attachServices) health.telemetry.capabilities.push('setup-page-smarthome');
         }
       } catch (_e) { /* best-effort */ }
       // Notleitung: Zustand (nie Adressen), Selbsttest mit Grund, Fähigkeit nur, wenn der Selbsttest bestanden ist

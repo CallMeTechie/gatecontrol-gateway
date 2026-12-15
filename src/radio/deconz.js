@@ -7,6 +7,7 @@
 // Wirft Fehler mit `code`: unreachable | unauthorized | link_button | bad_response | http_<n>.
 
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 const MAX_BODY = 2 * 1024 * 1024;
 const KEY_RE = /^[A-Za-z0-9_-]{8,80}$/;
@@ -85,6 +86,28 @@ function createDeconzClient({ host = '127.0.0.1', port = 8090, timeoutMs = 5000,
         }
       }
       throw last && (last.code === 'link_button' || last.code === 'unauthorized') ? err('key_needed', 'deCONZ refuses a new api key') : last;
+    },
+    /**
+     * Gilt in Phoscon noch das Werkspasswort? true | false | null (unklar: deCONZ ist gerade
+     * entsperrt und nimmt jeden an). Prüft wie createKey (POST /api mit „delight“) und löscht
+     * den Probeschlüssel gleich wieder (mit dem eigenen Schlüssel `key`). Ist das Werkspasswort
+     * angenommen, zeigt eine zweite Anfrage mit falschem Passwort, ob nur entsperrt war.
+     */
+    async factoryPassword(key) {
+      const tryAuth = async (auth) => {
+        let out;
+        try { out = await call('POST', '/api', { devicetype: 'GateControl-Check' }, { Authorization: auth }); } catch (e) {
+          if (e.code === 'link_button' || e.code === 'unauthorized') return null;
+          throw e;
+        }
+        const ok = Array.isArray(out) ? out.find((x) => x && x.success && KEY_RE.test(String(x.success.username || ''))) : null;
+        if (!ok) throw err('bad_response', 'no key in answer');
+        try { await call('DELETE', keyPath(key, `/config/whitelist/${ok.success.username}`)); } catch { /* bleibt als ungenutzter Schlüssel liegen */ }
+        return ok.success.username;
+      };
+      if (!await tryAuth(DEFAULT_AUTH)) return false;
+      const wrong = 'Basic ' + Buffer.from('delight:' + crypto.randomBytes(12).toString('hex')).toString('base64');
+      return await tryAuth(wrong) ? null : true;
     },
     config: async (key) => call('GET', keyPath(key, '/config')),
     lights: async (key) => call('GET', keyPath(key, '/lights')),

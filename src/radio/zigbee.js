@@ -19,6 +19,10 @@ const { clean } = require('./detect');
 const logger = require('../logger');
 
 const KEY_FILE = 'radio-deconz.json';
+// Werkspasswort von Phoscon prüfen (Statusseite im Heimnetz): solange es gilt alle 5 Min., sonst alle 6 h –
+// nie beim Aufruf der Seite, nur in der Abfrage alle 60 s
+const PHOSCON_FACTORY_EVERY_MS = 5 * 60_000;
+const PHOSCON_OWN_EVERY_MS = 6 * 60 * 60_000;
 const WANT_FILE = 'radio.json';
 const START_FLAG = 'radio-start';
 const ALIVE_S = 60;               // Wächter schreibt alle 2 s – älter = Container läuft nicht
@@ -87,6 +91,8 @@ class Zigbee {
     this.hostProfile = null;
     this.reachable = false;
     this.info = null;            // { channel, firmware, devicename, rfconnected }
+    this.phoscon = { factory: null, at: 0 }; // Werkspasswort in Phoscon? (true | false | null = unbekannt)
+    this.unlockUntil = 0;
     this.devices = new Map();    // mac → Gerät
     this.recent = [];
     this.pairUntil = 0;
@@ -209,9 +215,36 @@ class Zigbee {
       logger.info('radio: got an api key from deCONZ');
       return this.key;
     } catch (e) {
-      if (e.code === 'key_needed') { this.keyState = 'needed'; return null; }
+      if (e.code === 'key_needed') {
+        this.keyState = 'needed';
+        // deCONZ hat das Werkspasswort eben abgelehnt: in Phoscon gilt ein eigenes
+        this.phoscon = { factory: false, at: this.now() };
+        return null;
+      }
       throw e;
     }
+  }
+
+  /** Werkspasswort in Phoscon prüfen, wenn fällig (Ergebnis zwischengespeichert). Wirft nie. */
+  async _checkPhoscon() {
+    if (!this.reachable || !this.key || typeof this.client.factoryPassword !== 'function') return;
+    // eben selbst entsperrt (unlock): deCONZ nähme jedes Passwort an
+    if (this.now() < this.unlockUntil) return;
+    const p = this.phoscon;
+    const every = p.factory === false ? PHOSCON_OWN_EVERY_MS : PHOSCON_FACTORY_EVERY_MS;
+    if (p.at && this.now() - p.at < every) return;
+    try {
+      const factory = await this.client.factoryPassword(this.key);
+      this.phoscon = { factory: factory === true ? true : factory === false ? false : null, at: this.now() };
+    } catch (e) {
+      this.phoscon = { factory: p.factory, at: this.now() };
+      logger.debug({ code: e.code }, 'radio: phoscon password not checked');
+    }
+  }
+
+  /** Für die Statusseite: gilt in Phoscon noch das Werkspasswort? true | false | null (unbekannt). */
+  phosconFactoryPassword() {
+    return this.reachable ? this.phoscon.factory : null;
   }
 
   // ─── Abfrage ──────────────────────────────────────────────────────────
@@ -260,6 +293,8 @@ class Zigbee {
     } catch (e) {
       this.lastError = { at: this.now(), code: clean(String(e.code || 'error'), 32), message: clean(String(e.message || e), 160) };
     }
+
+    await this._checkPhoscon();
   }
 
   pairing() { return this.now() <= this.pairUntil + PAIR_TAIL_MS; }
@@ -281,6 +316,7 @@ class Zigbee {
     if (!this.reachable) return 'not_running';
     if (!await this._ensureKey(true)) return 'key_needed';
     await this.client.unlock(this.key, 60);
+    this.unlockUntil = this.now() + 65_000;
     return 'accepted';
   }
 
