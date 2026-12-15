@@ -150,7 +150,8 @@ async function startContainer({ envPath, onRestart, config: given }) {
   logger.info({ transport: config.transport, apiPort: config.apiPort, proxyPort: config.proxyPort }, 'Container gateway config loaded');
 
   const attached = createAttachedNetworks({ excludeIfaces: [wireguard.WG_INTERFACE] });
-  const hostGuard = createHostGuard({ attached, blockedNetworks: () => [config.localNetwork] });
+  // §10.5: einzige Ausnahme vom Host-Guard – GC_ALLOW_TARGETS (host:port, höchstens 4)
+  const hostGuard = createHostGuard({ attached, blockedNetworks: () => [config.localNetwork], allowTargets: config.allowTargets || [] });
   const mode = config.transport;
   let bindIp;
   if (mode === 'tunnel') bindIp = config.tunnelIp;
@@ -209,15 +210,17 @@ async function startContainer({ envPath, onRestart, config: given }) {
       bindIp,
       wireguard: mode === 'tunnel' ? wireguard : null,
       hostGuard,
-      probeHostAllowed: async (host) => (await hostGuard.check(host)).ok,
+      probeHostAllowed: async (host, port) => (await hostGuard.check(host, { port })).ok,
       probeTcp: async (host, port) => {
-        const r = await hostGuard.check(host);
+        const r = await hostGuard.check(host, { port });
         return r.ok && (await tcpProbe(r.address, port)).reachable;
       },
       l4ViaSni: mode === 'direct',
       udp: mode === 'tunnel',
       rekey: mode === 'tunnel',
       selfUpdateManaged: true,
+      // §10.3: probe.gw.internal beantwortet der HTTP-Proxy selbst
+      probeName: config.gatewayName || os.hostname(),
       extraApiBindIps: ['127.0.0.1'],
     },
   });

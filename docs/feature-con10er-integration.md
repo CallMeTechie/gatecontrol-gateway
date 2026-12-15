@@ -171,7 +171,53 @@ Richtung Gateway → GateControl in allen Modi: HTTPS an `GC_SERVER_URL` mit `gc
 - Ports im Container: `proxy_port` 8080 (HTTP), `api_port` 9876, `GC_DIRECT_PORT` 8443. CON10ER veröffentlicht nur im Modus direct den Port 8443 auf dem Host.
 - Healthcheck: `GET /api/status` auf `api_port` (lokal), liefert `{"ok":true,"transport":"…","paired":bool,"server_reachable":bool,"version":"…"}`. Ohne `X-Gateway-Token` nur von `127.0.0.1` (auch vor der Kopplung, dann `paired:false`); mit Token (über Tunnel, `api.gw.internal` oder `local_address`) wie bisher der Selbsttest, ergänzt um dieselben Felder. `selfUpdate` antwortet `200 {"ok":true,"skipped":"managed","managed":true}`.
 
-## 8. Tests (Vertragstests)
+## 8. Präzisierungen aus der Server-Umsetzung (V0.1, 15.12.2026)
+
+Beim Bau des GateControl-Servers festgelegt; ergänzt den Vertrag, ohne ihm zu widersprechen. Die Kopien in gatecontrol-gateway und CON10ER sind nachzuziehen.
+
+1. **config_hash (§5.1/§5.3).** Das Paket `@callmetechie/gatecontrol-config-hash` hasht nicht generisch (sein Schema verwirft unbekannte Felder). Ab **1.4.0** kennt es `routes[].paths` (`prefix`, `target_host`, `target_port`, `strip_prefix` als boolean, alle Pflicht, höchstens 32) und oben `profile`, `transport`, `direct: {port}` — alle nullish ohne Vorgabewert, `CONFIG_HASH_VERSION` bleibt 2, alte Hashes bleiben gleich. Der Server schreibt die Felder genau so in die Gateway-Config (Pfade nach `prefix` sortiert) und verlangt `^1.4.0`.
+2. **`GC_DIRECT_PORT`** ist der Port aus `endpoint.port` (Standard 8443). CON10ER veröffentlicht ihn 1:1 (`<port>:<port>`).
+3. **`POST /gateways`** antwortet `201` für ein neues Gateway, `200` für ein vorhandenes `external_ref`. Der Peer-Name ist in GateControl eindeutig; bei Kollision hängt GateControl `-2`, `-3` … an.
+4. **`PATCH /gateways/:id`** mit geändertem `transport` liefert zusätzlich `pairing` (neuer Kopplungscode). Die neue `gateway.env` (bei `tunnel` mit WireGuard-Schlüsseln) holt CON10ER damit über `/api/v1/gateway/pair`. Ein Wechsel nach `direct` wird abgelehnt (`invalid`, `field: transport`), solange UDP-Routen auf das Gateway zeigen.
+5. **`PUT /routes`**: `config_hash` ist der Hash über die gespeicherten RouteSpecs der Installation (nicht der Gateway-Config). Scheitert der Caddy-Abgleich, wird alles zurückgerollt; jede geänderte Route meldet dann `status:"error"`, `code:"invalid"`. Die Domain-Prüfung gilt für jede Route mit `domain` (auch L4). Ein Konflikt mit dem Hostnamen gilt für jede fremde Route mit diesem Namen; innerhalb der Installation nur HTTP ↔ HTTP.
+6. **`route_login` und `ip_allow`** setzt GateControl beim Anlegen und danach nur, wenn CON10ER den Wert ändert. Änderungen in GateControl dazwischen bleiben.
+7. **`locked_field`** in GateControls eigener Routen-API hat deren Format: `{"ok":false,"error":"<Text>","code":"locked_field","field":"<Feld>"}` (HTTP 409). Gesperrt sind auch Ein/Aus (`/toggle`, `/batch`, `/bulk`), Löschen (`DELETE`, `field: route`) und `/relocate`. Ein unveränderter Wert eines gesperrten Felds (das Formular schickt alles) ist erlaubt.
+8. **Heartbeat-Felder** dürfen oben oder unter `telemetry` stehen. `local_address` übernimmt GateControl nur als private IPv4 oder ULA.
+9. **Pools**: Gateways mit `transport=direct` nimmt ein Gateway-Pool nicht als Ziel (ein Caddy-Handler, ein Transport).
+10. **Rekey** (WireGuard-Schlüssel) gibt es nur im Modus tunnel; bei direct/local lehnt der Server ihn ab (`not_tunnel`), das Gateway erneuert stattdessen sein Zertifikat über `POST /api/v1/gateway/cert`.
+11. **Zielnamen** `target.host` erlauben `[a-zA-Z0-9._-]`, also auch `<dienst>.<netz>` mit Unterstrich (z. B. `web.shop-prod_default`).
+
+## 9. Tests (Vertragstests)
 - GateControl: API-Tests für Scope-Grenzen (fremde Installation → 403), Konflikte, gesperrte Felder (409 `locked_field` in der normalen Routen-API für verwaltete Routen), `PUT /routes` idempotent (zweiter Aufruf → alle `unchanged`).
 - Gateway: Router (längster Präfix), Host-Guard (169.254.169.254, 127.0.0.1, Host-IP abgelehnt), SNI-Demux, mTLS ohne/mit falschem Zertifikat abgelehnt.
 - CON10ER: httptest-Mock dieses Vertrags, Abgleich-Diff, Modus-Vorschlag.
+
+## 10. Ergänzungen V0.2 (15.12.2026): Lücken aus dem Mockup-Abgleich
+
+Gilt zusätzlich zu §1–§9, `api_level` bleibt 1. Alle Felder sind additiv. Ein Client erkennt die Ergänzungen an der Capability `con10er-v0.2` in `GET info`. Fehlt sie, zeigt der Client die Werte als „unbekannt“ an.
+
+### 10.1 `GET /info`
+Neu ist `token: {"created_at":"ISO","created_by":"admin","scope":"integration","last_used_at":"ISO|null"}`. Es beschreibt das aufrufende Token.
+
+### 10.2 Gateway-Objekt
+Neu ist `requests_per_minute` (Zahl, Mittel der letzten 5 Minuten aus dem Zugriffslog, über alle verwalteten Routen dieses Gateways; `null`, wenn kein Log vorliegt).
+
+### 10.3 `POST /gateways/:id/check`
+Prüft synchron die Richtung GateControl → Gateway, mit Timeout 10 s. Die Antwort:
+```json
+{"ok":true,
+ "gc_to_gateway":{"ok":true,"latency_ms":23,"error":null},
+ "port_reachable":{"ok":true,"error":null},
+ "probe":{"ok":true,"status":200,"error":null}}
+```
+- `gc_to_gateway`: Ein `mgmtCall` auf `status` über den aktiven Transport (tunnel: Tunnel-IP, direct: mTLS-Endpunkt mit SNI `api.gw.internal`, local: `local_address`).
+- `port_reachable`: nur bei direct, nämlich ob ein TLS-Handshake auf `endpoint.host:port` von GateControl aus gelingt. Bei anderen Modi `null`.
+- `probe`: Das Gateway beantwortet eine Probe-Anfrage auf seinem HTTP-Proxy mit dem Host-Header `probe.gw.internal`, und zwar ohne Weiterleitung, Antwort `200 {"ok":true,"gateway":"<name>"}`. GateControl ruft sie über denselben Weg wie echte Routen ab (Caddy-Upstream bzw. `http.gw.internal`). Damit sind Datenweg und Zertifikat des Gateways geprüft, ohne dass eine öffentliche Route nötig ist.
+- Gateway offline → `503 gateway_offline`, aber trotzdem mit dem Objekt (Felder `ok:false`).
+
+### 10.4 RouteSpec: WAF und TLS für L4
+- `http.waf` (bool, optional): Wie bei `route_login` setzt GateControl `waf_enabled` nur **beim Anlegen** und wenn CON10ER den Wert ändert. Ohne die Lizenz `waf` gilt `status:"applied"` mit dem Hinweis `error:{"code":"license_limit","field":"waf"}` und die Route ohne WAF (kein Fehler für die Route selbst).
+- `l4.tls` (`"none"|"terminate"`, Standard `none`): Bei `terminate` beendet GateControl TLS für `domain` mit einem eigenen ACME-Zertifikat (caddy-l4 `l4_tls_mode=terminate`) und leitet Klartext-TCP ans Gateway weiter. Dafür muss `domain` gesetzt sein und auf GateControl zeigen. Das Ergebnis meldet `tls` wie bei HTTP-Routen. `passthrough` gibt es für verwaltete Routen nicht.
+
+### 10.5 Gateway: freigegebene Ziele außerhalb der Projektnetze
+Als Ausnahme vom Host-Guard (§5.2) darf CON10ER genau eine Adresse freigeben, über die das Gateway die CON10ER-Oberfläche selbst erreicht: `GC_ALLOW_TARGETS=host.docker.internal:8443` in der `gateway.env`. CON10ER schreibt sie dazu; GateControl liefert sie nicht. Erlaubt ist eine kommagetrennte Liste von `host:port`, höchstens 4 Einträge. Erlaubt ist nur genau dieser Port. Die Auflösung von `host.docker.internal` (per `extra_hosts: host-gateway`) darf dabei auch die Bridge-Gateway-IP sein. Metadaten- und Link-Local-Adressen bleiben immer gesperrt.

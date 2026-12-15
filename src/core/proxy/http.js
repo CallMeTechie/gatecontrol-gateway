@@ -35,7 +35,16 @@ function targetUrl(scheme, host, port) {
  * On ECONNREFUSED, if wolMac is present, fires the WoL trigger via
  * onUpstreamUnreachable.
  */
-function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null }) {
+const PROBE_HOST = 'probe.gw.internal';
+
+/** Host (ohne Port) aus X-Gateway-Target-Domain oder Host ist probe.gw.internal. */
+function isProbeRequest(req) {
+  const raw = String(req.headers['x-gateway-target-domain'] || req.headers.host || '').trim().toLowerCase();
+  const host = raw.startsWith('[') ? raw : raw.replace(/:\d+$/, '');
+  return host === PROBE_HOST;
+}
+
+function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null, probeName = null }) {
   // secure:false disables LAN-cert verification. LAN HTTPS targets
   // (DSM on :5001, Proxmox on :8006, router admin UIs, etc.) almost always
   // use self-signed certs — verifying them against a public CA would reject
@@ -163,7 +172,7 @@ function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null }) {
     req.url = sel.url;
     const eff = { ...target, host: sel.host, port: sel.port };
     if (!hostGuard) return cb(eff);
-    hostGuard.check(sel.host).then((r) => {
+    hostGuard.check(sel.host, { port: sel.port }).then((r) => {
       if (r.ok) return cb({ ...eff, host: r.address });
       logger.warn({ domain: req._targetDomain, routeId: target.routeId, target: `${sel.host}:${sel.port}`, address: r.address, reason: r.reason },
         'target_outside_attached_networks — request refused');
@@ -175,6 +184,14 @@ function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null }) {
   };
 
   const server = http.createServer((req, res) => {
+    // Probe of the data path (docs/feature-con10er-integration.md, §10.3):
+    // answered by the gateway itself, nothing is forwarded. Container profile only.
+    if (probeName !== null && isProbeRequest(req)) {
+      delete req.headers['x-gateway-target'];
+      delete req.headers['x-gateway-target-domain'];
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ ok: true, gateway: probeName }));
+    }
     const target = targetFor(req);
     if (!target) {
       res.writeHead(502, { 'Content-Type': 'text/plain' });
@@ -215,4 +232,4 @@ function createHttpProxy({ router, onUpstreamUnreachable, hostGuard = null }) {
   return server;
 }
 
-module.exports = { createHttpProxy, targetUrl };
+module.exports = { createHttpProxy, targetUrl, isProbeRequest, PROBE_HOST };

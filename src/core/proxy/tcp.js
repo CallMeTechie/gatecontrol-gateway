@@ -247,7 +247,7 @@ function pipeGuarded(clientSocket, host, port, hostGuard, ctx = {}) {
   const onEarlyClose = () => { closed = true; };
   clientSocket.once('close', onEarlyClose);
   clientSocket.on('error', () => { closed = true; });
-  hostGuard.check(host).then((r) => {
+  hostGuard.check(host, { port }).then((r) => {
     clientSocket.off('close', onEarlyClose);
     if (closed) return;
     if (!r.ok) {

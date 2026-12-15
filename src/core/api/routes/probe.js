@@ -33,7 +33,7 @@ function createProbeRouter({ lanProbeFn, tcpProbe, isHostAllowed }) {
     // physical LAN. Out-of-scope IPv4 literals are reported as offline with
     // probed_target SET — so the server trusts the verdict (offline) instead
     // of falling back to its loopback probe (which would false-positive).
-    if (target && isHostAllowed && !(await isHostAllowed(target.host))) {
+    if (target && isHostAllowed && !(await isHostAllowed(target.host, target.port))) {
       logger.warn({ host: target.host, port: target.port }, 'probe rejected: out_of_lan_scope');
       return res.json({
         gateway_timestamp: Date.now(),

@@ -125,6 +125,7 @@ async function startCore({ config, envPath, onRestart, hooks = {}, transport, ex
   const httpProxyServer = createHttpProxy({
     router,
     hostGuard: transport.hostGuard || null,
+    probeName: transport.probeName ?? null,
     onUpstreamUnreachable: ext.onUpstreamUnreachable,
   });
   await new Promise((r) => httpProxyServer.listen(config.proxyPort, transport.bindIp, r));

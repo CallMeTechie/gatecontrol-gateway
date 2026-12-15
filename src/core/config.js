@@ -45,6 +45,8 @@ const ContainerSchema = z.object({
   GC_TRANSPORT: z.enum(TRANSPORTS).default('tunnel'),
   GC_DIRECT_PORT: z.coerce.number().int().min(1024).max(65535).default(DEFAULT_DIRECT_PORT),
   GC_LOCAL_NETWORK: z.string().regex(NETWORK_NAME_RE, 'GC_LOCAL_NETWORK must be a Docker network name').default(DEFAULT_LOCAL_NETWORK),
+  // §10.5: host:port[,host:port…], höchstens 4 (Prüfung in parseAllowTargets)
+  GC_ALLOW_TARGETS: z.string().optional(),
   GC_LOCAL_ADDRESS: z.string().regex(/^\d+\.\d+\.\d+\.\d+$/, 'GC_LOCAL_ADDRESS must be IPv4').optional(),
 });
 const ServerSchema = ConfigSchema.pick({
@@ -100,6 +102,7 @@ function parseContainerConfig(kv, env) {
     GC_DIRECT_PORT: pick('GC_DIRECT_PORT'),
     GC_LOCAL_NETWORK: pick('GC_LOCAL_NETWORK'),
     GC_LOCAL_ADDRESS: pick('GC_LOCAL_ADDRESS'),
+    GC_ALLOW_TARGETS: pick('GC_ALLOW_TARGETS'),
   });
   const extra = {
     profile: 'container',
@@ -107,6 +110,8 @@ function parseContainerConfig(kv, env) {
     directPort: c.GC_DIRECT_PORT,
     localNetwork: c.GC_LOCAL_NETWORK,
     localAddress: c.GC_LOCAL_ADDRESS || null,
+    allowTargets: parseAllowTargets(c.GC_ALLOW_TARGETS),
+    gatewayName: kv.GC_GATEWAY_NAME || null,
   };
   if (c.GC_TRANSPORT === 'tunnel') {
     const t = parseTunnelConfig(kv);
@@ -117,6 +122,28 @@ function parseContainerConfig(kv, env) {
   }
   const parsed = ServerSchema.parse(kv);
   return { ...baseFields(parsed), tunnelIp: null, wg: null, ...extra };
+}
+
+const MAX_ALLOW_TARGETS = 4;
+const ALLOW_HOST_RE = /^[a-zA-Z0-9._-]{1,253}$/;
+
+/**
+ * GC_ALLOW_TARGETS (§10.5): kommagetrennte Liste `host:port`, höchstens 4.
+ * Ungültig → Fehler (lieber nicht starten als eine unklare Freigabe).
+ */
+function parseAllowTargets(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return [];
+  const items = String(raw).split(',').map((x) => x.trim()).filter(Boolean);
+  if (items.length > MAX_ALLOW_TARGETS) throw new Error(`GC_ALLOW_TARGETS: at most ${MAX_ALLOW_TARGETS} entries`);
+  return items.map((item) => {
+    const i = item.lastIndexOf(':');
+    const host = i > 0 ? item.slice(0, i) : '';
+    const port = i > 0 ? Number(item.slice(i + 1)) : NaN;
+    if (!ALLOW_HOST_RE.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`GC_ALLOW_TARGETS: invalid entry ${JSON.stringify(item)} (expected host:port)`);
+    }
+    return { host: host.toLowerCase(), port };
+  });
 }
 
 function baseFields(parsed) {
@@ -175,6 +202,6 @@ function isTunnelIpValid(ip) {
 }
 
 module.exports = {
-  loadConfig, parseConfig, parseEnvFile, isRfc1918, isTunnelIpValid, resolveProfile,
+  loadConfig, parseConfig, parseEnvFile, isRfc1918, isTunnelIpValid, resolveProfile, parseAllowTargets,
   PROFILES, TRANSPORTS, DEFAULT_DIRECT_PORT, DEFAULT_LOCAL_NETWORK,
 };

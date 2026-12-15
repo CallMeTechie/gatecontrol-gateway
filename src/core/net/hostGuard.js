@@ -65,7 +65,18 @@ function defaultLookup(host) {
  *   blockedNetworks?: () => string[], lookup?: (host: string) => Promise<Array<{address: string}>>,
  *   defaultGateway?: () => string|null }} opts
  */
-function createHostGuard({ attached, blockedNetworks = () => [], lookup = defaultLookup, defaultGateway = readDefaultGateway }) {
+/**
+ * Freigegebene Ziele (§10.5, GC_ALLOW_TARGETS): `host:port`-Paare, die auch
+ * außerhalb der angehängten Netze erlaubt sind – nur genau dieser Port, nie
+ * Loopback, Link-Local oder Metadaten (ALWAYS_BLOCKED gilt weiter).
+ */
+function normalizeAllowTargets(list) {
+  return (list || []).map((t) => ({ host: String(t.host).toLowerCase(), port: Number(t.port) }));
+}
+
+function createHostGuard({ attached, blockedNetworks = () => [], lookup = defaultLookup, defaultGateway = readDefaultGateway, allowTargets = [] }) {
+  const allowList = normalizeAllowTargets(allowTargets);
+  const isAllowTarget = (host, port) => port !== undefined && allowList.some((t) => t.host === host.toLowerCase() && t.port === Number(port));
   async function rules() {
     const list = await attached.list();
     const blockedNames = new Set(blockedNetworks());
@@ -97,7 +108,7 @@ function createHostGuard({ attached, blockedNetworks = () => [], lookup = defaul
    * → { ok: true, address } | { ok: false, reason, address? }. `family` (4|6)
    * schränkt die Auswahl ein (UDP-Sockets haben eine feste Familie).
    */
-  async function check(host, { family } = {}) {
+  async function check(host, { family, port } = {}) {
     const h = String(host || '').trim().replace(/^\[|\]$/g, '');
     if (!h) return { ok: false, reason: REASON };
     let candidates;
@@ -106,6 +117,15 @@ function createHostGuard({ attached, blockedNetworks = () => [], lookup = defaul
       try { candidates = (await lookup(h)).map((a) => a.address); } catch (_e) { return { ok: false, reason: 'target_unresolvable' }; }
     }
     if (family) candidates = candidates.filter((a) => net.isIP(a) === family);
+    if (isAllowTarget(h, port)) {
+      // freigegebenes Ziel: auch Docker-Host/Bridge-Gateway, aber nie ALWAYS_BLOCKED
+      const allowed = candidates.find((a) => {
+        const ip = /^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(a) ? a.slice(7) : a;
+        return !ALWAYS_BLOCKED.check(ip, famName(ip));
+      });
+      if (allowed) return { ok: true, address: allowed, allowTarget: true };
+      return { ok: false, reason: REASON, address: candidates[0] || null };
+    }
     const r = await rules();
     const address = candidates.find((a) => allowedBy(r, a));
     if (address) return { ok: true, address };
@@ -115,4 +135,4 @@ function createHostGuard({ attached, blockedNetworks = () => [], lookup = defaul
   return { check, REASON };
 }
 
-module.exports = { createHostGuard, firstHost, readDefaultGateway, REASON };
+module.exports = { createHostGuard, firstHost, readDefaultGateway, normalizeAllowTargets, REASON };

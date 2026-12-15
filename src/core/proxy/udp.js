@@ -371,7 +371,7 @@ class UdpProxyManager {
       return s;
     }
     // Container-Profil (5.2): erst prüfen, dann genau die geprüfte Adresse anwählen
-    this._hostGuard.check(target.target_lan_host, { family: type === 'udp6' ? 6 : 4 }).then((r) => {
+    this._hostGuard.check(target.target_lan_host, { family: type === 'udp6' ? 6 : 4, port: target.target_lan_port }).then((r) => {
       if (s.closed) return;
       if (r.ok) { connectTo(r.address); return; }
       logger.warn({ routeId: l.route.id, target: `${target.target_lan_host}:${target.target_lan_port}`, address: r.address, reason: r.reason },
