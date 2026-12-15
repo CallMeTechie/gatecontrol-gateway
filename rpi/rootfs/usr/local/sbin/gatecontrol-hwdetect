@@ -463,6 +463,8 @@ def hardware_profile(zigbee, wlan=None):
         "cameras_start": True,
         # ebenso den Dienst office (gateway-state/office-start → gatecontrol-office.path, docs/print.md)
         "office_start": True,
+        # Fernwartung per SSH: gateway-state/ssh-apply → gatecontrol-ssh.path (docs/deployment/raspberry-pi.md)
+        "ssh_start": True,
         **wlan_part(wlan or []),
         "detected_at": int(time.time() * 1000),
     }

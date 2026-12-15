@@ -283,7 +283,8 @@ Mit `SSH_AUTHORIZED_KEY` (und nur dann) richtet `gatecontrol-settings` ein:
   `/etc/sudoers.d/010_gatecontrol-gcadmin`), **ohne Passwort** (Passwort-Feld `*`, eine
   Passwort-Anmeldung ist unmöglich).
 - `~gcadmin/.ssh/authorized_keys` = genau dieser Schlüssel (eine neue `settings.txt`
-  ersetzt ihn).
+  ersetzt ihn). Eine Zeile mit dem Kommentar `gatecontrol:server` (GateControls Schlüssel,
+  [Fernwartung per SSH](#fernwartung-per-ssh-gatecontrol-schlüssel)) bleibt dabei stehen.
 - `sshd` nur mit Schlüssel: `/etc/ssh/sshd_config.d/01-gatecontrol.conf` mit
   `PubkeyAuthentication yes`, `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
   `PermitRootLogin no`, `AuthenticationMethods publickey`. Die Datei wird vor
@@ -301,6 +302,73 @@ SSH aus wie bisher (oder wie im Imager eingestellt).
 
 Von Hand wiederholen (z. B. nach dem Kopieren einer neuen `settings.txt` per SSH):
 `sudo gatecontrol-settings`.
+
+### Fernwartung per SSH (GateControl-Schlüssel)
+
+Statt eines eigenen Schlüssels kann der Pi auch **GateControls SSH-Schlüssel** bekommen. Dann meldet
+sich ein Administrator aus dem Portal an („Terminal öffnen“ auf der Gateway-Seite), immer durch den
+WireGuard-Tunnel. Nichts davon liegt auf der SD-Karte: der Server schickt nur den **öffentlichen**
+Schlüssel per Config-Pull (`features.ssh`, Teil des Config-Hash). Der private Schlüssel bleibt
+verschlüsselt im Tresor des Servers. Eingeschaltet wird es im Portal: global unter
+Einstellungen › Fernwartung, je Gateway im Tab „Funktionen“ (oder im Pi-Assistenten, Schritt 2 ›
+Erweitert › „GateControl-Schlüssel verwenden“). Standardmäßig ist alles aus.
+
+Ablauf auf dem Pi:
+
+1. Der Gateway-Container (nicht root, read-only) schreibt den Wunsch nach
+   `gateway-state/ssh.want` (KEY=VALUE: `enabled`, `from` = Hub-Adresse im VPN, `listen` = eigene
+   VPN-Adresse, `key` = höchstens zwei `ssh-ed25519`-Zeilen) und legt `gateway-state/ssh-apply` an –
+   nach jedem Start einmal (sshd lauscht auf der VPN-Adresse, die gibt es erst mit dem Tunnel),
+   danach nur bei Änderung.
+2. `gatecontrol-ssh.path` startet `gatecontrol-ssh.service` → Root-Skript
+   **`/usr/local/sbin/gatecontrol-ssh`**. Es liest den Wunsch nie als Shell-Code, prüft jeden
+   Schlüssel wie `SSH_AUTHORIZED_KEY` (hier nur `ssh-ed25519`, ohne Optionen) und die beiden
+   IPv4-Adressen streng und schreibt **nur GateControls Zeile** in `~gcadmin/.ssh/authorized_keys` –
+   mit festen Optionen, die das Skript selbst setzt:
+
+   ```
+   from="192.0.2.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc ssh-ed25519 AAAA…BEISPIEL… gatecontrol:server
+   ```
+
+   Eigene Zeilen bleiben unverändert (verwaltet wird zeilenweise über den Kommentar).
+3. `sshd` nur mit Schlüssel (`01-gatecontrol.conf` wie oben). Ist **kein eigener Schlüssel**
+   eingetragen, lauscht sshd **nur auf der VPN-Adresse**
+   (`/etc/ssh/sshd_config.d/02-gatecontrol-listen.conf`, `ListenAddress`). Kommt ein eigener
+   Schlüssel dazu (`SSH_AUTHORIZED_KEY`), entfernt `gatecontrol-settings` diese Beschränkung wieder.
+4. Ergebnis in `gateway-state/ssh-status` (ohne Geheimnisse): Host-Key-Fingerprint (ed25519),
+   angewendete Schlüssel-Fingerprints, `sshd` an/aus, `listen` (`vpn`/`all`), Zahl der eigenen
+   Schlüssel, Fehlercode. Das Gateway meldet das im Heartbeat
+   (`telemetry.features.ssh`, Fähigkeit `ssh-remote`); der Server **pinnt den Host-Key** daraus.
+
+Ausschalten (Gateway-Seite oder global) nimmt GateControls Zeile beim nächsten Config-Pull wieder
+heraus; ohne eigenen Schlüssel schaltet das Skript sshd dann aus. War SSH schon vor GateControl an
+(z. B. über den Imager), bleibt es an und ohne `ListenAddress`-Beschränkung.
+
+Erneuern: Während einer Schlüssel-Erneuerung stehen kurz **zwei** GateControl-Zeilen in
+`authorized_keys` (alt und neu). Sobald jedes eingeschaltete Gateway den neuen Fingerprint meldet,
+löscht der Server den alten – der nächste Pull nimmt die alte Zeile heraus.
+
+Von Hand prüfen:
+
+```bash
+sudo cat /opt/gatecontrol-gateway/gateway-state/ssh-status
+journalctl -u gatecontrol-ssh -b
+sudo cat ~gcadmin/.ssh/authorized_keys
+```
+
+| Fehlercode im Status | Bedeutung |
+|---|---|
+| `listen_missing` | Die VPN-Adresse liegt (noch) auf keiner Schnittstelle – Tunnel prüfen; der nächste Start wendet es erneut an |
+| `key_invalid`, `want_invalid`, `from_invalid`, `listen_invalid` | Der Wunsch war ungültig – SSH über GateControl bleibt aus |
+| `sshd_missing` | `openssh-server` fehlt (Proxmox-LXC: `apt-get install openssh-server`) |
+| `sshd_config_failed` | `sshd -t` meldet einen Fehler – Konfiguration am Bildschirm prüfen |
+
+**Proxmox-LXC (nativ):** Der Gateway-Dienst läuft dort als root und ruft dasselbe Skript direkt auf
+(ohne Path-Unit). Es gilt **nur für den LXC**, nie für den Proxmox-Host. Lief SSH im LXC schon vorher,
+ändert GateControl dessen globale Einstellungen nicht (gcadmin hat ohnehin kein Passwort).
+**Docker und Synology:** Der Container darf den SSH-Zugang des Rechners nicht ändern – dort trägt man
+GateControls öffentliche Zeile selbst ein (das Portal bietet „Zeile kopieren“ bzw. einmalig per
+Passwort), die Fähigkeit `ssh-remote` wird nicht gemeldet.
 
 ---
 
@@ -476,14 +544,15 @@ weg – das schont die SD-Karte. Für dauerhafte Logs in
 | `/opt/gatecontrol-gateway/deconz/` | deCONZ-Daten |
 | `/opt/gatecontrol-gateway/update.sh` | = `deploy/update.sh` |
 | `/usr/local/sbin/gatecontrol-start`, `gatecontrol-hwdetect`, `gatecontrol-settings` | Start/Einrichtung, Funkmodul-Erkennung, `settings.txt` (WLAN, Zeitzone, SSH) |
+| `/usr/local/sbin/gatecontrol-ssh` + `gatecontrol-ssh.path` | Fernwartung per SSH mit GateControls Schlüssel (`gateway-state/ssh.want` → `ssh-status`) |
 | `/var/lib/gatecontrol/` | Stand von `gatecontrol-settings` (WLAN-SSID als Hash, SSH-Fingerprint – keine Geheimnisse) |
 | `/boot/firmware/gatecontrol/` | `LIESMICH.txt`, `settings.txt`, `STATUS.txt`; hierher kommt die `gateway.env` |
 
 System: Docker Engine + Compose-Plugin aus dem offiziellen Docker-Repository
 (Signaturschlüssel per Fingerprint gepinnt), Log-Rotation für alle Container
 (`json-file`, 3 × 10 MB), zram-Swap, Journal im RAM, `unattended-upgrades`, cloud-init
-für die Imager-Einstellungen. Kein Standard-Passwort; SSH nur über den Imager oder
-`SSH_AUTHORIZED_KEY` (dann nur mit Schlüssel).
+für die Imager-Einstellungen. Kein Standard-Passwort; SSH nur über den Imager,
+`SSH_AUTHORIZED_KEY` oder die Fernwartung per SSH aus dem Portal (dann nur mit Schlüssel).
 
 Gebaut wird mit dem offiziellen [pi-gen](https://github.com/RPi-Distro/pi-gen)
 (Commit gepinnt in `rpi/versions.env`) auf einem nativen arm64-Runner – siehe `rpi/`

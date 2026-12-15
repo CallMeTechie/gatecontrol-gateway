@@ -178,6 +178,7 @@ class DetectTest(unittest.TestCase):
         self.assertIs(p["ai_start"], True)
         self.assertIs(p["cameras_start"], True)
         self.assertIs(p["office_start"], True)
+        self.assertIs(p["ssh_start"], True)
         self.assertIsInstance(p["cpu_cores"], int)
         # ZIGBEE=off: ohne Gerät trotzdem gemeldet (das Gateway soll es wissen), ohne Modul und auto: nichts
         off = hw.hardware_profile({"kind": "zigbee", "device": None, "detected": False, "enabled": False, "mode": "off"})
