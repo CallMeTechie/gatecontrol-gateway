@@ -3,7 +3,7 @@
   "testRunner": "tap",
   "tap": {
     "testFiles": ["tests/**/*.test.js"],
-    "nodeArgs": ["--test-force-exit", "-r", "{{hookFile}}", "{{testFile}}"],
+    "nodeArgs": ["--test-reporter=tap", "--test-force-exit", "-r", "{{hookFile}}", "{{testFile}}"],
     "forceBail": true
   },
   "coverageAnalysis": "perTest",
