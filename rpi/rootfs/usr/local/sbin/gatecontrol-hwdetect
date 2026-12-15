@@ -465,6 +465,9 @@ def hardware_profile(zigbee, wlan=None):
         "office_start": True,
         # Fernwartung per SSH: gateway-state/ssh-apply → gatecontrol-ssh.path (docs/deployment/raspberry-pi.md)
         "ssh_start": True,
+        # Firmware-Update des RaspBee II: Reset über GPIO17 durch den Host, nur auf Anfrage
+        # (gateway-state/raspbee-reset → gatecontrol-raspbee-reset.path, docs/radio.md)
+        "raspbee_reset": True,
         **wlan_part(wlan or []),
         "detected_at": int(time.time() * 1000),
     }

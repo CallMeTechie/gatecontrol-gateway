@@ -321,7 +321,7 @@ jobs:
       - name: Tests
         # Glob in einfachen Anführungszeichen, Node löst es selbst auf: Node 22/24 nehmen
         # `tests/` als Modul statt als Ordner („Cannot find module“). Gleicher Aufruf wie
-        # `npm test`, release.yml und stryker.conf.json. pipefail: sonst verschluckt `tee`
+        # `npm test` und release.yml (stryker.conf.json: gleiches Glob). pipefail: sonst verschluckt `tee`
         # den Fehlercode.
         shell: bash
         run: |
@@ -409,7 +409,13 @@ jobs:
         run: bash tests/live/umwandeln-image.sh gc-umwandeln-test
 
   mutation:
+    # Stryker mit dem TAP-Runner (stryker.conf.json): je Testdatei ein eigener Node-Prozess,
+    # Abdeckung je Testdatei – ein Mutant läuft nur gegen die Testdateien, die seine Zeile
+    # erreichen (statt der ganzen Suite mit ffmpeg/LibreOffice/OCR je Mutant). Die ganze
+    # Suite läuft einmal im Probelauf; dafür bleiben die Programme unten installiert.
+    # Ein Lauf dauert so wenige Minuten; das Zeitlimit fängt Hänger ab, bevor der Runner verhungert.
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: unit
     # Run only when critical files change OR when PR has "mutation-test" label
     # (prevents feedback loop from chore: bump commits, doc-only pushes)

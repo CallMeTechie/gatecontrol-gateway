@@ -28,6 +28,9 @@
 // error } aus dem Feld „update“ des Geräts; { ota: 'check' | 'update' } geht
 // an bridge/request/device/ota_update/…, die Antwort kommt über
 // bridge/response/device/ota_update/….
+// Anfragen mit Antwort (Touchlink: bridge/request/touchlink/scan|identify|
+// factory_reset) tragen ein eigenes Feld „transaction“; die Antwort unter
+// bridge/response/… mit derselben Kennung löst sie auf (request()).
 // Thermostate, nur was ihr Expose anbietet (Merkmal z2m-thermostat-ext): caps.
 // presets (enum „preset“, beschreibbar), caps.boost (binär boost_heating oder
 // boost), caps.boostTime { min, max, step, unit } (numerisch boost_time),
@@ -387,6 +390,7 @@ class Zigbee2Mqtt {
     this.lastReport = 0;
     this.reportTimer = null;
     this.account = null;
+    this.pendingReq = new Map(); // transaction → { resolve }
   }
 
   /** Den MQTT-Broker des Gateways anhängen (src/edge/gatewayLink.js, nur mit dem Edge-Volume). */
@@ -500,6 +504,7 @@ class Zigbee2Mqtt {
     if (rest === 'bridge/info') return this._info(text);
     if (rest === 'bridge/devices') return this._devices(text);
     if (rest === 'bridge/event') return this._event(text);
+    if (rest.startsWith('bridge/response/') && this._answer(text)) return;
     if (rest.startsWith(OTA_TOPIC)) return this._otaResponse(rest.slice(OTA_TOPIC.length), text);
     if (rest.startsWith('bridge/')) return;
     let name = rest;
@@ -612,6 +617,41 @@ class Zigbee2Mqtt {
       this.recent = this.recent.slice(0, MAX_RECENT);
     }
     if (j.type === 'device_leave') this.recent = this.recent.filter((r) => r.mac !== mac);
+  }
+
+  /** Antwort auf eine eigene Anfrage (request()): true, wenn sie zu einer wartenden gehört. */
+  _answer(text) {
+    if (!this.pendingReq.size) return false;
+    let j;
+    try { j = JSON.parse(text); } catch { return false; }
+    const t = j && typeof j.transaction === 'string' ? j.transaction : null;
+    const p = t && this.pendingReq.get(t);
+    if (!p) return false;
+    this.pendingReq.delete(t);
+    p.resolve(j);
+    return true;
+  }
+
+  /**
+   * Anfrage an zigbee2mqtt mit Antwort: bridge/request/<action> → bridge/response/<action>.
+   * → { status: 'ok' | 'error', data, error } (Wurf mit code not_running | timeout).
+   */
+  request(action, body = {}, timeoutMs = 30_000) {
+    if (!this.running()) return Promise.reject(Object.assign(new Error('not running'), { code: 'not_running' }));
+    const transaction = 'gc-' + crypto.randomBytes(6).toString('hex');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingReq.delete(transaction);
+        reject(Object.assign(new Error('no answer from zigbee2mqtt'), { code: 'timeout' }));
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      this.pendingReq.set(transaction, { resolve: (j) => { clearTimeout(timer); resolve(j); } });
+      this._publish(`${BASE}/bridge/request/${action}`, { ...body, transaction }).catch((e) => {
+        clearTimeout(timer);
+        this.pendingReq.delete(transaction);
+        reject(e);
+      });
+    });
   }
 
   async _publish(topic, body) {
