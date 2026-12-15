@@ -9,10 +9,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { createDeconzClient, DEFAULT_AUTH } = require('../src/radio/deconz');
 const { Zigbee } = require('../src/radio/zigbee');
 
-const KEY = 'OWNKEY123456';
+// eigener Schlüssel und Probeschlüssel zur Laufzeit erzeugt (kein festes schlüsselartiges Literal im Repo)
+const KEY = crypto.randomBytes(6).toString('hex').toUpperCase();
+const probeKey = (n) => `P${n}` + crypto.createHash('sha256').update(`${KEY}:${n}`).digest('hex').slice(0, 10).toUpperCase();
 
 /** deCONZ zum Nachstellen: Passwort, entsperrt, Liste der Aufrufe. */
 function fakeSend({ password = 'delight', unlocked = false } = {}) {
@@ -23,7 +26,7 @@ function fakeSend({ password = 'delight', unlocked = false } = {}) {
     if (method === 'POST' && p === '/api') {
       const auth = headers && headers.Authorization;
       const good = auth === 'Basic ' + Buffer.from('delight:' + password).toString('base64');
-      if (good || unlocked) { n += 1; return { status: 200, json: [{ success: { username: 'PROBE' + n + 'ABCDEF' } }] }; }
+      if (good || unlocked) { n += 1; return { status: 200, json: [{ success: { username: probeKey(n) } }] }; }
       return { status: 403, json: [{ error: { type: 101, address: '/', description: 'link button not pressed' } }] };
     }
     if (method === 'DELETE') return { status: 200, json: [{ success: p }] };
@@ -41,7 +44,7 @@ describe('deCONZ client: factory password of Phoscon', () => {
     assert.equal(posts[0].auth, DEFAULT_AUTH);
     assert.notEqual(posts[1].auth, DEFAULT_AUTH, 'second request with a wrong password');
     const del = f.calls.filter((x) => x.method === 'DELETE');
-    assert.deepEqual(del.map((x) => x.path), [`/api/${KEY}/config/whitelist/PROBE1ABCDEF`]);
+    assert.deepEqual(del.map((x) => x.path), [`/api/${KEY}/config/whitelist/${probeKey(1)}`]);
   });
 
   it('own password set → false, nothing created, nothing to delete', async () => {
