@@ -3,6 +3,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const tls = require('node:tls');
 const https = require('node:https');
 const net = require('node:net');
 const crypto = require('node:crypto');
@@ -29,7 +30,16 @@ function derLength(n) {
 const tlv = (tag, content) => Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
 const seq = (...items) => tlv(0x30, Buffer.concat(items));
 const derSet = (...items) => tlv(0x31, Buffer.concat(items));
-const derInt = (buf) => tlv(0x02, buf);
+// DER INTEGER, always in the minimal form DER demands: OpenSSL refuses a
+// redundant leading 0x00 (one followed by a byte < 0x80) as "illegal padding"
+// (ERR_OSSL_ASN1_ILLEGAL_PADDING), and a set top bit would make it negative.
+// Only for non-negative values, which is all a certificate needs here.
+const derInt = (buf) => {
+  let start = 0;
+  while (start < buf.length - 1 && buf.readUInt8(start) === 0x00 && buf.readUInt8(start + 1) < 0x80) start++;
+  const body = buf.subarray(start);
+  return tlv(0x02, body[0] & 0x80 ? Buffer.concat([Buffer.from([0x00]), body]) : body);
+};
 const bitString = (buf) => tlv(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
 const octetString = (buf) => tlv(0x04, buf);
 const printable = (s) => tlv(0x13, Buffer.from(s, 'ascii'));
@@ -58,7 +68,9 @@ function oid(dotted) {
 
 const SHA256_WITH_RSA = seq(oid('1.2.840.113549.1.1.11'), DER_NULL);
 
-function makeSelfSignedCert(commonName) {
+// serial: 8 random bytes by default; derInt() encodes them as a positive DER
+// INTEGER whatever the bytes are (a leading 0x00 or a set top bit included).
+function makeSelfSignedCert(commonName, { serial = crypto.randomBytes(8) } = {}) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const spki = publicKey.export({ type: 'spki', format: 'der' });
 
@@ -72,8 +84,7 @@ function makeSelfSignedCert(commonName) {
 
   const tbs = seq(
     tlv(0xa0, derInt(Buffer.from([0x02]))),            // version v3
-    // serial: positive INTEGER (leading bit cleared so DER reads it unsigned)
-    derInt(Buffer.concat([Buffer.from([crypto.randomBytes(1)[0] & 0x7f]), crypto.randomBytes(7)])),
+    derInt(serial),
     SHA256_WITH_RSA,
     name,                                              // issuer == subject
     seq(utcTime(notBefore), utcTime(notAfter)),
@@ -148,6 +159,27 @@ function wsHandshake(port, domain) {
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', r));
 
 // ---------------------------------------------------------------------------
+
+// Regression guard for the fixture itself: a serial whose first byte is 0x00
+// once came out as non-minimal DER (1 in 256 runs) and OpenSSL refused the
+// certificate, cancelling the whole pinning suite before any pin was checked.
+describe('self-signed certificate fixture', () => {
+  const serials = {
+    'leading 0x00, next byte < 0x80': [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+    'several leading 0x00 bytes': [0x00, 0x00, 0x00, 0x7f, 0x04, 0x05, 0x06, 0x07],
+    'leading 0x00, next byte >= 0x80': [0x00, 0x80, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+    'top bit set': [0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+  };
+  for (const [label, bytes] of Object.entries(serials)) {
+    it(`loads into a TLS context with serial ${label}`, () => {
+      const f = makeSelfSignedCert('gatecontrol-lan-backend', { serial: Buffer.from(bytes) });
+      assert.doesNotThrow(() => tls.createSecureContext({ key: f.key, cert: f.cert }));
+      const x509 = new crypto.X509Certificate(f.cert);
+      assert.equal(BigInt(`0x${x509.serialNumber}`), BigInt(`0x${Buffer.from(bytes).toString('hex')}`));
+      assert.equal(x509.fingerprint256.replace(/:/g, '').toLowerCase(), f.fingerprint);
+    });
+  }
+});
 
 describe('normalizeFingerprint', () => {
   const hex = 'a'.repeat(64);
