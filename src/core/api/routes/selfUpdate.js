@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const { rateLimit } = require('express-rate-limit');
 const fs = require('node:fs/promises');
 const fssync = require('node:fs');
 const path = require('node:path');
@@ -20,6 +21,12 @@ function lastRequestAt() { return _lastRequestAt; }
  */
 function createSelfUpdateRouter({ stateDir, managed = false }) {
   const router = express.Router();
+  // The server pushes at most a handful of requests; anything more is noise
+  // (and every request touches the state directory).
+  router.use('/self-update', rateLimit({
+    windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false,
+    message: { error: 'rate_limited' },
+  }));
   router.post('/self-update', async (req, res) => {
     if (managed) {
       logger.info('Self-update requested — this gateway is managed by CON10ER, nothing to do');

@@ -47,7 +47,7 @@ describe('direct transport: mTLS listener with SNI demux', () => {
   let backend; let tcpEcho; let httpProxy; let apiServer; let direct; let port;
 
   before(async () => {
-    backend = http.createServer((req, res) => res.end(`backend ${req.headers.host} ${req.url}`));
+    backend = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end(`backend ${req.headers.host} ${req.url}`); });
     await new Promise((r) => backend.listen(0, '127.0.0.1', r));
     tcpEcho = net.createServer((s) => s.pipe(s));
     await new Promise((r) => tcpEcho.listen(0, '127.0.0.1', r));

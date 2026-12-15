@@ -78,7 +78,7 @@ describe('http proxy: path routes end to end', () => {
   });
 
   before(async () => {
-    const mk = (name) => http.createServer((req, res) => res.end(`${name} ${req.url}`));
+    const mk = (name) => http.createServer((req, res) => { res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end(`${name} ${req.url}`); });
     backends = [mk('web'), mk('api'), mk('v2')];
     const [pWeb, pApi, pV2] = await Promise.all(backends.map(listen));
     const router = new Router();
