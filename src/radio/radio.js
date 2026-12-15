@@ -11,6 +11,11 @@
 // Thread mit einem anderen Stick. Passt nur ein Stick, meldet Thread „stick_busy“.
 // In GateControl lässt sich je Stick von Hand festlegen, wofür er dient
 // (features.radio.sticks, Capability radio-stick-assign) – das geht vor.
+//
+// Touchlink (touchlink.js, Capability radio-touchlink) und das Firmware-Update
+// des deCONZ-Funkmoduls (firmware.js, Capability radio-firmware) hängen hier an:
+// Während eines Firmware-Updates sagt das Gateway Anlernen, Entsperren und
+// Touchlink mit 409 firmware_update ab.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -24,6 +29,8 @@ const { BleScanner } = require('./ble');
 const { ContactFeed } = require('./contacts');
 const { BleKeyStore } = require('./blekeys');
 const { createDeconzClient } = require('./deconz');
+const { Touchlink } = require('./touchlink');
+const { FirmwareUpdater } = require('./firmware');
 const { loop } = require('../features/status');
 const logger = require('../logger');
 
@@ -153,7 +160,7 @@ function stickNote(s, use, { a, stack, zigbeeOn, threadOn }) {
 
 class RadioService {
   constructor({ reporter = null, stateDir = null, ctlDir = '/gc-radio', sysRoot = '/sys', devRoot = '/dev', procRoot = '/proc', client = createDeconzClient(), now = Date.now, ble = null,
-    z2m = null, thread = null, keys = null, serverUrl = null, apiToken = null, getInfra = lanInterface }) {
+    z2m = null, thread = null, keys = null, serverUrl = null, apiToken = null, getInfra = lanInterface, firmware = null, touchlink = null, sleep }) {
     Object.assign(this, { stateDir, sysRoot, devRoot, now, getInfra });
     this.cfg = normalizeRadio(undefined);
     this.hostProfile = null;
@@ -164,6 +171,12 @@ class RadioService {
     this.z2m = z2m || new Zigbee2Mqtt({ stateDir, ctlDir, reporter, now, askHost });
     this.thread = thread || new ThreadBorderRouter({ ctlDir, now, procRoot, askHost });
     for (const x of [this.z2m, this.thread]) if (!x.askHost) x.askHost = askHost;
+    this.client = client;
+    this.firmware = firmware || new FirmwareUpdater({ zigbee: this.zigbee, client, stateDir, ctlDir, now, ...(sleep ? { sleep } : {}),
+      hostProfile: () => this.hostProfile, busy: () => this.touchlink.state !== 'idle' });
+    this.touchlink = touchlink || new Touchlink({ stack: () => this.cfg.stack, zigbee: this.zigbee, z2m: this.z2m, client, now, ...(sleep ? { sleep } : {}),
+      locked: () => this.firmware.active(), kick: () => this._kick() });
+    this.resumed = false;
     this.keys = keys || new BleKeyStore({ serverUrl, apiToken, stateDir });
     this.ble = ble || new BleScanner({ reporter, now, keys: this.keys });
     if (!this.ble.keys) this.ble.keys = this.keys;
@@ -171,7 +184,7 @@ class RadioService {
     this.assigned = assignSticks([], { z2m: false, thread: false, deconzStick: null });
     this.started = false;
     this.detectLoop = loop(() => this.refresh(), () => DETECT_MS);
-    this.zigbeeLoop = loop(() => this._tick(), () => (this.zigbee.pairing() || this.z2m.pairing() ? PAIR_MS : ZIGBEE_MS));
+    this.zigbeeLoop = loop(() => this._tick(), () => (this.zigbee.pairing() || this.z2m.pairing() || this.firmware.active() || this.touchlink.state !== 'idle' ? PAIR_MS : ZIGBEE_MS));
     // Fensterkontakte für Edge-Teile (contacts.js, Capability radio-contacts): Bluetooth und zigbee2mqtt
     this.contacts = new ContactFeed({
       now,
@@ -239,8 +252,12 @@ class RadioService {
   }
 
   async _tick() {
-    await this.zigbee.tick();
+    if (!this.firmware.running) await this.zigbee.tick();   // während des Updates fragt firmware.js selbst
     await this.thread.tick();
+    if (this._z2m()) return;
+    // nach dem Start: ein unterbrochenes Firmware-Update fortsetzen (einmal, sobald der Zustand bekannt ist)
+    if (!this.resumed) { this.resumed = true; this.firmware.resume(); }
+    if (!this.firmware.active()) this.firmware.check();      // „Update verfügbar“: einmal am Tag
   }
 
   /** features.radio aus dem Config-Pull (undefined = älterer Server: Zigbee automatisch, Rest aus). */
@@ -283,6 +300,45 @@ class RadioService {
       if (r === 'accepted') this._kick();
       return r;
     } catch (e) { logger.warn({ err: e.message }, 'radio: pairing not started'); return 'failed'; }
+  }
+
+  // ─── Touchlink (touchlink.js) ─────────────────────────────────────────
+  /** action: scan | identify | reset → 'accepted' | 'busy' | 'not_running' | 'key_needed' | 'firmware_update' | 'not_found' */
+  async requestTouchlink(action, body) {
+    if (!this.zigbee.want() && !this.z2m.wanted) return 'not_running';
+    try {
+      if (action === 'scan') return await this.touchlink.scan();
+      if (action === 'identify') return await this.touchlink.identify(body && body.ieee);
+      if (action === 'reset') return await this.touchlink.reset(body && body.ieee);
+      return 'invalid';
+    } catch (e) { logger.warn({ err: e.message }, 'radio: touchlink not started'); return 'failed'; }
+  }
+  touchlinkResult() { return this.touchlink.result(); }
+
+  // ─── Firmware des Funkmoduls (firmware.js) ────────────────────────────
+  /** → 'accepted' | 'busy' | 'no_update' | 'not_deconz' | … (firmware.start) */
+  async requestFirmwareUpdate(body) {
+    if (this._z2m()) return 'not_deconz';
+    try {
+      const r = await this.firmware.start({ version: body && body.version });
+      if (r === 'accepted') this._kick();
+      return r;
+    } catch (e) { logger.warn({ err: e.message }, 'radio: firmware update not started'); return 'failed'; }
+  }
+  async firmwareStatus(force = false) {
+    if (!this._z2m() && !this.firmware.running) await this.zigbee.tick();
+    if (!this._z2m()) this.firmware.check(force);
+    return { ...this._firmwareTelemetry(), backupList: this.firmware.backups() };
+  }
+  firmwareBackup(id) { return this.firmware.backupFile(id); }
+
+  _firmwareTelemetry() {
+    if (this._z2m()) {
+      // zigbee2mqtt: nur anzeigen, was der Stick meldet – Updates macht GateControl dort nicht
+      const t = this.z2m.telemetry();
+      return { module: t.model, installed: t.firmware, latest: null, available: false, checkedAt: null, canUpdate: false, reason: 'not_deconz', job: null, backups: 0, lastBackupAt: null };
+    }
+    return this.firmware.telemetry();
   }
 
   async requestUnlock() {
@@ -346,7 +402,8 @@ class RadioService {
         .slice(0, 8),
       // von Hand festgelegte Sticks, die gerade nicht eingesteckt sind
       missing: this.cfg.sticks.filter((e) => e.use !== 'none' && !this.found.sticks.some((s) => s.id === e.id)).slice(0, 8).map((e) => ({ id: e.id, use: e.use })),
-      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack },
+      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack, firmwareUpdate: this._firmwareTelemetry() },
+      touchlink: this.touchlink.telemetry(),
       zigbee2mqtt: this._z2m() ? this.z2m.telemetry() : null,
       ble: { ...this.ble.telemetry(), keys: this.keys.size },
       thread: { sticks: thread.length, models: thread.map((s) => s.model).slice(0, 4), otbr: this.cfg.thread, ...this.thread.telemetry() },
@@ -356,7 +413,8 @@ class RadioService {
   /** Frischer Zustand für den Reiter „Funk“ (inkl. der Sensor- und Geräteliste). */
   async status() {
     await this._tick();
-    return { ...this.featureTelemetry(), bleSensors: this.ble.list().slice(0, 24), zigbeeDevices: this._z2m() ? this.z2m.list().slice(0, 64) : [] };
+    return { ...this.featureTelemetry(), bleSensors: this.ble.list().slice(0, 24), zigbeeDevices: this._z2m() ? this.z2m.list().slice(0, 64) : [],
+      touchlinkResult: this.touchlink.result(), zigbeeBackups: this._z2m() ? [] : this.firmware.backups() };
   }
 }
 

@@ -16,7 +16,9 @@ deCONZ; mit `stack: "zigbee2mqtt"` läuft zigbee2mqtt, außer `zigbee` ist
 automatisch, Bluetooth und Thread aus. Capability `radio` (zigbee2mqtt, Thread
 und Sensor-Schlüssel zusätzlich `radio-stacks`, Sticks von Hand festlegen
 `radio-stick-assign`), Zustand in `telemetry.features.radio` (`stack`,
-`sticks[].use`, `sticks[].choice`, `missing`, `zigbee`, `zigbee2mqtt`, `ble`, `thread`).
+`sticks[].use`, `sticks[].choice`, `missing`, `zigbee` (mit `firmwareUpdate`), `zigbee2mqtt`, `ble`, `thread`, `touchlink`).
+Touchlink und das Firmware-Update des Funkmoduls: Capabilities `radio-touchlink` und
+`radio-firmware` (Abschnitte unten).
 
 **Ein Stick bedient genau einen Funk.** Ohne Wahl von Hand (Standard
 „Automatisch“) bekommt zuerst Zigbee (der gewählte Dienst) einen Stick, dann
@@ -91,12 +93,115 @@ Management-API (über den Tunnel, `X-Gateway-Token`):
 | `POST /api/radio/zigbee/retry {}` | 202 – Schlüssel neu holen |
 | `POST /api/radio/zigbee/remove { ieee }` | zigbee2mqtt: 202; 400; 404 `not_found`; 409 `not_running` – Gerät abmelden (`bridge/request/device/remove`) |
 | `POST /api/radio/zigbee/set { ieee, set }` | zigbee2mqtt: 202; 400 (`invalid_request`: Gerät kann das nicht); 404; 409 – `set` `{ on, bri 0…100, ct, xy, hue 0…65535, sat 0…254, cover, pos }` → `zigbee2mqtt/<Name>/set`; ein Kanal `{ on, channel }` (→ `state_<Kanal>`), ein Thermostat `{ setpoint, mode, preset, boost, boost_time, window_detection, window_open }`; `{ ota: check \| update }` → `zigbee2mqtt/bridge/request/device/ota_update/…` |
+| `POST /api/radio/zigbee/touchlink/scan {}` | 202; 409 `not_running` \| `key_needed` \| `busy` \| `firmware_update`; 503 – Touchlink-Suche (≈ 15 s, zigbee2mqtt bis 2 Min.), siehe „Touchlink“ |
+| `POST /api/radio/zigbee/touchlink/result {}` | 200 `{ touchlink: { state, scannedAt, results[], last, error } }` |
+| `POST /api/radio/zigbee/touchlink/identify { ieee }` | 202; 400; 404 `not_found` (nicht in der letzten Suche); 409 wie `scan` – Lampe blinken lassen |
+| `POST /api/radio/zigbee/touchlink/reset { ieee }` | 202; 400; 404; 409 – Lampe auf Werkseinstellung, danach Anlernen 60 s von selbst |
+| `POST /api/radio/zigbee/firmware/status { check? }` | 200 `{ firmware }` (wie `telemetry.features.radio.zigbee.firmwareUpdate`, dazu `backupList`) |
+| `POST /api/radio/zigbee/firmware/update { version }` | 202; 400 (`version` nicht `0x` + 8 Hex); 409 `busy` \| `no_update` \| `not_running` \| `key_needed` \| `service_outdated` \| `no_flasher` \| `unknown_module` \| `not_deconz`; 503 – siehe „Firmware des Funkmoduls“ |
+| `POST /api/radio/zigbee/backup/download { id }` | 200 `application/gzip` (`Cache-Control: no-store`); 400; 404 – Sicherung des Zigbee-Netzes (enthält den Netzschlüssel) |
 | `POST /api/radio/thread/form { name? }` | 202; 409 `not_running` \| `has_network` – neues Thread-Netz (Rest zufällig) |
 | `POST /api/radio/thread/join { dataset }` | 202; 400; 409 – aktiver Datensatz eines anderen Border Routers (TLV-Hex), nie im Log |
 | `POST /api/radio/thread/dataset {}` | 200 `{ dataset }` (TLV-Hex, `Cache-Control: no-store`); 409 `not_running` \| `no_network` – für Matter-Controller, nie in der Telemetrie |
 
 Mit `stack: "zigbee2mqtt"` antwortet `pair` über `zigbee2mqtt/bridge/request/permit_join`
-(`{ time }`), `unlock` mit 409 (es gibt keinen deCONZ-Schlüssel).
+(`{ time }`), `unlock` mit 409 (es gibt keinen deCONZ-Schlüssel). Während eines
+Firmware-Updates sagen `pair`, `unlock` und Touchlink mit 409 `firmware_update` ab.
+
+## Touchlink
+
+Capability `radio-touchlink`. Holt eine Lampe aus einem anderen Zigbee-Netz (Hue-Bridge,
+IKEA-Gateway …) ohne fünfmal Aus- und Einschalten: suchen → blinken lassen →
+zurücksetzen → das Gateway öffnet das eigene Netz von selbst 60 s (`permitUntil` in
+`zigbee` bzw. `zigbee2mqtt` wie bei „Anlernen“). Touchlink hat absichtlich eine sehr
+kurze Reichweite (≈ 50 cm); es läuft immer nur eine Aktion.
+
+| Stack | Suchen | Blinken / Zurücksetzen |
+|---|---|---|
+| deCONZ | `POST /api/<key>/touchlink/scan`, dann `GET …/touchlink/scan` bis `scanstate: idle` (deCONZ verlässt dafür kurz das eigene Netz) | `POST …/touchlink/<id>/identify` bzw. `…/reset` (`<id>` aus der Suche, nach außen nur die IEEE-Adresse); danach 8 s warten, dann Anlernen (bis zu 3 Versuche) |
+| zigbee2mqtt | `bridge/request/touchlink/scan` (Antwort `data.found[{ ieee_address, channel }]`, Feld `transaction`) | `bridge/request/touchlink/identify` bzw. `…/factory_reset` mit `{ ieee_address, channel }` |
+
+* **Treffer** (`results`, höchstens 16, stärkstes Signal zuerst, 30 Min. gültig):
+  `{ ieee (aa:bb:…), channel, rssi, signal: strong|medium|weak|null, panId, factoryNew,
+  own, manufacturer, model, name }`. RSSI/PAN-ID/factoryNew liefert nur deCONZ.
+  `own: true` = die Lampe gehört schon zu diesem Gateway (in der Geräteliste oder gleiche
+  PAN-ID) – GateControl blendet sie aus. Hersteller/Modell nur, wenn die Lampe im eigenen
+  Netz bekannt ist, sonst Hersteller nur bei sicherer Adresse (Philips, OSRAM, LEDVANCE).
+* **Zustand** `telemetry.features.radio.touchlink`: `{ state: idle|scanning|identifying|
+  resetting, found, foreign, scannedAt, last: { action, ieee, ok, at, error? }, error:
+  { code, at } }`; die Treffer selbst nur in `…/touchlink/result` und `POST /api/radio/status`
+  (`touchlinkResult`). Fehlercodes: `busy` (deCONZ sucht schon), `timeout`, `z2m_error`,
+  `reset_failed`, `pair_failed` (zurückgesetzt, aber Anlernen ging nicht auf).
+
+## Firmware des Funkmoduls
+
+Capability `radio-firmware`. Aktualisiert die Firmware von **RaspBee II, ConBee II und
+ConBee III** (nur mit deCONZ). Andere Sticks (zigbee2mqtt): GateControl zeigt nur die
+Version, die zigbee2mqtt meldet (`reason: not_deconz`).
+
+* **Nur auf Knopfdruck.** Einmal am Tag (und wenn sich die Version ändert) vergleicht das
+  Gateway die laufende Version (deCONZ `/config` `fwversion`) mit der neuesten geprüften
+  aus `src/radio/zigbee-firmware.json` → `available: true`. Geschrieben wird nie von selbst.
+* **Geprüfte Liste** `src/radio/zigbee-firmware.json`, wird mit den Releases gepflegt:
+  je Modul Version, Datei, Download beim Hersteller (`https://deconz.dresden-elektronik.de/
+  deconz-firmware/…`, nur HTTPS, nur dieser Host), Größe und SHA-256. Das Gateway lädt erst
+  beim Update und schreibt nur eine Datei mit genau dieser Prüfsumme; nie eine ältere
+  Version. Modul, Gerät und Plattform-Byte der Version müssen zusammenpassen (RaspBee II nur
+  an ttyAMA, ConBee II an ttyACM, ConBee III an ttyUSB; Byte 0x07 bzw. 0x09) – sonst
+  `unknown_module`.
+* **Ablauf** (Auftrag auf dem Gateway, Stand in `/state/radio-firmware.json`, 0600):
+  1. `backup`: `POST /config/export` → deCONZ schreibt `deCONZ.tar.gz` (Netzkonfiguration
+     mit Netzschlüssel, `zll.db`); der Wächter reicht sie über `/gc-radio` durch, das
+     Gateway legt sie in `/state/radio-backups/` ab (0600, die letzten 3, abrufbar über
+     `…/backup/download`). Ohne Sicherung kein Update.
+  2. `download`: Datei laden, Größe und SHA-256 prüfen (`/state/radio-fw/`).
+  3. `stop` / `flash` / `start`: Auftrag `/gc-radio/fwjob.env` (`JOB`, `ACTION=flash`,
+     `FILE`, `SHA256`) an den Wächter im Dienst `deconz`. Der prüft die Prüfsumme noch
+     einmal, hält deCONZ an und schreibt mit **GCFFlasher** (`/usr/bin/GCFFlasher_internal`
+     aus dem gepinnten deCONZ-Image, 4.12.1 in 2.33.2) auf genau das Gerät, das deCONZ
+     benutzt (`-t 60 -d /dev/<tty> -f …`, nach 10 Min. abgebrochen); Ausgabe in
+     `fwjob.log` (Fortschritt), Ergebnis in `fwjob.state`. Danach startet er deCONZ wieder.
+  4. `check`: deCONZ wieder da, Version = Ziel, Kanal und PAN-ID unverändert, wie viele
+     Geräte sind zurück (bis 2 Min. warten; Batteriegeräte melden sich oft später).
+* **Fehler** (`job.error = { code, hint }`): `backup_failed`, `download_failed`,
+  `checksum_mismatch`, `interrupted` (Neustart vor dem Schreiben – nichts verändert),
+  `service_stopped`, `timeout`, `flash_failed` (deCONZ läuft mit der alten Firmware weiter,
+  Hinweis `old_firmware_running`), `version_mismatch`, `network_changed` (Hinweis
+  `restore_backup`), `module_not_responding` (Hinweis `power_cycle_then_retry`: Pi bzw.
+  Stick 10 s stromlos, dann erneut aktualisieren – der Bootloader des Moduls bleibt aktiv,
+  solange keine gültige Firmware drauf ist, GCFFlasher findet ihn dann wieder).
+  Schlägt das Schreiben fehl, versucht es das Gateway **einmal** von selbst noch einmal;
+  beim RaspBee II im Pi-Image vorher mit einem Reset über GPIO17 (siehe unten).
+* **Neustart mitten im Auftrag:** vor dem Schreiben → `interrupted`; ab dem Schreiben
+  prüft das Gateway nach dem Start, welche Version läuft, und schreibt bei Bedarf noch
+  einmal (höchstens 2 Versuche insgesamt). Eine Firmware, die nicht mehr in der Liste des
+  laufenden Releases steht, setzt es nie fort.
+* **Sperren:** Während des Updates meldet `zigbee.state` `updating`; Anlernen, Entsperren
+  und Touchlink antworten 409 `firmware_update`, ein zweites Update 409 `busy`. Die Sperre
+  bei scharfem Hausalarm macht der Server.
+* **Telemetrie** `telemetry.features.radio.zigbee.firmwareUpdate`: `{ module, installed,
+  latest, available, checkedAt, canUpdate, reason, job: { id, state: running|done|failed,
+  step: backup|download|stop|flash|start|check, progress (0–100 beim Schreiben), attempt,
+  module, from, to, startedAt, finishedAt, backup, error: { code, hint }, result: { version,
+  channel, sameChannel, sameNetwork, devicesBack, devicesTotal, durationS } }, backups,
+  lastBackupAt }`. `reason` (warum gerade nicht): `not_running`, `key_needed`,
+  `service_outdated` (Wächter ohne Firmware-Aufträge: Compose-Datei bzw. Pi-Image zu alt),
+  `no_flasher`, `unknown_module`, `not_deconz`.
+* **Wächter:** meldet seine Fähigkeiten in `/gc-radio/deconz.caps` (`fw1`, `flasher`);
+  während des Schreibens steht `flash <tty>` in `deconz.state` (Healthcheck: gesund).
+  Am Dienst ändert sich sonst nichts: dieselben drei tty-Majors, kein `privileged`, keine
+  GPIO-Rechte.
+* **RaspBee II, Reset über GPIO17 (nur Pi-Image):** GCFFlasher bringt ein Modul, das
+  antwortet, über die serielle Schnittstelle in den Bootloader; den Reset-Pin braucht es
+  nur, wenn die Firmware hängt. Der Container bekommt dafür keine Rechte (die
+  GCFFlasher-Version im deCONZ-Image bräuchte libgpiod 1.x, das das Image nicht hat, und
+  `/dev/gpiochip*` hat eine dynamische Major-Nummer). Stattdessen legt das Gateway vor dem
+  zweiten Versuch `gateway-state/raspbee-reset` an → `gatecontrol-raspbee-reset.path` → der
+  Host gibt mit `gpioset` (Paket `gpiod`) genau einen Puls auf Leitung 17 des Chips
+  `pinctrl-*` (200 ms low) – nur wenn `gatecontrol-hwdetect` beim Start einen RaspBee auf
+  `/dev/ttyAMA0` erkannt hat und die Leitung `GPIO17` heißt. Ergebnis in
+  `gateway-state/raspbee-reset.done`. `hardware.json` meldet `raspbee_reset: true`.
+* Auf echter Hardware prüfen: [radio-firmware-test.md](radio-firmware-test.md).
 
 ## Der deCONZ-Dienst
 

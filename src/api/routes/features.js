@@ -30,6 +30,13 @@ const AI_ANSWER_MAX = 256 * 1024;
 //   POST /api/radio/zigbee/retry {}               – deCONZ-Schlüssel neu holen
 //   POST /api/radio/zigbee/remove { ieee }        – zigbee2mqtt: Gerät aus dem Netz entfernen
 //   POST /api/radio/zigbee/set  { ieee, set }     – zigbee2mqtt: Gerät schalten (Smart Home)
+//   POST /api/radio/zigbee/touchlink/scan {}      – Touchlink: Lampen in der Nähe suchen (Ergebnis über …/result)
+//   POST /api/radio/zigbee/touchlink/result {}    – Touchlink: Zustand und Treffer
+//   POST /api/radio/zigbee/touchlink/identify { ieee } – Touchlink: Lampe blinken lassen
+//   POST /api/radio/zigbee/touchlink/reset { ieee }    – Touchlink: Lampe zurücksetzen, danach Anlernen 60 s
+//   POST /api/radio/zigbee/firmware/status { check? }  – Firmware des deCONZ-Funkmoduls: Stand, Auftrag, Sicherungen
+//   POST /api/radio/zigbee/firmware/update { version } – Firmware jetzt schreiben (genau diese geprüfte Version)
+//   POST /api/radio/zigbee/backup/download { id }      – Sicherung des Zigbee-Netzes (application/gzip, enthält den Netzschlüssel)
 //   POST /api/radio/thread/form { name? }         – Thread: neues Netz anlegen
 //   POST /api/radio/thread/join { dataset }       – Thread: Datensatz (TLV-Hex) übernehmen – nie ins Log
 //   POST /api/radio/thread/dataset {}             – Thread: aktiver Datensatz (TLV-Hex) für Matter-Controller
@@ -121,7 +128,7 @@ function createFeaturesRouter({ featureMgr }) {
   });
   const zigbeeReply = (res, r) => {
     if (r === 'accepted') return res.status(202).json({ accepted: true });
-    if (r === 'not_running' || r === 'key_needed' || r === 'has_network') return res.status(409).json({ error: r });
+    if (['not_running', 'key_needed', 'has_network', 'busy', 'firmware_update', 'no_update', 'service_outdated', 'no_flasher', 'unknown_module', 'not_deconz'].includes(r)) return res.status(409).json({ error: r });
     if (r === 'not_found') return res.status(404).json({ error: r });
     if (r === 'invalid') return res.status(400).json({ error: 'invalid_request' });
     if (r === 'failed') return res.status(502).json({ error: 'deconz_failed' });
@@ -149,6 +156,42 @@ function createFeaturesRouter({ featureMgr }) {
     const ieee = typeof b.ieee === 'string' ? b.ieee.toLowerCase() : '';
     if (!IEEE_RE.test(ieee) || !b.set || typeof b.set !== 'object' || Array.isArray(b.set)) return res.status(400).json({ error: 'invalid_request' });
     zigbeeReply(res, radio().requestSet ? await radio().requestSet({ ieee, set: b.set }) : 'disabled');
+  });
+  // Touchlink (src/radio/touchlink.js, Capability radio-touchlink)
+  router.post('/radio/zigbee/touchlink/scan', async (req, res) => {
+    zigbeeReply(res, radio().requestTouchlink ? await radio().requestTouchlink('scan', {}) : 'disabled');
+  });
+  router.post('/radio/zigbee/touchlink/result', (req, res) => {
+    if (!radio().touchlinkResult) return res.status(503).json({ error: 'feature_disabled' });
+    return res.json({ touchlink: radio().touchlinkResult() });
+  });
+  for (const action of ['identify', 'reset']) {
+    router.post(`/radio/zigbee/touchlink/${action}`, async (req, res) => {
+      const ieee = req.body && typeof req.body.ieee === 'string' ? req.body.ieee.toLowerCase() : '';
+      if (!IEEE_RE.test(ieee)) return res.status(400).json({ error: 'invalid_request' });
+      zigbeeReply(res, radio().requestTouchlink ? await radio().requestTouchlink(action, { ieee }) : 'disabled');
+    });
+  }
+  // Firmware des deCONZ-Funkmoduls (src/radio/firmware.js, Capability radio-firmware)
+  router.post('/radio/zigbee/firmware/status', async (req, res) => {
+    if (!radio().firmwareStatus) return res.status(503).json({ error: 'feature_disabled' });
+    return res.json({ firmware: await radio().firmwareStatus(!!(req.body && req.body.check === true)) });
+  });
+  router.post('/radio/zigbee/firmware/update', async (req, res) => {
+    const v = req.body && typeof req.body.version === 'string' ? req.body.version.toLowerCase() : '';
+    if (!/^0x[0-9a-f]{8}$/.test(v)) return res.status(400).json({ error: 'invalid_request' });
+    zigbeeReply(res, radio().requestFirmwareUpdate ? await radio().requestFirmwareUpdate({ version: v }) : 'disabled');
+  });
+  router.post('/radio/zigbee/backup/download', (req, res) => {
+    const id = req.body && typeof req.body.id === 'string' ? req.body.id : '';
+    if (!/^\d{8}-\d{6}-[0-9a-f]{6}$/.test(id)) return res.status(400).json({ error: 'invalid_request' });
+    if (!radio().firmwareBackup) return res.status(503).json({ error: 'feature_disabled' });
+    const buf = radio().firmwareBackup(id);
+    if (!buf) return res.status(404).json({ error: 'not_found' });
+    res.set('Cache-Control', 'no-store');
+    res.set('Content-Type', 'application/gzip');
+    res.set('Content-Disposition', `attachment; filename="zigbee-backup-${id}.tar.gz"`);
+    return res.end(buf);
   });
   router.post('/radio/thread/form', async (req, res) => {
     const name = req.body && req.body.name;

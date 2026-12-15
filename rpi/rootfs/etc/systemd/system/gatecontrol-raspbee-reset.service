@@ -1,0 +1,11 @@
+[Unit]
+Description=GateControl Gateway: RaspBee II über GPIO17 zurücksetzen (nur während eines Firmware-Updates)
+Documentation=https://github.com/CallMeTechie/gatecontrol-gateway/blob/main/docs/radio.md
+After=gatecontrol-hwdetect.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gatecontrol-raspbee-reset
+TimeoutStartSec=30s
+StandardOutput=journal
+StandardError=journal
