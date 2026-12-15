@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "note": "Geprüfte Firmware der deCONZ-Funkmodule (docs/radio.md „Firmware des Funkmoduls“). Nur was hier steht, schreibt das Gateway. Neue Version: Datei beim Hersteller laden, SHA-256 und Größe eintragen, mit dem MD5 des Herstellers gegenprüfen und auf echter Hardware testen (docs/radio-firmware-test.md).",
+  "checked": "2026-12-15",
+  "firmware": [
+    {
+      "module": "RaspBee II",
+      "version": "0x26780700",
+      "file": "deCONZ_RaspBeeII_0x26780700.bin.GCF",
+      "url": "https://deconz.dresden-elektronik.de/deconz-firmware/deCONZ_RaspBeeII_0x26780700.bin.GCF",
+      "size": 163244,
+      "sha256": "e193749074658b454c37f996a4bccfd5610f30c0207598b126c26bf203ece5dc",
+      "md5": "a2a5d8fed7f9850e79f8b4b2c0a09294"
+    },
+    {
+      "module": "ConBee II",
+      "version": "0x26780700",
+      "file": "deCONZ_ConBeeII_0x26780700.bin.GCF",
+      "url": "https://deconz.dresden-elektronik.de/deconz-firmware/deCONZ_ConBeeII_0x26780700.bin.GCF",
+      "size": 163244,
+      "sha256": "5489590b5d2e108dbe4ba2a98d74995b2a5975cda57cb9edaf5eb82f5358059b",
+      "md5": "04e8b78fa6727066c90dd0a686983acd"
+    },
+    {
+      "module": "ConBee III",
+      "version": "0x26550900",
+      "file": "deCONZ_ConBeeIII_0x26550900.bin.GCF",
+      "url": "https://deconz.dresden-elektronik.de/deconz-firmware/deCONZ_ConBeeIII_0x26550900.bin.GCF",
+      "size": 198814,
+      "sha256": "4faa9f46d47ab4b86aa732d878f11f9feec5035e6d6b3780ff3102cf00ee9adf",
+      "md5": "b632c26ad064c06e9728f159b0f7eeea"
+    }
+  ]
+}

@@ -28,8 +28,8 @@ const RECENT_MS = 30 * 60_000;
 const MAX_RECENT = 5;
 const PAIR_TAIL_MS = 30_000;
 const MAC_RE = /^([0-9a-f]{2}:){7}[0-9a-f]{2}/i;
-// „<Zustand> <Gerät|Grund|Exit-Code|-> <Unix-Sekunden>“ (Wächter im deCONZ-Dienst)
-const STATE_RE = /^(idle|wait|running|exit) ([A-Za-z0-9-]{1,16}) ([0-9]{1,12})\s*$/;
+// „<Zustand> <Gerät|Grund|Exit-Code|-> <Unix-Sekunden>“ (Wächter im deCONZ-Dienst; flash = Firmware wird geschrieben)
+const STATE_RE = /^(idle|wait|running|exit|flash) ([A-Za-z0-9-]{1,16}) ([0-9]{1,12})\s*$/;
 
 function readText(file, max = 4096) {
   try {
@@ -49,6 +49,21 @@ function writeAtomic(file, text, mode = 0o644) {
 function macOf(uniqueid) {
   const m = MAC_RE.exec(String(uniqueid || ''));
   return m ? m[0].toLowerCase() : null;
+}
+
+/** Wie viele dieser Geräte deCONZ gerade erreicht (lights: state.reachable, sensors: config.reachable). */
+function reachableCount(lights, sensors) {
+  const up = new Set();
+  const take = (r, ok) => { const mac = r && ok ? macOf(r.uniqueid) : null; if (mac) up.add(mac); };
+  for (const r of Object.values(lights && typeof lights === 'object' ? lights : {})) {
+    if (r && r.type !== 'Configuration tool') take(r, r.state && r.state.reachable === true);
+  }
+  for (const r of Object.values(sensors && typeof sensors === 'object' ? sensors : {})) {
+    const type = String((r && r.type) || '');
+    if (/^CLIP/.test(type) || type === 'Daylight') continue;
+    take(r, r && r.config && r.config.reachable === true);
+  }
+  return up.size;
 }
 
 /** Echte Zigbee-Geräte aus lights + sensors (ohne CLIP-, Daylight- und Koordinator-Einträge), je MAC einmal. */
@@ -95,6 +110,9 @@ class Zigbee {
     this.lastError = null;
     this.keyState = 'unknown';   // unknown | ok | needed
     this.lastStartFlag = 0;
+    this.devicesUp = null;       // davon gerade erreichbar
+    this.hold = false;           // Firmware-Update: Steuerdatei nicht anfassen (firmware.js)
+    this.updating = false;       // Firmware-Update läuft: Zustand „updating“, kein Anlernen/Entsperren
     this.key = this._loadKey();
   }
 
@@ -135,7 +153,7 @@ class Zigbee {
   }
 
   _writeControl(dev) {
-    if (!this._ctlUsable()) return;
+    if (this.hold || !this._ctlUsable()) return;
     const file = path.join(this.ctlDir, 'zigbee.env');
     try {
       if (!dev) { fs.rmSync(file, { force: true }); return; }
@@ -245,6 +263,7 @@ class Zigbee {
         devicename: clean(cfg.devicename, 32) || null,
         rfconnected: cfg.rfconnected === false ? false : true,
         permitjoin: Number.isInteger(cfg.permitjoin) ? cfg.permitjoin : 0,
+        panid: Number.isInteger(cfg.panid) && cfg.panid >= 0 && cfg.panid <= 0xffff ? cfg.panid : null,
       };
       if (this.info.permitjoin > 0) this.pairUntil = Math.max(this.pairUntil, this.now() + this.info.permitjoin * 1000);
       const devs = devicesOf(lights, sensors);
@@ -256,6 +275,7 @@ class Zigbee {
         }
       } else this.pairBase = null;
       this.devices = devs;
+      this.devicesUp = reachableCount(lights, sensors);
       this.lastError = null;
     } catch (e) {
       this.lastError = { at: this.now(), code: clean(String(e.code || 'error'), 32), message: clean(String(e.message || e), 160) };
@@ -267,6 +287,7 @@ class Zigbee {
   /** „Anlernen starten“: 'accepted' | 'not_running' | 'key_needed'. */
   async pair(seconds) {
     const s = Number.isInteger(seconds) ? Math.min(254, Math.max(60, seconds)) : 180;
+    if (this.updating) return 'firmware_update';
     if (!this.reachable) return 'not_running';
     if (!await this._ensureKey(true)) return 'key_needed';
     this.pairBase = new Set(this.devices.keys());
@@ -278,6 +299,7 @@ class Zigbee {
 
   /** deCONZ 60 s für neue Schlüssel öffnen (Smart-Home-Plugin holt seinen eigenen). */
   async unlock() {
+    if (this.updating) return 'firmware_update';
     if (!this.reachable) return 'not_running';
     if (!await this._ensureKey(true)) return 'key_needed';
     await this.client.unlock(this.key, 60);
@@ -292,6 +314,7 @@ class Zigbee {
   }
 
   state() {
+    if (this.updating) return 'updating';
     const want = this.want();
     const svc = this.service();
     if (this.reachable) {
@@ -333,9 +356,9 @@ class Zigbee {
       devices: this.reachable && this.keyState === 'ok' ? this.devices.size : null,
       permitUntil: this.pairUntil > now ? new Date(this.pairUntil).toISOString() : null,
       recent: this.recent.map((r) => ({ ...r })),
-      error: state === 'running' && !this.lastError ? null : error,
+      error: (state === 'running' && !this.lastError) || state === 'updating' ? null : error,
     };
   }
 }
 
-module.exports = { Zigbee, devicesOf, macOf, START_FLAG, WANT_FILE, KEY_FILE };
+module.exports = { Zigbee, devicesOf, reachableCount, macOf, START_FLAG, WANT_FILE, KEY_FILE };

@@ -3,3 +3,4 @@ iw
 firmware-mediatek
 firmware-atheros
 firmware-misc-nonfree
+gpiod

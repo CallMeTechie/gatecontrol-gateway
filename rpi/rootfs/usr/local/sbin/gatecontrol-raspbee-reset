@@ -1,0 +1,67 @@
+#!/bin/bash
+# GateControl Gateway (Raspberry-Pi-Image) — RaspBee II über GPIO17 zurücksetzen,
+# nur auf Wunsch des Gateways während eines Firmware-Updates (docs/radio.md
+# „Firmware des Funkmoduls“).
+#
+# GCFFlasher setzt ein Modul, das antwortet, über die serielle Schnittstelle in
+# den Bootloader; den Reset-Pin braucht es nur, wenn die Firmware hängt. Der
+# deCONZ-Container bekommt dafür KEINE GPIO-Rechte: Schlägt das Schreiben fehl,
+# legt das Gateway gateway-state/raspbee-reset an, gatecontrol-raspbee-reset.path
+# startet dieses Skript, und der Host gibt genau einen Puls auf GPIO17 (Reset des
+# RaspBee, low 200 ms – wie GCFFlasher selbst). Ergebnis in
+# gateway-state/raspbee-reset.done ({"ok":true|false}).
+#
+# Nur wenn gatecontrol-hwdetect beim Start einen RaspBee auf /dev/ttyAMA0 erkannt
+# hat (/run/gatecontrol/zigbee.env – schreibt nur der Host), nur der Chip mit dem
+# Label pinctrl-* (GPIO-Leiste) und nur, wenn Leitung 17 dort GPIO17 heißt.
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=../lib/gatecontrol/common.sh
+. "${GC_LIB:-/usr/local/lib/gatecontrol}/common.sh"
+
+FLAG="$GC_DIR/gateway-state/raspbee-reset"
+DONE="$FLAG.done"
+LINE=17
+
+result() {
+  local tmp
+  tmp="$(mktemp "$GC_DIR/gateway-state/.raspbee-reset.XXXXXX")"
+  printf '{"ok":%s,"reason":"%s","at":"%s"}\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$DONE"
+}
+
+# Chip der GPIO-Leiste (Label pinctrl-…, z. B. pinctrl-bcm2711, pinctrl-rp1 am Pi 5)
+gpio_chip() {
+  gpiodetect 2>/dev/null | sed -n 's/^\(gpiochip[0-9]\{1,3\}\) \[pinctrl-[A-Za-z0-9_-]*\].*/\1/p' | head -n1
+}
+
+main() {
+  [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen" >&2; exit 1; }
+  [ -e "$FLAG" ] || exit 0
+  rm -f -- "$FLAG"
+  if ! grep -qx 'GC_ZIGBEE_DEVICE=/dev/ttyAMA0' "$GC_RUN/zigbee.env" 2>/dev/null; then
+    gc_log "RaspBee-Reset abgelehnt: kein RaspBee auf /dev/ttyAMA0 erkannt"
+    result false no_raspbee; exit 0
+  fi
+  local chip
+  chip="$(gpio_chip)"
+  if [ -z "$chip" ]; then
+    gc_log "RaspBee-Reset: GPIO-Leiste nicht gefunden"
+    result false no_chip; exit 0
+  fi
+  if ! gpioinfo -c "$chip" "$LINE" 2>/dev/null | grep -q '"GPIO17"'; then
+    gc_log "RaspBee-Reset: Leitung $LINE auf $chip heißt nicht GPIO17 – nichts getan"
+    result false wrong_line; exit 0
+  fi
+  # 200 ms low, dann high und beenden (letzte Periode 0)
+  if gpioset -c "$chip" -t 200ms,0 "$LINE=0"; then
+    gc_log "RaspBee über GPIO17 zurückgesetzt (Firmware-Update)"
+    result true ok
+  else
+    gc_log "RaspBee-Reset: gpioset fehlgeschlagen"
+    result false gpioset
+  fi
+}
+
+main "$@"

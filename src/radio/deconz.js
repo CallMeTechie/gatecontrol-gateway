@@ -3,7 +3,9 @@
 // Kleiner REST-Client für deCONZ auf demselben Host (127.0.0.1:8090, beide
 // Container im Host-Netz). Nur das, was das Gateway braucht: erreichbar?,
 // eigener API-Schlüssel, Status (Kanal, Firmware, Geräte), Anlernen
-// (permitjoin) und Entsperren für das Smart-Home-Plugin (unlock).
+// (permitjoin), Entsperren für das Smart-Home-Plugin (unlock), Sicherung
+// (config/export – wie „Backup“ in Phoscon) und Touchlink (touchlink/scan,
+// …/<id>/identify, …/<id>/reset – REST-Plugin rest_touchlink.cpp).
 // Wirft Fehler mit `code`: unreachable | unauthorized | link_button | bad_response | http_<n>.
 
 const http = require('node:http');
@@ -52,6 +54,13 @@ function deconzError(json) {
   return err('deconz_' + (Number.isInteger(type) ? type : 'error'), String(e.error.description || '').slice(0, 120));
 }
 
+/** Kennung eines Touchlink-Treffers (deCONZ zählt sie selbst, z. B. „1“) – nur Ziffern/Buchstaben in den Pfad. */
+function tlId(id) {
+  const s = String(id == null ? '' : id);
+  if (!/^[A-Za-z0-9]{1,16}$/.test(s)) throw err('bad_request', 'touchlink id');
+  return s;
+}
+
 function createDeconzClient({ host = '127.0.0.1', port = 8090, timeoutMs = 5000, send = request } = {}) {
   async function call(method, path, body, headers) {
     const r = await send({ host, port, method, path, body, headers, timeoutMs });
@@ -91,6 +100,14 @@ function createDeconzClient({ host = '127.0.0.1', port = 8090, timeoutMs = 5000,
     sensors: async (key) => call('GET', keyPath(key, '/sensors')),
     permitJoin: async (key, seconds) => call('PUT', keyPath(key, '/config'), { permitjoin: seconds }),
     unlock: async (key, seconds) => call('PUT', keyPath(key, '/config'), { unlock: seconds }),
+    /** Sicherung anlegen: deCONZ schreibt deCONZ.tar.gz in sein Datenverzeichnis (/opt/deCONZ im Dienst deconz). */
+    exportConfig: async (key) => call('POST', keyPath(key, '/config/export'), {}),
+    /** Touchlink-Suche starten (≈ 10–15 s, deCONZ verlässt dafür kurz das eigene Netz); 503 = läuft schon. */
+    touchlinkScan: async (key) => call('POST', keyPath(key, '/touchlink/scan'), {}),
+    /** { scanstate: scanning|idle, lastscan, result: { <id>: { address, factorynew, rssi, channel, panid } } } */
+    touchlinkResult: async (key) => call('GET', keyPath(key, '/touchlink/scan')),
+    touchlinkIdentify: async (key, id) => call('POST', keyPath(key, `/touchlink/${tlId(id)}/identify`), {}),
+    touchlinkReset: async (key, id) => call('POST', keyPath(key, `/touchlink/${tlId(id)}/reset`), {}),
   };
 }
 

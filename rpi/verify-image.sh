@@ -102,6 +102,7 @@ check "raspi-config installiert (Funkland)" test -x "$R/usr/bin/raspi-config"
 check "ssh-keygen/sshd/visudo installiert" test -x "$R/usr/bin/ssh-keygen" -a -x "$R/usr/sbin/sshd" -a -x "$R/usr/sbin/visudo"
 check "zoneinfo + iso3166.tab" test -s "$R/usr/share/zoneinfo/Europe/Berlin" -a -s "$R/usr/share/zoneinfo/iso3166.tab"
 # Funk-Sensor des WLAN-Wächters (docs/wlanguard.md): iw und die Firmware der USB-WLAN-Sticks
+check "gpiod installiert (RaspBee-Reset beim Firmware-Update)" test -x "$R/usr/bin/gpioset" -a -x "$R/usr/bin/gpiodetect" -a -x "$R/usr/bin/gpioinfo"
 check "iw installiert (Monitor-Modus prüfen)" test -x "$R/usr/sbin/iw" -o -x "$R/usr/bin/iw"
 fw() { compgen -G "$R/usr/lib/firmware/$1*" >/dev/null || compgen -G "$R/lib/firmware/$1*" >/dev/null; }
 check "Firmware MT7601U (mt7601u.bin)" fw mt7601u.bin
@@ -116,7 +117,7 @@ grep -E '^(docker-ce|containerd\.io|docker-compose-plugin|cloud-init|unattended-
 
 echo "== systemd-Units aktiviert"
 for u in docker.service containerd.service gatecontrol-settings.service gatecontrol-hwdetect.service gatecontrol-gateway.service \
-         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-wlan.path gatecontrol-dhcp.path gatecontrol-setup.path gatecontrol-ssh.path apt-daily-upgrade.timer; do
+         gatecontrol-gateway-update.path gatecontrol-gateway-update.timer gatecontrol-radio.path gatecontrol-ai.path gatecontrol-cameras.path gatecontrol-wlan.path gatecontrol-dhcp.path gatecontrol-setup.path gatecontrol-ssh.path gatecontrol-raspbee-reset.path apt-daily-upgrade.timer; do
   check "$u" enabled "$u"
 done
 check "ssh NICHT aktiviert (nur über Imager oder SSH_AUTHORIZED_KEY)" not enabled ssh.service
