@@ -131,6 +131,19 @@ describe('radio: Alexa – RadioService', () => {
     assert.equal(r.featureTelemetry().zigbee.alexa.reason, 'zigbee_off');
   });
 
+  it('gateway restart: deCONZ already on port 80 stays there – before and after the first config', async () => {
+    watcher();
+    fs.writeFileSync(path.join(ctl, 'zigbee.env'), `${ENV}WEB_PORT=80\n`);
+    r = make();
+    const calls = [];
+    r.attachPort80((on) => { calls.push(on); return new Promise(() => {}); });   // die Seite antwortet nie
+    assert.equal(read(path.join(ctl, 'zigbee.env')), `${ENV}WEB_PORT=80\n`, 'no decision before features.radio');
+    await r.apply({ zigbee: true, alexa: true });
+    await flush();
+    assert.deepEqual(calls, [true]);
+    assert.equal(read(path.join(ctl, 'zigbee.env')), `${ENV}WEB_PORT=80\n`, 'never back to 8090 in between');
+  });
+
   it('without the gateway page (GC_SETUP_PAGE=off) deCONZ moves at once', async () => {
     watcher();
     r = make();

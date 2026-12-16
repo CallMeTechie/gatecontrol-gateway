@@ -180,6 +180,7 @@ class RadioService {
     if (!client) client = createDeconzClient({ port: () => (this.zigbee ? this.zigbee.webPort() : WEB_PORT) });
     this.port80Fn = null;          // Gateway-Seite: Port 80 freigeben (true) / zurücknehmen (false) → Promise
     this.port80 = { want: false, free: false, seq: 0 };
+    this.configured = false;       // erst nach dem ersten features.radio entscheiden (deCONZ nicht vorher von Port 80 holen)
     this.zigbee = new Zigbee({ client, stateDir, ctlDir, now, askHost, wish: () => this._wish() });
     this.z2m = z2m || new Zigbee2Mqtt({ stateDir, ctlDir, reporter, now, askHost });
     this.thread = thread || new ThreadBorderRouter({ ctlDir, now, procRoot, askHost });
@@ -288,6 +289,7 @@ class RadioService {
 
   /** Port 80 erst freigeben lassen, dann deCONZ auf Port 80; aus: deCONZ zurück auf 8090, Seite nimmt Port 80 wieder. */
   _syncAlexa() {
+    if (!this.configured) return;
     const want = this.cfg.alexa === true && this._alexaReason() === null;
     const p = this.port80;
     if (want !== p.want) {
@@ -331,6 +333,7 @@ class RadioService {
   /** features.radio aus dem Config-Pull (undefined = älterer Server: Zigbee automatisch, Rest aus). */
   async apply(raw) {
     this.cfg = normalizeRadio(raw);
+    this.configured = true;
     this.refresh();
     // Schlüssel verschlüsselter Sensoren nur bei geändertem Stand holen (nie im Config-Pull selbst)
     this.keys.sync(this.cfg.ble ? this.cfg.bleKeys : null).then((fresh) => {
