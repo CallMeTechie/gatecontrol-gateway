@@ -490,6 +490,10 @@ Danach kommen die Host-Teile mit jedem Gateway-Update von selbst; GateControl ze
 statt „Neues Pi-Image nötig“ den Stand der Host-Teile.
 
 Meldet er `no_bundle`: das laufende Gateway ist älter als 1.64.0 – erst aktualisieren.
+Läuft die Sitzung über die Fernwartung per SSH aus GateControl, kann sie beim Neustart des
+Stacks abreißen (der Tunnel läuft im Container `gateway`); der Installer arbeitet dann
+trotzdem zu Ende. Ergebnis: `sudo cat /var/lib/gatecontrol/host-bundle.json` oder die
+Anzeige in GateControl nach dem nächsten Herzschlag.
 
 ---
 

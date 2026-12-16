@@ -49,6 +49,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -110,14 +111,23 @@ class Fail(Exception):
         self.text = text
 
 
+def out(msg, err=False):
+    """Ausgabe, die nie scheitert: bricht die Sitzung ab (SSH), läuft das Einspielen trotzdem zu Ende."""
+    try:
+        print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+    except (OSError, ValueError):
+        # Sitzung weg: ab jetzt ins Leere (sonst scheitert auch das Leeren beim Beenden)
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def log(msg):
-    print(f"gatecontrol-host-update: {msg}", flush=True)
+    out(f"gatecontrol-host-update: {msg}")
 
 
 def say(msg):
     """Ausgabe für den Nachrüst-Befehl (Konsole); sonst ins Journal."""
     if VERBOSE:
-        print(msg, flush=True)
+        out(msg)
     else:
         log(msg)
 
@@ -613,23 +623,28 @@ def main(argv):
         print(__doc__)
         return 0
     VERBOSE = "--nachruesten" in argv
+    if VERBOSE:
+        # Von Hand gestartet, auch über die Fernwartung per SSH, deren Tunnel im Container „gateway“ läuft:
+        # startet der Stack neu, reißt die Sitzung ab. Dann zu Ende arbeiten (die Kindprozesse erben das
+        # Ignorieren), das Ergebnis steht in host-bundle.json und in GateControl.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if os.geteuid() != 0 and ROOT == "/":
-        print("Bitte als root ausführen (sudo).", file=sys.stderr)
+        out("Bitte als root ausführen (sudo).", err=True)
         return 1
     if not os.path.isfile(host(COMPOSE)):
-        print(f"{COMPOSE} fehlt – das ist kein GateControl-Raspberry-Pi-Image.", file=sys.stderr)
+        out(f"{COMPOSE} fehlt – das ist kein GateControl-Raspberry-Pi-Image.", err=True)
         return 1
     rc, res, st = update("nachruesten" if VERBOSE else "update")
     if VERBOSE:
         if rc == 0:
-            print(f"Fertig: Host-Teile {st['installed']['version']} installiert ({res['changed']} Dateien geändert).")
+            out(f"Fertig: Host-Teile {st['installed']['version']} installiert ({res['changed']} Dateien geändert).")
             if res["packages_missing"]:
-                print(f"Hinweis: Pakete fehlen noch ({' '.join(res['packages_missing'])}); "
-                      "beim nächsten Update wird es wieder versucht.")
-            print("Ab jetzt kommen die Host-Teile mit jedem Gateway-Update automatisch mit.")
+                out(f"Hinweis: Pakete fehlen noch ({' '.join(res['packages_missing'])}); "
+                    "beim nächsten Update wird es wieder versucht.")
+            out("Ab jetzt kommen die Host-Teile mit jedem Gateway-Update automatisch mit.")
         else:
-            print(f"Nicht gelungen: {res['error']}", file=sys.stderr)
-            print("Am Pi hat sich nichts geändert (alte Fassung wiederhergestellt).", file=sys.stderr)
+            out(f"Nicht gelungen: {res['error']}", err=True)
+            out("Am Pi hat sich nichts geändert (alte Fassung wiederhergestellt).", err=True)
     return rc
 
 

@@ -555,6 +555,31 @@ class InstallTest(Base):
             with open(os.path.join(bdir, n, "index.json"), encoding="utf-8") as fh:
                 self.assertTrue(json.load(fh)["files"])
 
+    def test_retrofit_survives_a_dropped_session(self):
+        """Fernwartung per SSH: der Neustart des Stacks reißt die Sitzung ab (SIGHUP, Ausgabe ins Leere)."""
+        script = (
+            "import os, signal, subprocess, sys\n"
+            "r, w = os.pipe()\n"
+            "p = subprocess.Popen([sys.executable, '-I', sys.argv[1], '--nachruesten'], stdout=w, stderr=w)\n"
+            "os.close(w); os.close(r)\n"  # Leser weg: jede Ausgabe läuft ins Leere
+            # warten, bis der Installer läuft (SIGHUP ignoriert, /proc/<pid>/status SigIgn Bit 0) – wie im echten Fall
+            "import time\n"
+            "for _ in range(400):\n"
+            "    try:\n"
+            "        ign = [l for l in open(f'/proc/{p.pid}/status') if l.startswith('SigIgn:')][0].split()[1]\n"
+            "    except (OSError, IndexError):\n"
+            "        ign = '0'\n"
+            "    if int(ign, 16) & 1 or p.poll() is not None:\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
+            "p.send_signal(signal.SIGHUP)\n"
+            "sys.exit(p.wait())\n"
+        )
+        r = subprocess.run(["python3", "-I", "-c", script, INSTALLER], env=self.env(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_bundle_installed()
+        self.assertTrue(self.state()["last"]["ok"])
+
     def test_not_a_pi_image(self):
         os.unlink(os.path.join(self.root, "opt/gatecontrol-gateway/docker-compose.yml"))
         r = self.run_installer("--nachruesten")
