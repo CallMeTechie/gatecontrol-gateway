@@ -16,6 +16,14 @@
 // des deCONZ-Funkmoduls (firmware.js, Capability radio-firmware) hängen hier an:
 // Während eines Firmware-Updates sagt das Gateway Anlernen, Entsperren und
 // Touchlink mit 409 firmware_update ab.
+//
+// „Für Amazon Alexa freigeben“ (features.radio.alexa, Capability radio-alexa,
+// nur Pi-Image): Alexa findet deCONZ-Geräte nur über die Hue-Bridge-Emulation,
+// und die verlangt den deCONZ-Webserver auf Port 80. Port 80 hat dort die
+// Gateway-Seite (GC_SETUP_ALT_PORT). Ablauf: erst gibt die Seite Port 80 frei
+// (attachPort80 → setup/controller.js), dann schreibt zigbee.js WEB_PORT=80 in
+// zigbee.env und der Wächter startet deCONZ neu. Aus: zuerst deCONZ zurück auf
+// 8090, die Seite nimmt sich Port 80 wieder, sobald er frei ist.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -29,6 +37,7 @@ const { BleScanner } = require('./ble');
 const { ContactFeed } = require('./contacts');
 const { BleKeyStore } = require('./blekeys');
 const { createDeconzClient } = require('./deconz');
+const { WEB_PORT, ALEXA_PORT } = require('./zigbee');
 const { Touchlink } = require('./touchlink');
 const { FirmwareUpdater } = require('./firmware');
 const { loop } = require('../features/status');
@@ -159,7 +168,7 @@ function stickNote(s, use, { a, stack, zigbeeOn, threadOn }) {
 }
 
 class RadioService {
-  constructor({ reporter = null, stateDir = null, ctlDir = '/gc-radio', sysRoot = '/sys', devRoot = '/dev', procRoot = '/proc', client = createDeconzClient(), now = Date.now, ble = null,
+  constructor({ reporter = null, stateDir = null, ctlDir = '/gc-radio', sysRoot = '/sys', devRoot = '/dev', procRoot = '/proc', client = null, now = Date.now, ble = null,
     z2m = null, thread = null, keys = null, serverUrl = null, apiToken = null, getInfra = lanInterface, firmware = null, touchlink = null, sleep }) {
     Object.assign(this, { stateDir, sysRoot, devRoot, now, getInfra });
     this.cfg = normalizeRadio(undefined);
@@ -167,6 +176,11 @@ class RadioService {
     this.hostWants = new Set();
     this.lastStartFlag = 0;
     const askHost = (svc) => this._askHost(svc);
+    // alle Zugriffe auf deCONZ (Status, Anlernen, Firmware, Touchlink) folgen dem Port in zigbee.env
+    if (!client) client = createDeconzClient({ port: () => (this.zigbee ? this.zigbee.webPort() : WEB_PORT) });
+    this.port80Fn = null;          // Gateway-Seite: Port 80 freigeben (true) / zurücknehmen (false) → Promise
+    this.port80 = { want: false, free: false, seq: 0 };
+    this.configured = false;       // erst nach dem ersten features.radio entscheiden (deCONZ nicht vorher von Port 80 holen)
     this.zigbee = new Zigbee({ client, stateDir, ctlDir, now, askHost, wish: () => this._wish() });
     this.z2m = z2m || new Zigbee2Mqtt({ stateDir, ctlDir, reporter, now, askHost });
     this.thread = thread || new ThreadBorderRouter({ ctlDir, now, procRoot, askHost });
@@ -241,6 +255,7 @@ class RadioService {
       this.z2m.apply({ want: z2mWant, stick: a.zigbeeManual ? (usable(a.zigbeePick) ? a.zigbeePick : null) : a.z2mStick, missing: a.zigbeeMissing });
       this.thread.apply({ want: this.cfg.thread, stick: a.threadStick, infra: this.cfg.thread ? this.getInfra() : null, busy: a.threadBusy, manual: a.threadManual, missing: a.threadMissing });
       this.ble.apply({ enabled: this.cfg.ble, adapters: this.found.bluetooth });
+      this._syncAlexa();
       if (this.hostWants.size && this.stateDir && !fs.existsSync(path.join(this.stateDir, START_FLAG))) {
         // der Host hat das Flag verbraucht: nur noch fragen, was weiter fehlt
         for (const s of [...this.hostWants]) {
@@ -249,6 +264,61 @@ class RadioService {
         }
       }
     } catch (e) { logger.warn({ err: e.message }, 'radio: detection failed'); }
+  }
+
+  // ─── Für Amazon Alexa freigeben ───────────────────────────────────────
+  /** Die Gateway-Seite (Port 80) anhängen: fn(true) gibt Port 80 frei, fn(false) nimmt ihn zurück (profiles/home.js). */
+  attachPort80(fn) {
+    this.port80Fn = typeof fn === 'function' ? fn : null;
+    this.port80 = { want: false, free: false, seq: this.port80.seq + 1 };
+    this._syncAlexa();
+  }
+
+  /** Warum Alexa gerade nicht geht (null = geht): stack | zigbee_off | service_outdated | not_running. */
+  _alexaReason() {
+    if (this._z2m()) return 'stack';
+    if (!this.zigbee.want()) return 'zigbee_off';
+    if (!this.zigbee.watcherCaps().has('web80')) return this.zigbee.service() === 'managed' ? 'service_outdated' : 'not_running';
+    return null;
+  }
+
+  /** Pi-Image (Dienst deconz mit Wächter vom Host) oder ein Wächter, der Port 80 kann → Schalter in GateControl anbieten. */
+  alexaCapable() {
+    return !!(this.hostProfile && this.hostProfile.radio_start === true) || this.zigbee.watcherCaps().has('web80');
+  }
+
+  /** Port 80 erst freigeben lassen, dann deCONZ auf Port 80; aus: deCONZ zurück auf 8090, Seite nimmt Port 80 wieder. */
+  _syncAlexa() {
+    if (!this.configured) return;
+    const want = this.cfg.alexa === true && this._alexaReason() === null;
+    const p = this.port80;
+    if (want !== p.want) {
+      p.want = want;
+      // deCONZ hat Port 80 schon (Neustart des Gateways): gleich weiter, die Seite versucht es dann nicht mehr
+      p.free = !this.port80Fn || (want && this.zigbee.webPort() === ALEXA_PORT);
+      const seq = ++p.seq;
+      if (this.port80Fn) {
+        const fn = this.port80Fn;
+        Promise.resolve().then(() => fn(want)).then(() => {
+          if (seq !== this.port80.seq || !want) return;
+          this.port80.free = true;
+          this._syncAlexa();
+        }, (e) => logger.warn({ err: e && e.message }, 'radio: port 80 not handed over'));
+      }
+      logger.info({ alexa: want }, want ? 'radio: alexa – the gateway page hands port 80 to deCONZ' : 'radio: alexa off – deCONZ back on port 8090');
+    }
+    const web80 = want && p.free;
+    if (web80 !== this.zigbee.web80) this.zigbee.apply({ web80 });
+  }
+
+  /** features.radio.zigbee.alexa: { enabled, available, reason, state: off | switching | active | unavailable } */
+  _alexaTelemetry() {
+    const reason = this._alexaReason();
+    const enabled = this.cfg.alexa === true;
+    const active = enabled && this.zigbee.webPort() === ALEXA_PORT && this.zigbee.reachable;
+    let state = 'off';
+    if (enabled) state = reason !== null ? 'unavailable' : active ? 'active' : 'switching';
+    return { enabled, available: reason === null, reason, state };
   }
 
   async _tick() {
@@ -263,6 +333,7 @@ class RadioService {
   /** features.radio aus dem Config-Pull (undefined = älterer Server: Zigbee automatisch, Rest aus). */
   async apply(raw) {
     this.cfg = normalizeRadio(raw);
+    this.configured = true;
     this.refresh();
     // Schlüssel verschlüsselter Sensoren nur bei geändertem Stand holen (nie im Config-Pull selbst)
     this.keys.sync(this.cfg.ble ? this.cfg.bleKeys : null).then((fresh) => {
@@ -402,7 +473,7 @@ class RadioService {
         .slice(0, 8),
       // von Hand festgelegte Sticks, die gerade nicht eingesteckt sind
       missing: this.cfg.sticks.filter((e) => e.use !== 'none' && !this.found.sticks.some((s) => s.id === e.id)).slice(0, 8).map((e) => ({ id: e.id, use: e.use })),
-      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack, firmwareUpdate: this._firmwareTelemetry() },
+      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack, firmwareUpdate: this._firmwareTelemetry(), alexa: this._alexaTelemetry() },
       touchlink: this.touchlink.telemetry(),
       zigbee2mqtt: this._z2m() ? this.z2m.telemetry() : null,
       ble: { ...this.ble.telemetry(), keys: this.keys.size },

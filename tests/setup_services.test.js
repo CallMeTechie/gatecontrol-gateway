@@ -74,11 +74,12 @@ describe('setup page: services on this gateway', () => {
     const all = collectServices(fakeFm({ features: ALL_ON }));
     const text = JSON.stringify(all);
     for (const s of SECRETS) assert.equal(text.includes(s), false, `leaks ${s}`);
-    const allowed = new Set(['id', 'stack', 'state', 'model', 'channel', 'devices', 'phoscon', 'sensors', 'watched', 'printers', 'scanners']);
+    const allowed = new Set(['id', 'stack', 'state', 'model', 'channel', 'devices', 'phoscon', 'alexa', 'sensors', 'watched', 'printers', 'scanners']);
     for (const x of all) {
       for (const [k, v] of Object.entries(x)) {
         assert.ok(allowed.has(k), `field ${k}`);
-        if (k === 'phoscon') assert.deepEqual(Object.keys(v), ['factoryPassword']);
+        if (k === 'phoscon') assert.deepEqual(Object.keys(v), ['factoryPassword', 'port']);
+        else if (k === 'alexa') assert.equal(typeof v, 'boolean');
         else assert.ok(v === null || typeof v === 'number' || typeof v === 'string', `${x.id}.${k}`);
       }
     }
@@ -89,7 +90,7 @@ describe('setup page: services on this gateway', () => {
 
   it('Zigbee with deCONZ: stick, channel, devices and the Phoscon password state', () => {
     const [z] = collectServices(fakeFm());
-    assert.deepEqual(z, { id: 'zigbee', stack: 'deconz', state: 'running', model: 'RaspBee II', channel: 25, devices: 3, phoscon: { factoryPassword: true } });
+    assert.deepEqual(z, { id: 'zigbee', stack: 'deconz', state: 'running', model: 'RaspBee II', channel: 25, devices: 3, phoscon: { factoryPassword: true, port: 8090 }, alexa: false });
     assert.equal(collectServices(fakeFm({ factory: false }))[0].phoscon.factoryPassword, false);
     assert.equal(collectServices(fakeFm({ factory: null }))[0].phoscon.factoryPassword, null);
     // läuft deCONZ nicht, ist der Zustand des Passworts egal

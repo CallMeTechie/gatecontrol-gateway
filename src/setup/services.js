@@ -61,7 +61,9 @@ function collectServices(fm) {
       const svc = { id: 'zigbee', stack: 'deconz', state: stateOf(z.state), model: model(z.model), channel: chan(z.channel), devices: count(z.devices) };
       // Werkspasswort in Phoscon: nur wenn sicher bekannt (zigbee.js prüft es selbst, zwischengespeichert)
       const factory = z.state === 'running' ? safe(() => fm.radio.zigbee.phosconFactoryPassword(), null) : null;
-      svc.phoscon = { factoryPassword: factory === true ? true : factory === false ? false : null };
+      // Port von Phoscon: 8090, mit „Für Amazon Alexa freigeben“ 80 (radio.js)
+      svc.phoscon = { factoryPassword: factory === true ? true : factory === false ? false : null, port: z.webPort === 80 ? 80 : 8090 };
+      svc.alexa = !!(z.alexa && z.alexa.enabled === true && z.webPort === 80);
       out.push(svc);
     }
   }

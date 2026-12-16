@@ -117,8 +117,16 @@ etwas über die Bewohner). Der Zustand wird höchstens alle 5 s neu gelesen
 
 **Phoscon öffnen.** Läuft Zigbee mit deCONZ, führt „Phoscon öffnen“ in einem
 neuen Tab zu Phoscon auf diesem Gateway: dieselbe Adresse, unter der die Seite
-geöffnet ist, Port 8090. Aus dem VPN (HTTPS) gibt es den Link nicht – dort
-steht nur der Hinweis auf Adresse und Port im Heimnetz.
+geöffnet ist, Port 8090 – mit „Für Amazon Alexa freigeben“ Port 80. Aus dem VPN
+(HTTPS) gibt es den Link nicht – dort steht nur der Hinweis auf Adresse und Port
+im Heimnetz.
+
+**Für Amazon Alexa freigeben.** Dann gehört der zweite Port (Pi-Image: 80) deCONZ
+(`docs/radio.md`): die Seite schließt ihn, bleibt unter `GC_SETUP_PORT` (8642)
+erreichbar und zeigt beim Zigbee-Dienst „Für Amazon Alexa freigegeben. Phoscon
+läuft auf Port 80 … Diese Seite erreichst du weiter unter Port 8642.“
+(`/api/state`: `alexa: true`, `services[].phoscon.port`, `services[].alexa`).
+Ist ein Port belegt, versucht die Seite es alle 15 s erneut.
 
 **Hinweis auf das Passwort.** Solange in Phoscon noch das Werkspasswort
 (`delight`) gilt, steht darüber gelb: „Phoscon hat noch kein eigenes Passwort.
@@ -264,7 +272,7 @@ aus dem Tunnel an. Mit `GC_SETUP_PAGE=off` gibt es auch die Seite im VPN nicht.
 | Variable (Dienst `gateway`) | Standard | Bedeutung |
 |---|---|---|
 | `GC_SETUP_PORT` | `8642` | Port der Seite |
-| `GC_SETUP_ALT_PORT` | – | zweiter Port (Raspberry-Pi-Image: `80`) |
+| `GC_SETUP_ALT_PORT` | – | zweiter Port (Raspberry-Pi-Image: `80`; mit „Für Amazon Alexa freigeben“ gehört er deCONZ) |
 | `GC_SETUP_VPN_PORT` | `8643` | Port der Statusseite aus dem VPN (HTTPS, nur Tunnel-Adresse), siehe oben |
 | `GC_SETUP_ALLOWED_HOSTS` | – | weitere erlaubte Namen in der `Host`-Zeile, mit Komma getrennt (z. B. `nas.fritz.box`) |
 | `GC_SETUP_PAGE` | an | `off`: keine Seite; ohne `gateway.env` beendet sich der Container wie früher |

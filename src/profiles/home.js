@@ -239,6 +239,12 @@ async function bootstrap(opts = {}) {
       try { hooks.attachVpnCert?.(() => vpnCert.status()); } catch (err) { logger.warn({ err: err.message }, 'setup page: vpn cert status not attached'); }
       // Statusseite: „Dienste auf diesem Gateway“ (src/setup/services.js – nur Name und grober Zustand)
       try { hooks.attachServices?.(() => featureMgr); } catch (err) { logger.warn({ err: err.message }, 'setup page: services not attached'); }
+      // „Für Amazon Alexa freigeben“: deCONZ bekommt Port 80 erst, wenn die Seite ihn freigegeben hat (src/radio/radio.js)
+      try {
+        if (typeof hooks.releaseAltPort === 'function' && featureMgr.radio && typeof featureMgr.radio.attachPort80 === 'function') {
+          featureMgr.radio.attachPort80((release) => hooks.releaseAltPort(release));
+        }
+      } catch (err) { logger.warn({ err: err.message }, 'setup page: port 80 hand-over not attached'); }
     },
 
     // 3. On config change → apply (Heimnetz-Teil vor den Routen)

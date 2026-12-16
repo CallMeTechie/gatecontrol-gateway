@@ -533,10 +533,24 @@ Die Werte in `settings.txt` gelten nur, solange in GateControl „automatisch“
 |---|---|
 | **8090** | deCONZ REST-API + Phoscon-Weboberfläche: `http://<ip-des-pi>:8090` bzw. `http://gc-<name>.local:8090` |
 | **8091** | deCONZ WebSocket (Ereignisse) |
+| **80** | Einrichtungs-/Statusseite (`http://gc-<name>.local`) – mit „Für Amazon Alexa freigeben“ stattdessen deCONZ/Phoscon (dann nicht mehr auf 8090) |
+| **8642** | Einrichtungs-/Statusseite (immer, auch mit Alexa) |
+| 1900/udp | deCONZ SSDP/UPnP (Phoscon-App und Alexa finden das Gateway) |
 | 8080 / 9876 | Gateway (Companion-Proxy / Management-API, nur auf der Tunnel-IP) |
 
-8090/8091 nicht als Listen-Port für L4-Routen *dieses* Gateways verwenden (der
-Listener würde mit `EADDRINUSE` übersprungen).
+8090/8091 (mit Alexa 80/8091) nicht als Listen-Port für L4-Routen *dieses* Gateways
+verwenden (der Listener würde mit `EADDRINUSE` übersprungen).
+
+**Amazon Alexa:** Alexa findet Zigbee-Geräte nur, wenn Phoscon auf Port 80 läuft
+(Hue-Bridge-Emulation von deCONZ). Dafür in GateControl › Gateways › dieser Pi ›
+Funk **„Für Amazon Alexa freigeben“** einschalten (nur mit RaspBee/ConBee, nicht mit
+zigbee2mqtt). Die Gateway-Seite ist dann nur noch unter `http://<ip-des-pi>:8642`
+erreichbar, Phoscon unter `http://<ip-des-pi>`; Routen auf deCONZ stellt GateControl
+selbst um. Danach: Phoscon-Passwort gesetzt? In der Alexa-App die Geräte eines alten
+Gateways löschen, in GateControl „Alexa koppeln (60 s)“ (oder Phoscon › Gateway › Erweitert ›
+„App authentifizieren“) und innerhalb von 60 s in der Alexa-App „Geräte suchen“.
+Braucht die Compose-Datei ab dem Host-Update 1.64.0 (sonst zeigt GateControl
+„Pi-Update nötig“). Details: `docs/radio.md` „Für Amazon Alexa freigeben“.
 
 **Wichtig nach dem ersten Start:** Phoscon unter `http://<ip-des-pi>:8090` öffnen und
 sofort das **Phoscon-Passwort** setzen – bis dahin kann jeder im LAN das Zigbee-Gateway
@@ -563,7 +577,8 @@ auf demselben Pi läuft wie das Gateway, zeigt die Route auf das Gateway selbst:
 
 1. **Route anlegen** (Routen → Neu): HTTP-Route, am besten nur intern erreichbar,
    Ziel-Typ **Home Gateway (LAN)**, Gateway = dieser Pi, **LAN-Host `127.0.0.1`**,
-   **LAN-Port `8090`**.
+   **LAN-Port `8090`** (mit „Für Amazon Alexa freigeben“ `80` – GateControl stellt
+   bestehende Routen beim Umschalten selbst um).
    `127.0.0.1` ist hier richtig: Übernimmt in einem Gateway-Pool ein anderes Gateway die
    Route, schreibt GateControl das Ziel automatisch auf die LAN-IP dieses Pi um
    (GateControl-Doku „Gateway Loopback Failover“, `docs/gateway-loopback-failover.md`).

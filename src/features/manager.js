@@ -40,6 +40,7 @@ const logger = require('../logger');
 // radio-stick-assign: Funksticks von Hand Zigbee/Thread/„nicht verwenden“ zuordnen (features.radio.sticks, docs/radio.md)
 // radio-touchlink: Lampen per Touchlink suchen, blinken lassen, zurücksetzen (/api/radio/zigbee/touchlink/*, docs/radio.md)
 // radio-firmware: Firmware des deCONZ-Funkmoduls aktualisieren, Sicherung des Zigbee-Netzes (/api/radio/zigbee/firmware/*, docs/radio.md)
+// radio-alexa (nur gemeldet, wo es geht – Pi-Image): „Für Amazon Alexa freigeben“, deCONZ/Phoscon auf Port 80 (features.radio.alexa, docs/radio.md)
 // ipv6-lan: Heimnetz ohne IPv4 – meldet lan_ip6/lan_subnets6 (ULA), USV-Server auch unter einer privaten IPv6-Adresse
 // dns-vpn-names: der DNS-Filter behandelt die Zonen der VPN-Gerätenamen gesondert (features.internal_dns, docs/dns-cache.md)
 // transcode: Videos per Grafik-Hardware in H.264 8 Bit umwandeln, Dienst umwandeln (features.transcode, docs/transcode.md)
@@ -128,7 +129,7 @@ class FeatureManager {
       netwatch: f.netwatch.enabled, portscan: f.netwatch.portscan, inetq: f.inetq.enabled,
       speedtest: f.inetq.speedtest, presence: f.presence.enabled, presenceMacs: f.presence.macs.length, ups: f.ups.enabled,
       dns: f.dns.enabled, dnsProfiles: f.dns.profiles.length, vpnNameZones: f.dns.vpnNames ? f.dns.vpnNames.domains.length : 0, vpnNamesForward: !!(f.dns.vpnNames && f.dns.vpnNames.forward), cache: f.cache.enabled, print: f.print.enabled,
-      zigbee: f.radio.zigbee, zigbeeStack: f.radio.stack, radioSticks: f.radio.sticks.length, ble: f.radio.ble, thread: f.radio.thread, ai: f.ai.enabled, aiSource: f.ai.source, cameras: f.cameras.enabled, cameraCount: f.cameras.cameras.length, transcode: f.transcode.enabled, wlanguard: f.wlanguard.enabled, wlanguardDevices: f.wlanguard.devices.length, timezone: f.timezone,
+      zigbee: f.radio.zigbee, zigbeeStack: f.radio.stack, alexa: f.radio.alexa, radioSticks: f.radio.sticks.length, ble: f.radio.ble, thread: f.radio.thread, ai: f.ai.enabled, aiSource: f.ai.source, cameras: f.cameras.enabled, cameraCount: f.cameras.cameras.length, transcode: f.transcode.enabled, wlanguard: f.wlanguard.enabled, wlanguardDevices: f.wlanguard.devices.length, timezone: f.timezone,
     }, 'features applied');
     return this._serial(async () => {
       await this.dns.apply(f.dns);
@@ -152,6 +153,8 @@ class FeatureManager {
     const mem = process.memoryUsage();
     const caps = this.wlansensor.capable() ? [...CAPABILITIES, 'wlanguard-sensor'] : [...CAPABILITIES];
     if (this.ssh.capable()) caps.push('ssh-remote');
+    // radio-alexa: „Für Amazon Alexa freigeben“ (deCONZ auf Port 80, features.radio.alexa) – nur Pi-Image
+    if (typeof this.radio.alexaCapable === 'function' && this.radio.alexaCapable()) caps.push('radio-alexa');
     const ssh = this.ssh.capable() ? this.ssh.telemetry() : null;
     return {
       capabilities: caps,
