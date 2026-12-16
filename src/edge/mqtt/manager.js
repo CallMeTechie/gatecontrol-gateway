@@ -31,6 +31,22 @@
 // wie 8883 (am Tunnel nur, wenn dort 8884 frei ist). Fällt 8883 auf das selbst
 // erzeugte zurück, entfällt 8884. Eine Erneuerung des Gerätezertifikats berührt
 // die Dateien von 8884 nicht (eigener Ordner tls-self/), Verbindungen bleiben.
+//
+// Verbundene Clients (Status `clients`, `clientList`, `untracked`, `accounts`):
+// alles aus EINER Quelle, den Verbindungsmeldungen des Brokers ($SYS/broker/log/N):
+// je Client-ID eine Sitzung { Konto, Adresse, seit, Protokoll, TLS }. Zähler,
+// Liste und „Konto verbunden“ passen dadurch immer zueinander. Früher kam der
+// Zähler aus $SYS/broker/clients/connected – den veröffentlicht Mosquitto nur
+// alle sys_interval (10 s) und nur bei Änderung, und er löste keine Statusmeldung
+// aus: zum Server ging bei jedem Verbinden/Trennen der Zähler von VORHER (Konto
+// „verbunden“, aber „0 Clients“ – und umgekehrt).
+// Übernahme (gleiche Client-ID verbindet neu): Mosquitto meldet erst „Client X
+// [alte Adresse] disconnected: session taken over.“, dann die neue Verbindung.
+// Eine Trennmeldung mit ANDERER Adresse als die bekannte Sitzung (abgelehnter
+// Anmeldeversuch mit falschem Passwort, alte Verbindung nach der neuen) lässt die
+// Sitzung stehen. $SYS/broker/clients/connected dient nur noch dazu, Clients zu
+// erkennen, die schon vor dem Abo der Meldungen verbunden waren (Neustart des
+// Gateway-Dienstes bei laufendem Broker): `untracked` – ohne Einzelheiten.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -61,9 +77,19 @@ function lanAddresses(ifaces = os.networkInterfaces()) {
   return [...new Set(out)].sort();
 }
 
-// Mosquitto 2.1: "Client <id> [<ip>:<port>] disconnected." (ältere ohne Adresse)
-const DISCONNECT_RE = /Client (\S+)(?: \[[^\]]*\])? (?:disconnected|closed its connection|has exceeded timeout)/;
-const CONNECT_RE = /New client connected from \S+ as (\S+) \(.*?u'([^']*)'\)/;
+// Mosquitto 2.1: "Client <id> [<ip>:<port>] disconnected[: <Grund>]." (ältere ohne Adresse,
+// "closed its connection", "has exceeded timeout", "Socket error on client <id>, disconnecting.")
+const DISCONNECT_RE = /Client (\S+)(?: \[([^\]]*)\])? (?:disconnected|closed its connection|has exceeded timeout)/;
+const SOCKET_ERROR_RE = /Socket error on client (\S+), disconnecting/;
+// "New client connected from <ip>:<port> as <id> (p<Protokoll>, c<clean>, k<keepalive>[, u'<Konto>'])."
+const CONNECT_RE = /New client connected from (\S+):(\d+) as (\S+) \(p(\d+), c\d+, k\d+(?:, u'(.*)')?\)\.?\s*$/;
+// direkt nach der Verbindung, nur mit TLS: "Client <id> negotiated <Version> cipher <Name>"
+const TLS_RE = /Client (\S+) negotiated \S+ cipher /;
+// Mosquitto: p3 = MQTT 3.1, p4 = 3.1.1, p5 = 5.0
+const PROTOCOLS = { 3: '3.1', 4: '3.1.1', 5: '5.0' };
+const MAX_SESSIONS = 1024;   // gemerkte Sitzungen (nur angemeldete Clients erscheinen in den Meldungen)
+const MAX_CLIENT_LIST = 128; // in der Statusmeldung (ein WebSocket-Frame: 64 KB)
+const ID_MAX = 64;
 
 const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -108,9 +134,10 @@ class MqttManager {
     this.subs = new Map();     // `${plugin}#${id}` → { plugin, id, filter, toChild }
     this.filterRefs = new Map(); // filter → Anzahl
     this.nextId = 0;
-    this.clients = 0;
-    this.accounts = new Map(); // user → { connected, lastSeen }
-    this.clientUsers = new Map(); // clientId → user
+    this.sysClients = 0;          // $SYS/broker/clients/connected (alle Sockets, auch das interne Konto)
+    this.sessions = new Map();    // clientId → { user, ip, addr, since, proto, tls } aus den Verbindungsmeldungen
+    this.untracked = 0;           // verbunden, aber ohne Meldung gesehen (vor dem Abo verbunden)
+    this.lastSeen = new Map();    // user → ISO-Zeit der letzten Verbindung/Trennung
     this.tls = 'off';
     this.lastAddrs = [];
     // Konten und Themen des Gateways selbst (Funk: zigbee2mqtt, src/radio/z2m.js) – kommen
@@ -372,7 +399,14 @@ class MqttManager {
     const c = this.clientFactory({ host: '127.0.0.1', port: PORT, clientId: `gc-edge-host-${process.pid}`, username: INTERNAL_USER, password: this.password });
     this.client = c;
     c.on('message', (topic, payload, meta) => this.onMessage(topic, payload, meta));
-    c.on('close', () => { if (this.client === c) { this.client = null; this.logger.warn('edge: MQTT connection lost'); this.onChange(); this.scheduleRetry(); } });
+    c.on('close', () => {
+      if (this.client !== c) return;
+      this.client = null;
+      this.resetSessions(); // Broker neu gestartet (seine Clients sind getrennt) – oder Meldungen verpasst
+      this.logger.warn('edge: MQTT connection lost');
+      this.onChange();
+      this.scheduleRetry();
+    });
     c.connect().then(async () => {
       this.logger.info('edge: connected to the local MQTT broker');
       this.onChange();
@@ -401,11 +435,17 @@ class MqttManager {
     const c = this.client;
     this.client = null;
     if (c) c.end();
-    this.clients = 0;
+    this.resetSessions();
+  }
+
+  resetSessions() {
+    this.sessions.clear();
+    this.sysClients = 0;
+    this.untracked = 0;
   }
 
   onMessage(topic, payload, meta) {
-    if (topic === '$SYS/broker/clients/connected') { this.clients = Number(payload.toString()) || 0; return; }
+    if (topic === '$SYS/broker/clients/connected') { this.onSysClients(payload.toString()); return; }
     if (topic === '$SYS/broker/log/N') { this.onLog(payload.toString('utf8')); return; }
     for (const [f, set] of this.localSubs) {
       if (!topics.matches(f, topic)) continue;
@@ -417,23 +457,57 @@ class MqttManager {
     }
   }
 
+  /**
+   * Zähler des Brokers (alle 10 s, nur bei Änderung): Sockets, die keine bekannte Sitzung
+   * haben → `untracked`. Ohne Einfluss auf Liste und Kontostatus.
+   */
+  onSysClients(text) {
+    const n = Number.parseInt(text, 10);
+    this.sysClients = Number.isSafeInteger(n) && n >= 0 ? n : 0;
+    const self = this.client && this.client.connected ? 1 : 0;
+    const untracked = Math.max(0, this.sysClients - self - this.sessions.size);
+    if (untracked !== this.untracked) { this.untracked = untracked; this.onChange(); }
+  }
+
+  seen(user) {
+    if (user) this.lastSeen.set(user, new Date(this.now()).toISOString());
+  }
+
   onLog(line) {
     let m = CONNECT_RE.exec(line);
     if (m) {
-      this.clientUsers.set(m[1], m[2]);
-      this.accounts.set(m[2], { connected: true, lastSeen: new Date(this.now()).toISOString() });
+      const [, ip, port, id, proto, user = ''] = m;
+      if (!this.sessions.has(id) && this.sessions.size >= MAX_SESSIONS) return;
+      const prev = this.sessions.get(id);
+      if (prev) this.seen(prev.user); // Übernahme ohne vorherige Trennmeldung
+      this.sessions.set(id, { user, ip, addr: `${ip}:${port}`, since: new Date(this.now()).toISOString(), proto: Number(proto), tls: false });
+      this.seen(user);
+      // der Socket war im Zähler des Brokers schon vor der Anmeldung → nicht doppelt zählen;
+      // stimmt das nicht, korrigiert die nächste Zählermeldung (die Zahl ändert sich dann)
+      if (!prev && this.untracked > 0) this.untracked--;
       this.onChange();
       return;
     }
-    m = DISCONNECT_RE.exec(line);
+    m = TLS_RE.exec(line);
     if (m) {
-      const user = this.clientUsers.get(m[1]);
-      this.clientUsers.delete(m[1]);
-      if (user && ![...this.clientUsers.values()].includes(user)) {
-        this.accounts.set(user, { connected: false, lastSeen: new Date(this.now()).toISOString() });
-        this.onChange();
-      }
+      const s = this.sessions.get(m[1]);
+      if (s && !s.tls) { s.tls = true; this.onChange(); }
+      return;
     }
+    m = DISCONNECT_RE.exec(line) || SOCKET_ERROR_RE.exec(line);
+    if (!m) return;
+    const s = this.sessions.get(m[1]);
+    if (!s) return;
+    // andere Verbindung derselben Client-ID (abgelehnter Versuch, alte Verbindung): Sitzung bleibt
+    if (m[2] && m[2] !== s.addr) return;
+    this.sessions.delete(m[1]);
+    this.seen(s.user);
+    this.onChange();
+  }
+
+  /** Sitzungen anderer Konten als des internen (die Clients, die man anzeigt). */
+  externalSessions() {
+    return [...this.sessions.entries()].filter(([, s]) => s.user !== INTERNAL_USER);
   }
 
   // ─── gc.mqtt.* ────────────────────────────────
@@ -495,9 +569,19 @@ class MqttManager {
   }
 
   status() {
+    const running = !!(this.client && this.client.connected);
+    const users = new Set(running ? this.externalSessions().map(([, x]) => x.user) : []);
     return {
-      running: !!(this.client && this.client.connected),
-      clients: Math.max(0, this.clients - (this.client && this.client.connected ? 1 : 0)), // ohne das interne Konto
+      running,
+      // ohne das interne Konto; dieselbe Quelle wie clientList und accounts[].connected
+      clients: running ? this.externalSessions().length + this.untracked : 0,
+      untracked: running ? this.untracked : 0,
+      // nie Passwörter: Client-ID, Konto, Adresse (ohne Port), seit, Protokoll, TLS
+      clientList: running ? this.externalSessions()
+        .sort((a, b) => (a[1].since < b[1].since ? -1 : a[1].since > b[1].since ? 1 : 0))
+        .slice(0, MAX_CLIENT_LIST)
+        .map(([id, x]) => ({ id: id.slice(0, ID_MAX), user: x.user.slice(0, ID_MAX), ip: x.ip, since: x.since,
+          protocol: PROTOCOLS[x.proto] || null, tls: x.tls })) : [],
       tls: this.tls,
       // Fingerabdruck (SHA-256 über DER, hex) und Zertifikat (PEM, öffentlich) des TLS-Listeners;
       // mit dem Gerätezertifikat statt des PEM der Name (tlsHost) – dort prüfen Clients den Namen
@@ -507,8 +591,8 @@ class MqttManager {
       } : {}),
       // Port 8884 neben dem Gerätezertifikat: Fingerabdruck und PEM des selbst erzeugten (zum Hinterlegen im Gerät)
       ...(this.tls === 'on' && this.fpActive ? { tlsFp: { port: TLS_FP_PORT, sha256: this.fpActive.sha256, cert: this.fpActive.cert } } : {}),
-      accounts: (this.cfg.accounts || []).map((a) => ({ user: a.user, connected: !!(this.accounts.get(a.user) || {}).connected,
-        lastSeen: (this.accounts.get(a.user) || {}).lastSeen || null })),
+      accounts: (this.cfg.accounts || []).map((a) => ({ user: a.user, connected: users.has(a.user),
+        lastSeen: this.lastSeen.get(a.user) || null })),
     };
   }
 

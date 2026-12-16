@@ -121,12 +121,13 @@ test('gc.mqtt.*: nur genehmigte Themen (Manifest ∩ pluginTopics), Abos mit Ref
     m.dropPlugin('p1');
     assert.deepStrictEqual(fake.unsubs, ['shellies/+/relay/#'], 'letztes Abo weg → Broker-Abo weg');
     assert.ok(b.id);
-    // Konten + Clients aus $SYS
+    // Konten + Clients: Sitzungen aus den Verbindungsmeldungen, $SYS nur für vorher verbundene
     m.cfg.accounts = [{ user: 'shelly', hash: 'x', acl: [] }];
     fake.emit('message', '$SYS/broker/clients/connected', Buffer.from('3'), {});
-    fake.emit('message', '$SYS/broker/log/N', Buffer.from("1: New client connected from 192.168.1.20:5000 as shelly1 (p2, c1, k60, u'shelly')."), {});
+    assert.strictEqual(m.status().untracked, 2, 'zwei Clients waren schon vor dem Abo verbunden (ohne das interne Konto)');
+    fake.emit('message', '$SYS/broker/log/N', Buffer.from("1: New client connected from 192.168.1.20:5000 as shelly1 (p4, c1, k60, u'shelly')."), {});
     let st = m.status();
-    assert.strictEqual(st.clients, 2, 'ohne das interne Konto');
+    assert.strictEqual(st.clients, 2, 'ohne das interne Konto; der neue Socket stand schon im Zähler');
     assert.strictEqual(st.accounts[0].connected, true);
     fake.emit('message', '$SYS/broker/log/N', Buffer.from('2: Client shelly1 [192.168.1.20:5000] disconnected.'), {});
     st = m.status();
@@ -240,4 +241,155 @@ test('mDNS: _mqtt._tcp wird angekündigt und auf Fragen beantwortet; browse lief
   assert.deepStrictEqual(found, [{ host: 'plug.local', ip: '192.168.1.50', port: 80, service: '_shelly._tcp', txt: ['gen=2'] }], 'einmal je Gerät');
   s.announce(null);
   s.close();
+});
+
+/** Manager mit Fake-Client und einem Konto, Statusmeldungen mitgezählt. */
+async function sessionManager() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-mqtt-'));
+  const fake = new FakeClient();
+  let t = Date.parse('2026-01-01T10:00:00Z');
+  const m = new MqttManager({ dir, getLanAddrs: () => ['192.168.1.10'], clientFactory: () => fake, now: () => t });
+  await m.apply({ enabled: true, tls: false, accounts: [{ user: 'konto1', hash: 'x', acl: [] }], pluginTopics: {} });
+  await new Promise((r) => setImmediate(r));
+  const changes = [];
+  m.onChange = () => changes.push(m.status());
+  const log = (line) => fake.emit('message', '$SYS/broker/log/N', Buffer.from(`1700000000: ${line}`), {});
+  const sys = (n) => fake.emit('message', '$SYS/broker/clients/connected', Buffer.from(String(n)), {});
+  const tick = (ms) => { t += ms; };
+  const done = async () => { await m.stop(); fs.rmSync(dir, { recursive: true, force: true }); };
+  return { m, fake, changes, log, sys, tick, done };
+}
+
+test('MQTT-Clients: Zähler, Liste und Kontostatus kommen zusammen und sofort (kein Zähler von vorher)', async () => {
+  const { m, changes, log, sys, tick, done } = await sessionManager();
+  try {
+    sys(1); // nur das interne Konto
+    assert.strictEqual(m.status().clients, 0);
+    // Tasmota verbindet: die Statusmeldung trägt sofort 1 Client UND „verbunden“
+    log("New client connected from 192.168.1.50:51000 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    let st = changes.at(-1);
+    assert.strictEqual(st.clients, 1, 'Zähler in derselben Meldung wie der Kontostatus');
+    assert.strictEqual(st.accounts[0].connected, true);
+    assert.deepStrictEqual(st.clientList, [{ id: 'tasmota_ABC123', user: 'konto1', ip: '192.168.1.50', since: '2026-01-01T10:00:00.000Z', protocol: '3.1.1', tls: false }]);
+    // der Zähler des Brokers folgt bis zu 10 s später – ändert nichts mehr
+    const n = changes.length;
+    sys(2);
+    assert.strictEqual(changes.length, n, 'keine neue Meldung, nichts verändert');
+    assert.strictEqual(m.status().clients, 1);
+    // Trennen: sofort 0 Clients und „nicht verbunden“ – nicht umgekehrt
+    tick(60000);
+    log('Client tasmota_ABC123 [192.168.1.50:51000] disconnected.');
+    st = changes.at(-1);
+    assert.strictEqual(st.clients, 0);
+    assert.strictEqual(st.accounts[0].connected, false);
+    assert.strictEqual(st.accounts[0].lastSeen, '2026-01-01T10:01:00.000Z');
+    assert.deepStrictEqual(st.clientList, []);
+    sys(1);
+    assert.strictEqual(m.status().clients, 0);
+  } finally { await done(); }
+});
+
+test('MQTT-Clients: Neuverbinden mit gleicher Client-ID (Übernahme) und Passwortwechsel', async () => {
+  const { m, changes, log, sys, tick, done } = await sessionManager();
+  try {
+    sys(1);
+    log("New client connected from 192.168.1.50:51000 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    sys(2);
+    // Übernahme: Mosquitto 2.1 meldet erst die alte Verbindung, dann die neue
+    tick(5000);
+    log('Client tasmota_ABC123 [192.168.1.50:51000] disconnected: session taken over.');
+    log("New client connected from 192.168.1.50:51001 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    let st = changes.at(-1);
+    assert.strictEqual(st.clients, 1);
+    assert.strictEqual(st.accounts[0].connected, true);
+    assert.strictEqual(st.clientList.length, 1);
+    assert.strictEqual(st.clientList[0].since, '2026-01-01T10:00:05.000Z', 'neue Sitzung');
+    // alte Verbindung meldet sich NACH der neuen ab → neue Sitzung bleibt
+    log('Client tasmota_ABC123 [192.168.1.50:51000] disconnected: connection closed by client.');
+    assert.strictEqual(m.status().clients, 1);
+    assert.strictEqual(m.status().accounts[0].connected, true);
+    // Übernahme ohne Trennmeldung (ältere Broker): weiterhin genau eine Sitzung
+    log("New client connected from 192.168.1.50:51002 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    assert.strictEqual(m.status().clients, 1);
+    // Passwort am Gerät geändert: Gerät trennt, neue Versuche werden abgelehnt
+    tick(5000);
+    log('Client tasmota_ABC123 [192.168.1.50:51002] disconnected.');
+    sys(1);
+    log('Client tasmota_ABC123 [192.168.1.50:51003] disconnected: bad username or password.');
+    log('Client tasmota_ABC123 [192.168.1.50:51004] disconnected: not authorised.');
+    st = m.status();
+    assert.strictEqual(st.clients, 0, 'abgelehnte Versuche zählen nicht');
+    assert.strictEqual(st.accounts[0].connected, false);
+    // Passwort passt wieder (in GateControl neu gesetzt): verbunden und 1 Client – zusammen
+    tick(5000);
+    log("New client connected from 192.168.1.50:51005 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    st = changes.at(-1);
+    assert.strictEqual(st.clients, 1);
+    assert.strictEqual(st.accounts[0].connected, true);
+    // ein abgelehnter Versuch mit derselben Client-ID trennt die bestehende Sitzung nicht
+    log('Client tasmota_ABC123 [192.168.1.77:40000] disconnected: not authorised.');
+    assert.strictEqual(m.status().clients, 1);
+    assert.strictEqual(m.status().accounts[0].connected, true);
+  } finally { await done(); }
+});
+
+test('MQTT-Clients: TLS, Protokoll, mehrere Clients eines Kontos, interne und fremde Konten, alte Meldungsformen', async () => {
+  const { m, log, done } = await sessionManager();
+  try {
+    log("New client connected from 192.168.1.60:40000 as plug-1 (p5, c1, k60, u'konto1').");
+    log('Client plug-1 negotiated TLSv1.3 cipher TLS_AES_256_GCM_SHA384');
+    log("New client connected from 192.168.1.61:40001 as plug-2 (p3, c1, k60, u'konto1').");
+    log("New client connected from 127.0.0.1:40002 as gc-edge-host-9 (p4, c1, k30, u'gc-edge').");
+    log("New client connected from 127.0.0.1:40003 as zigbee2mqtt_1 (p4, c1, k60, u'gc-zigbee2mqtt').");
+    let st = m.status();
+    assert.strictEqual(st.clients, 3, 'internes Konto nie mitgezählt');
+    assert.deepStrictEqual(st.clientList.map((c) => [c.id, c.protocol, c.tls]), [['plug-1', '5.0', true], ['plug-2', '3.1', false], ['zigbee2mqtt_1', '3.1.1', false]]);
+    assert.ok(st.clientList.every((c) => !('password' in c)));
+    // ein Konto mit zwei Clients bleibt verbunden, bis der letzte geht
+    log('Client plug-1 [192.168.1.60:40000] disconnected: exceeded timeout.');
+    assert.strictEqual(m.status().accounts[0].connected, true);
+    // ältere Mosquitto-Meldung ohne Adresse
+    log('Socket error on client plug-2, disconnecting.');
+    st = m.status();
+    assert.strictEqual(st.accounts[0].connected, false);
+    assert.strictEqual(st.clients, 1);
+  } finally { await done(); }
+});
+
+test('MQTT-Clients: vor dem Abo verbundene Clients (untracked), Verbindungsverlust leert die Sitzungen', async () => {
+  const { m, fake, changes, log, sys, done } = await sessionManager();
+  try {
+    sys(3); // internes Konto + zwei unbekannte (Gateway-Dienst neu gestartet, Broker lief weiter)
+    let st = changes.at(-1);
+    assert.strictEqual(st.untracked, 2);
+    assert.strictEqual(st.clients, 2);
+    assert.deepStrictEqual(st.clientList, []);
+    // einer davon verbindet neu → bekannt, Summe bleibt
+    log("New client connected from 192.168.1.50:51000 as tasmota_ABC123 (p4, c1, k30, u'konto1').");
+    st = changes.at(-1);
+    assert.strictEqual(st.clients, 2);
+    assert.strictEqual(st.untracked, 1);
+    sys(3);
+    assert.strictEqual(m.status().untracked, 1);
+    // Verbindung zum Broker weg → nichts mehr behauptet
+    fake.connected = false;
+    fake.emit('close');
+    st = m.status();
+    assert.strictEqual(st.running, false);
+    assert.strictEqual(st.clients, 0);
+    assert.deepStrictEqual(st.clientList, []);
+    assert.strictEqual(st.accounts[0].connected, false);
+  } finally { await done(); }
+});
+
+test('MQTT-Clients: Liste begrenzt, Client-ID gekürzt', async () => {
+  const { m, log, done } = await sessionManager();
+  try {
+    for (let i = 0; i < 200; i++) log(`New client connected from 192.168.1.${i % 250}:${10000 + i} as c${i}${'x'.repeat(i === 0 ? 100 : 0)} (p4, c1, k30, u'konto1').`);
+    const st = m.status();
+    assert.strictEqual(st.clients, 200);
+    assert.strictEqual(st.clientList.length, 128);
+    assert.strictEqual(st.clientList[0].id.length, 64);
+    assert.ok(Buffer.byteLength(JSON.stringify(st), 'utf8') < 32 * 1024, 'passt in einen Frame');
+  } finally { await done(); }
 });
