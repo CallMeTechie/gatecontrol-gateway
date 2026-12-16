@@ -547,7 +547,7 @@ Funk **„Für Amazon Alexa freigeben“** einschalten (nur mit RaspBee/ConBee, 
 zigbee2mqtt). Die Gateway-Seite ist dann nur noch unter `http://<ip-des-pi>:8642`
 erreichbar, Phoscon unter `http://<ip-des-pi>`; Routen auf deCONZ stellt GateControl
 selbst um. Danach: Phoscon-Passwort gesetzt? In der Alexa-App die Geräte eines alten
-Gateways löschen, in GateControl „Entsperren“ (oder Phoscon › Gateway › Erweitert ›
+Gateways löschen, in GateControl „Alexa koppeln (60 s)“ (oder Phoscon › Gateway › Erweitert ›
 „App authentifizieren“) und innerhalb von 60 s in der Alexa-App „Geräte suchen“.
 Braucht die Compose-Datei ab dem Host-Update 1.64.0 (sonst zeigt GateControl
 „Pi-Update nötig“). Details: `docs/radio.md` „Für Amazon Alexa freigeben“.

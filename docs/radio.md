@@ -238,8 +238,9 @@ GateControl (Gateway › Funk, `features.radio.alexa`, Standard aus) tauscht das
 
 **In der Alexa-App:** Phoscon-Passwort muss gesetzt sein. Wer vorher ein anderes
 Gateway in Alexa hatte, löscht dessen Geräte in der Alexa-App. Dann in GateControl
-„Entsperren (60 s)“ bzw. in Phoscon Einstellungen › Gateway › Erweitert › „App
-authentifizieren“ und innerhalb von 60 s in der Alexa-App **„Geräte suchen“**
+**„Alexa koppeln (60 s)“** (entsperrt deCONZ wie `POST /api/radio/zigbee/unlock`) bzw. in
+Phoscon Einstellungen › Gateway › Erweitert › „App authentifizieren“ und innerhalb von
+60 s in der Alexa-App **„Geräte suchen“**
 (Echo legt sich mit `POST /api` einen eigenen Schlüssel an – das geht nur entsperrt).
 Echo und Pi müssen im selben Netz (Subnetz, Multicast erlaubt) sein.
 
