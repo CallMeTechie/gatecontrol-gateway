@@ -342,7 +342,8 @@ Mosquitto nicht über fremde Besitzer); dorthin zeigen auch die Pfade in
   Gateway-Container, bei alter Compose-Datei der Edge-Host);
 * `acl`: je Konto die Themen aus dem `state`; das interne Konto darf nur die
   `pluginTopics` (plus Lesen von `$SYS/broker/clients/connected` und
-  `$SYS/broker/log/N` für die Statusmeldung).
+  `$SYS/broker/log/N` für die Statusmeldung) und **liest** die Schreibthemen der
+  Gerätekonten (Themenprüfung, siehe unten).
 
 Der Wächter im `mqtt`-Container startet Mosquitto, sobald `enabled` und
 `mosquitto.conf` da sind (vorher kopiert er die Dateien), startet neu, wenn sich `mosquitto.conf` ändert
@@ -421,7 +422,7 @@ als ein genehmigter Filter. QoS 0/1, höchstens 64 Abos je Plugin, Nutzlast ≤
 256 KB. Endet ein Edge-Prozess, werden seine Abos aufgeräumt.
 
 **Status:** `mqtt: { running, clients, untracked, clientList, tls, tlsSha256?, tlsCert?, accounts:
-[{ user, connected, lastSeen }] }` – `running` = internes Konto verbunden.
+[{ user, connected, lastSeen, topics }] }` – `running` = internes Konto verbunden.
 `clients`, `clientList` und `connected`/`lastSeen` kommen aus **einer** Quelle,
 den Verbindungsmeldungen des Brokers (`$SYS/broker/log/N`): je Client-ID eine
 Sitzung, eine Übernahme (gleiche Client-ID verbindet neu) ersetzt sie, eine
@@ -433,7 +434,40 @@ Einzelheiten); `clients` zählt sie mit, das interne Konto nie. `tls`: `off` | `
 `missing_cert`; nur mit `on` dazu `tlsSha256` (64 Hex-Zeichen, klein) und
 `tlsCert` (das Zertifikat als PEM – öffentlich, nie der Schlüssel).
 
-Tests: `tests/edge_mqtt.test.js`, `tests/edge_mqtt_tls.test.js` (Zertifikat,
+**Themenprüfung (`accounts[].topics`, Merkmal `mqtt-topic-check`):** Mosquitto
+2.1.2 meldet abgelehnte Nachrichten („Denied PUBLISH from …“) nur auf Log-Stufe
+`debug` – die geht nie nach `$SYS/broker/log/*` (`log_dest topic` lässt `debug`
+aus), und `debug` auf stdout schriebe jede Nachricht ins Container-Log. Darum
+prüft das Gateway von der anderen Seite: Gerätekonten (ein Schreibthema nennt
+den Kontonamen als Ebene – `devices/<konto>/#`, `tasmota/<konto>/#`,
+`shellies/<konto>/#` …) bekommen ihre Schreibthemen im ACL des internen Kontos
+zum **Lesen**; eine zweite Verbindung `gc-edge-watch-<pid>` (Mosquitto liefert
+überlappende Abos doppelt – die Edge-Teile sollen nichts zweimal bekommen)
+abonniert sie. Ein Gerät meldet sich beim Verbinden sofort (Tasmota LWT,
+Shelly `online`); ist ein Konto seit 90 s verbunden (gezählt ab Verbindung und
+Abo) und kam in der Zeit nichts auf seine Themen (gespeicherte Nachrichten
+zählen nicht), sendet es auf gesperrte – Tasmota mit Full Topic
+`%prefix%/%topic%/`, Topic ≠ Konto, Shelly mit Standard-Präfix: `topics:
+'silent'` (sonst `'ok'`, oder `null`: kein Gerätekonto, nicht verbunden,
+Prüfung läuft). Ändert sich, welche Konten `silent` sind, geht eine
+Statusmeldung raus (Prüfung alle 15 s). Programme (Home Assistant mit
+`tasmota/#`) prüft niemand.
+
+**„Korrigieren“ (`POST /api/mqtt/fix { user, password?, httpUser? }`,
+Management-Aufruf des Servers, `src/api/routes/mqtt.js` → `src/edge/mqtt/fix.js`):**
+das Gateway stellt die Themen im Gerät per HTTP um – Ziel ist nur die Adresse
+der jüngsten Sitzung des Kontos (privates LAN). Tasmota: `Backlog Topic
+<konto>; FullTopic <wurzel>/%topic%/%prefix%/`; Shelly Gen2+:
+`MQTT.SetConfig { topic_prefix: <wurzel>/<konto> }` und Neustart (Digest,
+Benutzer `admin`); Shelly Gen1: `mqtt_id=<konto>` (nur mit
+`shellies/<konto>/#`) und Neustart. `<wurzel>` aus dem Konto
+(`tasmota`/`shellies` vor `devices`). Das Gerätepasswort gilt nur für diese
+Anfrage – nie gespeichert, nie geloggt. Antwort `{ ok, family, topic }` oder
+`{ error }`: `not_connected` (409), `not_found` (404), `auth_required` /
+`auth_failed` (401), `unsupported` / `unsupported_topic` (422), `unreachable` /
+`device_error` (502), `mqtt_unavailable` (503, alte Compose-Datei).
+
+Tests: `tests/edge_mqtt.test.js`, `tests/edge_mqtt_topic_check.test.js`, `tests/edge_mqtt_tls.test.js` (Zertifikat,
 Dateien, Status) und `tests/live/mqtt-tls-live.js` gegen einen echten Mosquitto
 als Benutzer 61001 mit den Rechten der Compose-Datei (CI-Job `mqtt-tls`).
 
@@ -455,6 +489,7 @@ Der Edge-Teil ist ein CommonJS-Modul (`edge.entry`), das ein Objekt mit
 | `gc.lan.mdns.browse(service, onFound)` | `mdns.services` | `onFound({host, ip, port, service, txt})` → `{stop()}` |
 | `gc.lan.tcp.connect(host, port)` | `tcp.lan` | Duplex-Stream |
 | `gc.lan.http.request({method, url, headers, body, timeoutMs, pinSha256})` | `http.lan` | → `{status, headers, body, text(), json()}`; Antwort ≤ 5 MB, ≤ 30 s, keine Weiterleitungen; HTTPS siehe unten |
+| `gc.lan.neighbors()` | `http.lan` | → `[{ip, mac}]`: Nachbarn aus der ARP-Tabelle des Gateways (nur vollständige Einträge, nur erlaubte LAN-Adressen, höchstens 256); sendet nichts. Ab Merkmal `lan-neighbors` in `gc.gateway.features` – älter: die Funktion fehlt |
 | `gc.lan.tlsFingerprint({host, port, timeoutMs})` | `http.lan` oder `tcp.lan` | nur TLS-Handshake (keine Daten) → `{sha256, subject, issuer, validTo, selfSigned}` des Leaf-Zertifikats; `port` Standard 443, `timeoutMs` Standard 10 s (1–30 s) |
 | `gc.mqtt.subscribe(topic, fn)` / `gc.mqtt.publish(topic, payload, {retain, qos})` | `mqtt.topics` | lokaler Broker (siehe „MQTT“); ohne MQTT `not_enabled` |
 | `gc.serial.open(name, {baudRate})` | `serial` | **noch nicht verfügbar** (`not_available`): serielle Geräte werden in v1 nicht in den Container gereicht |

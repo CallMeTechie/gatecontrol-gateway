@@ -291,7 +291,8 @@ function makeGc(info) {
       delete: (key) => hostCall('store.delete', { key }),
     }),
     log: Object.freeze({ info: log('info'), warn: log('warn'), error: log('error') }),
-    lan: Object.freeze({ udp, mdns, tcp, http: httpApi, tlsFingerprint }),
+    // neighbors (Merkmal lan-neighbors): [{ ip, mac }] aus der ARP-Tabelle des Gateways (Fähigkeit http.lan)
+    lan: Object.freeze({ udp, mdns, tcp, http: httpApi, tlsFingerprint, neighbors: () => hostCall('lan.neighbors', {}).then((r) => (r && Array.isArray(r.neighbors) ? r.neighbors : [])) }),
     mqtt: Object.freeze({
       subscribe: async (topic, fn) => {
         const r = await hostCall('mqtt.subscribe', { topic });
