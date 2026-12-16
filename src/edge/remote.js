@@ -158,7 +158,7 @@ class GatewayRpc extends EventEmitter {
 }
 
 const NET_APIS = ['udp.bind', 'udp.send', 'udp.close', 'tcp.connect', 'tcp.write', 'tcp.end', 'tcp.destroy',
-  'http.request', 'tls.fingerprint', 'mdns.browse', 'mdns.stop', 'serial.open'];
+  'http.request', 'tls.fingerprint', 'mdns.browse', 'mdns.stop', 'serial.open', 'lan.neighbors'];
 
 /** gc.lan.* eines Edge-Teils – ausgeführt vom Gateway (gleiche Schnittstelle wie PluginNet). */
 class RemoteNet {

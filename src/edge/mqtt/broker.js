@@ -6,6 +6,7 @@
 //                    allow_anonymous false, password_file, acl_file
 //   passwd           Konten aus dem state (Hash im mosquitto_passwd-Format) + internes Konto
 //   acl              je Konto die Themen aus dem state; internes Konto nur pluginTopics
+//                    (lesen dazu: die Schreibthemen der Gerätekonten – Themenprüfung, manager.js)
 //   reload           Zähler – ändert er sich, schickt der Wächter im mqtt-Container SIGHUP
 //   enabled          vorhanden = Broker soll laufen
 //   tls/server.crt   nur mit TLS (state.mqtt.tls): das selbst erzeugte Zertifikat des
@@ -115,10 +116,15 @@ function buildPasswd(accounts, internalHash) {
   return [`${INTERNAL_USER}:${internalHash}`, ...accounts.map((a) => `${a.user}:${a.hash}`)].join('\n') + '\n';
 }
 
-function buildAcl(accounts, internalTopics) {
+/**
+ * `watchTopics`: Themen, auf die Gerätekonten schreiben dürfen – das interne Konto liest sie nur
+ * (Themenprüfung im Manager: sendet ein verbundenes Gerät überhaupt auf seine erlaubten Themen?).
+ */
+function buildAcl(accounts, internalTopics, watchTopics = []) {
   const out = ['# Automatisch erzeugt vom GateControl-Edge-Host – Änderungen gehen verloren.', '',
     `user ${INTERNAL_USER}`, 'topic read $SYS/broker/clients/connected', 'topic read $SYS/broker/log/N'];
   for (const t of internalTopics) out.push(`topic readwrite ${t}`);
+  for (const t of watchTopics) if (!internalTopics.includes(t)) out.push(`topic read ${t}`);
   for (const a of accounts) {
     out.push('', `user ${a.user}`);
     for (const r of a.acl) out.push(`topic ${r.access} ${r.topic}`);
@@ -187,7 +193,7 @@ class BrokerFiles {
    * Port 8884 (`tls-self/`), `fpExtraAddrs` wie `tlsExtraAddrs`. Ohne → `tls-self/` wird entfernt.
    * Liefert zusätzlich `fp` ('on' | 'off').
    */
-  write({ accounts, internalHash, internalTopics, listenAddrs, tls, cert = null, tlsExtraAddrs = [], fpCert = null, fpExtraAddrs = [] }) {
+  write({ accounts, internalHash, internalTopics, watchTopics = [], listenAddrs, tls, cert = null, tlsExtraAddrs = [], fpCert = null, fpExtraAddrs = [] }) {
     // data/ legt im neuen Weg der Wächter im eigenen Volume an
     if (this.brokerDir === this.dir) fs.mkdirSync(path.join(this.dir, 'data'), { recursive: true, mode: 0o700 });
     let tlsChanged = false;
@@ -208,7 +214,7 @@ class BrokerFiles {
     } : null;
     const confChanged = writeIfChanged(path.join(this.dir, 'mosquitto.conf'), buildConf({ dir: this.brokerDir, listenAddrs, tls: tlsFiles, fp }), this.fileMode);
     const a = writeIfChanged(path.join(this.dir, 'passwd'), buildPasswd(accounts, internalHash), this.fileMode);
-    const b = writeIfChanged(path.join(this.dir, 'acl'), buildAcl(accounts, internalTopics), this.fileMode);
+    const b = writeIfChanged(path.join(this.dir, 'acl'), buildAcl(accounts, internalTopics, watchTopics), this.fileMode);
     // neues Zertifikat unter denselben Pfaden: SIGHUP reicht (Mosquitto liest certfile/keyfile neu)
     if (a || b || tlsChanged || fpChanged) writeIfChanged(path.join(this.dir, 'reload'), `${Date.now()}-${++this.reloadSeq}\n`, 0o644);
     writeIfChanged(path.join(this.dir, 'enabled'), '1\n', 0o644);

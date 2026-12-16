@@ -38,7 +38,9 @@ const { checkBoundary } = require('./fence');
 //   z2m-thermostat-ext  Thermostate über zigbee2mqtt mit preset/boost/boost_time/window_* (docs/radio.md)
 //   radio-contacts      Fensterkontakte (Bluetooth, zigbee2mqtt) für Edge-Teile unter gatecontrol/contacts/# (docs/radio.md)
 //   transcode           Videos umwandeln: Dienst umwandeln und Mgmt /api/transcode/* (docs/transcode.md)
-const EDGE_FEATURES = Object.freeze(['edge-optional-caps', 'edge-optional-lan', 'z2m-thermostat-ext', 'radio-contacts', 'transcode']);
+//   lan-neighbors       gc.lan.neighbors(): Nachbarn aus der ARP-Tabelle des Gateways (Fähigkeit http.lan)
+//   mqtt-topic-check    Status mqtt.accounts[].topics (Themenprüfung) und Mgmt /api/mqtt/fix („Korrigieren“)
+const EDGE_FEATURES = Object.freeze(['edge-optional-caps', 'edge-optional-lan', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'lan-neighbors', 'mqtt-topic-check']);
 
 const GATEWAY_VERSION = (() => { try { return require('../../package.json').version; } catch { return '0.0.0'; } })();
 const DOWNLOAD_RETRY_MS = 60000;

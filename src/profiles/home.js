@@ -33,6 +33,7 @@ const { createTranscodeRouter } = require('../api/routes/transcode');
 const { VpnCertManager } = require('../vpncert/vpnCert');
 const { createVpnStatusServer } = require('../setup/vpnHttps');
 const { createStatusPageRouter } = require('../api/routes/statusPage');
+const { createMqttRouter } = require('../api/routes/mqtt');
 const path = require('node:path');
 
 const DEFAULT_ENV_PATH = process.env.GATEWAY_ENV_PATH || '/config/gateway.env';
@@ -291,6 +292,7 @@ async function bootstrap(opts = {}) {
       mergeRouter.use(createCamerasRouter({ featureMgr }));
       mergeRouter.use(createTranscodeRouter({ featureMgr }));
       mergeRouter.use(createStatusPageRouter({ getVpnStatus: () => vpnStatus }));
+      mergeRouter.use(createMqttRouter({ getMqtt: () => (edgeLink && edgeLink.bridge ? edgeLink.bridge.mqtt : null) }));
     },
 
     afterPoll: async () => {

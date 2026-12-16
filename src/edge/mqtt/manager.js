@@ -47,6 +47,22 @@
 // Sitzung stehen. $SYS/broker/clients/connected dient nur noch dazu, Clients zu
 // erkennen, die schon vor dem Abo der Meldungen verbunden waren (Neustart des
 // Gateway-Dienstes bei laufendem Broker): `untracked` – ohne Einzelheiten.
+//
+// Themenprüfung (Status `accounts[].topics`): Mosquitto meldet abgelehnte
+// Nachrichten („Denied PUBLISH from …“, 2.1.2: handle_publish.c) nur auf
+// Log-Stufe debug – und die geht nie nach $SYS/broker/log/* (logging.c lässt
+// debug für log_dest topic aus); debug auf stdout würde jede Nachricht ins
+// Container-Log schreiben. Stattdessen: das interne Konto LIEST die Themen,
+// auf die Gerätekonten schreiben dürfen (Konten, deren Schreibthema den
+// Kontonamen als Ebene hat: devices/<konto>/#, tasmota/<konto>/#,
+// shellies/<konto>/# …), über eine zweite Verbindung (`gc-edge-watch-…` –
+// Mosquitto liefert überlappende Abos doppelt, die Edge-Teile sollen nichts
+// doppelt bekommen). Ein Gerät, das seit SILENT_MS verbunden ist und in der
+// Zeit nichts auf seine erlaubten Themen geschickt hat, sendet auf gesperrte
+// (Tasmota mit Full Topic %prefix%/%topic%/, falsches Topic, Shelly mit
+// Standard-Präfix): `topics: 'silent'`. Ein Gerät meldet sich beim Verbinden
+// sofort (Tasmota LWT, Shelly online) – mit richtigen Themen also `ok`.
+// „Korrigieren“ (fix.js, POST /api/mqtt/fix) setzt die Themen dann im Gerät.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -87,7 +103,10 @@ const CONNECT_RE = /New client connected from (\S+):(\d+) as (\S+) \(p(\d+), c\d
 const TLS_RE = /Client (\S+) negotiated \S+ cipher /;
 // Mosquitto: p3 = MQTT 3.1, p4 = 3.1.1, p5 = 5.0
 const PROTOCOLS = { 3: '3.1', 4: '3.1.1', 5: '5.0' };
-const MAX_SESSIONS = 1024;   // gemerkte Sitzungen (nur angemeldete Clients erscheinen in den Meldungen)
+const MAX_SESSIONS = 1024;
+const WATCH_MAX = 256;         // gelesene Themen der Themenprüfung
+const SILENT_MS = 90 * 1000;   // so lange verbunden ohne Nachricht auf erlaubte Themen → silent
+const CHECK_MS = 15 * 1000;    // Themenprüfung: Abos nachziehen, Ergebnis neu bewerten   // gemerkte Sitzungen (nur angemeldete Clients erscheinen in den Meldungen)
 const MAX_CLIENT_LIST = 128; // in der Statusmeldung (ein WebSocket-Frame: 64 KB)
 const ID_MAX = 64;
 
@@ -98,6 +117,21 @@ const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 function hasLocalAddress(ip, ifaces = os.networkInterfaces()) {
   if (!ip) return false;
   return Object.values(ifaces).some((list) => (list || []).some((a) => a.family === 'IPv4' && a.address === ip));
+}
+
+/**
+ * Gerätekonten der Themenprüfung: Konto → Themen, auf die es schreiben darf – nur Konten, bei denen
+ * ein Schreibthema den Kontonamen als eigene Ebene hat (Vorlagen devices/<konto>/#, tasmota/<konto>/# …).
+ * Konten für Programme (Home Assistant mit tasmota/#, nur lesend) prüft niemand.
+ */
+function watchedAccounts(accounts) {
+  const out = new Map();
+  for (const a of accounts || []) {
+    if (!a || typeof a.user !== 'string' || !Array.isArray(a.acl)) continue;
+    const writes = a.acl.filter((r) => r && r.access !== 'read' && topics.validFilter(r.topic) && !r.topic.startsWith('$')).map((r) => r.topic);
+    if (writes.some((t) => t.split('/').includes(a.user))) out.set(a.user, [...new Set(writes)]);
+  }
+  return out;
 }
 
 /** Fingerabdruck (SHA-256 über DER, hex) des ersten Zertifikats und Ablauf; prüft, ob der Schlüssel passt. */
@@ -138,6 +172,13 @@ class MqttManager {
     this.sessions = new Map();    // clientId → { user, ip, addr, since, proto, tls } aus den Verbindungsmeldungen
     this.untracked = 0;           // verbunden, aber ohne Meldung gesehen (vor dem Abo verbunden)
     this.lastSeen = new Map();    // user → ISO-Zeit der letzten Verbindung/Trennung
+    // Themenprüfung: eigene Verbindung, die die Schreibthemen der Gerätekonten liest
+    this.watch = null;            // MqttClient (gc-edge-watch-<pid>)
+    this.watched = new Map();     // user → [Themen, auf die das Konto schreiben darf]
+    this.watchSubs = new Map();   // Thema → ms, seit dem das Abo steht
+    this.lastPub = new Map();     // user → ms der letzten (nicht gespeicherten) Nachricht auf seine Themen
+    this.checkTimer = null;
+    this.silentKey = '';
     this.tls = 'off';
     this.lastAddrs = [];
     // Konten und Themen des Gateways selbst (Funk: zigbee2mqtt, src/radio/z2m.js) – kommen
@@ -276,6 +317,11 @@ class MqttManager {
     return [...new Set(Object.values(cfg.pluginTopics || {}).flat().concat(this.local.topics))];
   }
 
+  /** Themen der Themenprüfung (das interne Konto liest sie nur). */
+  watchTopics() {
+    return [...new Set([...this.watched.values()].flat())].slice(0, WATCH_MAX);
+  }
+
   /** Konten für die Broker-Dateien: die des Servers, dazu die eigenen des Gateways (gleicher Name: das eigene gilt). */
   allAccounts() {
     const own = new Set(this.local.accounts.map((a) => a.user));
@@ -330,6 +376,9 @@ class MqttManager {
   /** Sollzustand (state.mqtt, bereits geprüft) anwenden. */
   async apply(cfg) {
     this.cfg = cfg;
+    // nur Konten des Servers (die eigenen des Gateways – zigbee2mqtt – prüft niemand)
+    this.watched = watchedAccounts(cfg.accounts);
+    for (const u of [...this.lastPub.keys()]) if (!this.watched.has(u)) this.lastPub.delete(u);
     if (!cfg.enabled || !this.available()) {
       if (cfg.enabled) this.logger.warn('edge: MQTT wanted, but the mqtt volume is missing');
       this.files.disable();
@@ -343,6 +392,11 @@ class MqttManager {
     }
     this.refresh();
     this.ensureClient();
+    this.syncWatch();
+    if (!this.checkTimer) {
+      this.checkTimer = setInterval(() => this.checkTopics(), CHECK_MS);
+      if (this.checkTimer.unref) this.checkTimer.unref();
+    }
   }
 
   /** Dateien neu schreiben (auch bei geänderten LAN-Adressen; vom Tick aufgerufen). */
@@ -360,7 +414,7 @@ class MqttManager {
     const fpTun = fpOwn ? this.tunnelFor(TLS_FP_PORT) : null;
     const fpExtra = fpTun ? fpTun.addrs : [];
     const r = this.files.write({ accounts: this.allAccounts(), internalHash: this.internalHash, internalTopics: this.internalTopics(),
-      listenAddrs: addrs, tls: this.cfg.tls, cert, tlsExtraAddrs: extra, fpCert: fpOwn, fpExtraAddrs: fpExtra });
+      watchTopics: this.watchTopics(), listenAddrs: addrs, tls: this.cfg.tls, cert, tlsExtraAddrs: extra, fpCert: fpOwn, fpExtraAddrs: fpExtra });
     const source = r.tls === 'on' && cert ? cert.source : null;
     const active = r.tls === 'on' && cert ? { sha256: cert.sha256, ...(source === 'self' ? { cert: cert.cert } : { host: cert.host }) } : null;
     const fpActive = r.fp === 'on' && fpOwn ? { sha256: fpOwn.sha256, cert: fpOwn.cert } : null;
@@ -432,10 +486,99 @@ class MqttManager {
   stopClient() {
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    clearInterval(this.checkTimer);
+    this.checkTimer = null;
     const c = this.client;
     this.client = null;
     if (c) c.end();
+    this.stopWatch();
     this.resetSessions();
+  }
+
+  // ─── Themenprüfung ────────────────────────────
+
+  stopWatch() {
+    const w = this.watch;
+    this.watch = null;
+    this.watchSubs.clear();
+    if (w) w.end();
+  }
+
+  /** Zweite Verbindung und ihre Abos auf den Stand der Gerätekonten bringen (Abo abgelehnt: nächster Lauf). */
+  syncWatch() {
+    const want = this.brokerEnabled() ? this.watchTopics() : [];
+    if (!want.length) { this.stopWatch(); return; }
+    if (!this.watch) {
+      const w = this.clientFactory({ host: '127.0.0.1', port: PORT, clientId: `gc-edge-watch-${process.pid}`, username: INTERNAL_USER, password: this.password });
+      this.watch = w;
+      w.on('message', (topic, payload, meta) => { if (this.watch === w) this.onWatchMessage(topic, meta); });
+      w.on('close', () => { if (this.watch === w) { this.watch = null; this.watchSubs.clear(); } });
+      w.connect().then(() => { if (this.watch === w) this.syncWatch(); }, () => { if (this.watch === w) { this.watch = null; this.watchSubs.clear(); } });
+      return;
+    }
+    if (!this.watch.connected) return;
+    const w = this.watch;
+    for (const f of [...this.watchSubs.keys()]) {
+      if (want.includes(f)) continue;
+      this.watchSubs.delete(f);
+      w.unsubscribe(f).catch(() => null);
+    }
+    for (const f of want) {
+      if (this.watchSubs.has(f)) continue;
+      // vor dem SIGHUP mit der neuen ACL lehnt der Broker das Abo ab – der nächste Lauf versucht es wieder
+      w.subscribe(f, 0).then(() => { if (this.watch === w && !this.watchSubs.has(f)) this.watchSubs.set(f, this.now()); }, () => null);
+    }
+  }
+
+  onWatchMessage(topic, meta) {
+    // gespeicherte Nachrichten (beim Abo nachgeliefert) sagen nichts über die jetzige Verbindung
+    if (meta && meta.retain) return;
+    const t = this.now();
+    for (const [user, list] of this.watched) if (list.some((f) => topics.matches(f, topic))) this.lastPub.set(user, t);
+  }
+
+  /**
+   * Themen eines Kontos: 'ok' (sendet auf seine Themen), 'silent' (seit SILENT_MS verbunden, nichts auf
+   * seinen Themen – es sendet auf gesperrte), null (kein Gerätekonto, nicht verbunden, Prüfung läuft noch).
+   */
+  topicState(user, t = this.now()) {
+    const list = this.watched.get(user);
+    if (!list) return null;
+    const sessions = this.externalSessions().filter(([, s]) => s.user === user);
+    if (!sessions.length) return null;
+    let ready = 0;
+    for (const f of list) {
+      const at = this.watchSubs.get(f);
+      if (!at) return null;
+      ready = Math.max(ready, at);
+    }
+    const since = Math.max(...sessions.map(([, s]) => Date.parse(s.since) || 0));
+    const start = Math.max(since, ready);
+    if ((this.lastPub.get(user) || 0) >= start) return 'ok';
+    return t - start >= SILENT_MS ? 'silent' : null;
+  }
+
+  /** Alle CHECK_MS: Abos nachziehen; ändert sich, welche Konten auf gesperrte Themen senden → Statusmeldung. */
+  checkTopics() {
+    this.syncWatch();
+    const t = this.now();
+    const key = [...this.watched.keys()].filter((u) => this.topicState(u, t) === 'silent').sort().join(',');
+    if (key !== this.silentKey) { this.silentKey = key; this.onChange(); }
+  }
+
+  /**
+   * „Korrigieren“ (POST /api/mqtt/fix): die Themen im Gerät des Kontos `user` setzen, das gerade verbunden ist
+   * (Adresse der jüngsten Sitzung). `password`: Gerätepasswort, nur für diese Anfrage.
+   */
+  async fixAccount(user, { password = null, httpUser = null, fixer = require('./fix') } = {}) {
+    if (!this.brokerEnabled()) throw new MqttError('not_enabled', 'MQTT is not enabled on this gateway');
+    const acc = (this.cfg.accounts || []).find((a) => a.user === user);
+    if (!acc) throw new MqttError('not_found', 'no such account');
+    const sessions = this.externalSessions().filter(([, s]) => s.user === user).sort((a, b) => (a[1].since < b[1].since ? 1 : -1));
+    if (!sessions.length) throw new MqttError('not_connected', 'the account is not connected');
+    const r = await fixer.fixDevice({ ip: sessions[0][1].ip, user, acl: acc.acl, password, httpUser });
+    this.lastPub.delete(user);
+    return r;
   }
 
   resetSessions() {
@@ -464,7 +607,7 @@ class MqttManager {
   onSysClients(text) {
     const n = Number.parseInt(text, 10);
     this.sysClients = Number.isSafeInteger(n) && n >= 0 ? n : 0;
-    const self = this.client && this.client.connected ? 1 : 0;
+    const self = (this.client && this.client.connected ? 1 : 0) + (this.watch && this.watch.connected ? 1 : 0);
     const untracked = Math.max(0, this.sysClients - self - this.sessions.size);
     if (untracked !== this.untracked) { this.untracked = untracked; this.onChange(); }
   }
@@ -591,8 +734,9 @@ class MqttManager {
       } : {}),
       // Port 8884 neben dem Gerätezertifikat: Fingerabdruck und PEM des selbst erzeugten (zum Hinterlegen im Gerät)
       ...(this.tls === 'on' && this.fpActive ? { tlsFp: { port: TLS_FP_PORT, sha256: this.fpActive.sha256, cert: this.fpActive.cert } } : {}),
+      // topics: 'ok' | 'silent' (verbunden, sendet nicht auf seine erlaubten Themen) | null – nur Gerätekonten
       accounts: (this.cfg.accounts || []).map((a) => ({ user: a.user, connected: users.has(a.user),
-        lastSeen: this.lastSeen.get(a.user) || null })),
+        lastSeen: this.lastSeen.get(a.user) || null, topics: running ? this.topicState(a.user) : null })),
     };
   }
 
@@ -632,4 +776,4 @@ class MqttManager {
   }
 }
 
-module.exports = { MqttManager, MqttError, lanAddresses, hasLocalAddress };
+module.exports = { MqttManager, MqttError, lanAddresses, hasLocalAddress, watchedAccounts, SILENT_MS };

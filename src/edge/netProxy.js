@@ -9,15 +9,18 @@ const dgram = require('node:dgram');
 const net = require('node:net');
 const http = require('node:http');
 const https = require('node:https');
+const fs = require('node:fs');
 const os = require('node:os');
 const { LIMITS } = require('./constants');
 const { DeniedError, checkPort } = require('./lanGuard');
 const { PinnedHttpsAgent, normalizeFingerprint, inspectLeafCertificate, PIN_MISMATCH_CODE } = require('../proxy/tlsPin');
+const { parseArp } = require('../discovery/tcpSweep');
 
 const HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'proxy-authorization']);
 const TCP_CONNECT_TIMEOUT_MS = 10000;
 const TLS_PROBE_TIMEOUT_MS = 10000;
+const NEIGHBORS_MAX = 256;
 
 class NetError extends Error {
   /** `data`: zusätzliche Felder, die der Edge-Teil am Fehler sieht (z. B. sha256 bei tls_pin_mismatch). */
@@ -50,7 +53,9 @@ class PluginNet {
    * @param {(msg:object)=>void} o.toChild
    * @param {object} [o.mdns]       MdnsService
    */
-  constructor({ pluginId, caps, guard, toChild, mdns, logger }) {
+  /** `readArp`: Inhalt von /proc/net/arp (für Tests austauschbar). */
+  constructor({ pluginId, caps, guard, toChild, mdns, logger, readArp = () => fs.readFileSync('/proc/net/arp', 'utf8') }) {
+    this.readArp = readArp;
     this.pluginId = pluginId;
     this.caps = caps;
     this.guard = guard;
@@ -79,6 +84,7 @@ class PluginNet {
       'mdns.browse': (a) => this.mdnsBrowse(a),
       'mdns.stop': (a) => this.mdnsStop(a),
       'serial.open': (a) => this.serialOpen(a),
+      'lan.neighbors': (a) => this.lanNeighbors(a),
     };
   }
 
@@ -264,6 +270,25 @@ class PluginNet {
    * `pinSha256` speichern kann (trust on first use). Dieselben Ziele wie
    * gc.lan.http/tcp: Fähigkeit `http.lan` oder `tcp.lan`, nur LAN-Adressen.
    */
+  /**
+   * gc.lan.neighbors() (Merkmal lan-neighbors): die Nachbarn des Gateways im Heimnetz aus seiner ARP-Tabelle –
+   * nur vollständige Einträge mit Adressen, die ein Edge-Teil per HTTP erreichen dürfte (privates LAN, nie
+   * Tunnel oder Server), höchstens 256. Fähigkeit http.lan: wer Geräte per HTTP fragen darf, darf wissen,
+   * welche Adressen es gibt. Nichts wird gesendet – das Gateway liest nur, was es ohnehin kennt.
+   */
+  async lanNeighbors() {
+    const c = this.caps().http;
+    this.need(c && c.lan === true, 'http.lan');
+    let map;
+    try { map = parseArp(this.readArp()); } catch { map = new Map(); }
+    const out = [];
+    for (const [ip, mac] of map) {
+      if (out.length >= NEIGHBORS_MAX) break;
+      if (this.guard.allowed(ip)) out.push({ ip, mac });
+    }
+    return { neighbors: out };
+  }
+
   async tlsFingerprint({ host, port = 443, timeoutMs } = {}) {
     const c = this.caps();
     this.need((c.http && c.http.lan === true) || (c.tcp && c.tcp.lan === true), 'http.lan or tcp.lan');
