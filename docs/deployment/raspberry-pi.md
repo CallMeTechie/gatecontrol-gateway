@@ -422,10 +422,78 @@ sudo gatecontrol-start
 | **Gateway** | wie auf dem NAS: in GateControl beim Gateway **Update** klicken. Der Container schreibt das Flag `gateway-state/pending-update`; `gatecontrol-gateway-update.path` (sofort) bzw. `gatecontrol-gateway-update.timer` (alle 5 min als Sicherheitsnetz) starten `/opt/gatecontrol-gateway/update.sh` – Pull, Health-Check, bei Fehler Rollback auf das vorige Image. Details: [Auto-Update](../auto-update.md). Die Einrichtung aus der GateControl-Karte „Auto-Update einrichten“ ist im Image schon erledigt. |
 | **Sicherheitsupdates OS** | `unattended-upgrades` spielt täglich die Debian-Sicherheitsupdates und neue Docker-Engine-Versionen ein. Docker läuft mit `live-restore`, die Container laufen dabei weiter. Kein automatischer Neustart. |
 | **Kernel/Firmware** (Raspberry-Pi-Archiv) | nicht automatisch: gelegentlich `sudo apt update && sudo apt full-upgrade && sudo reboot`. Automatisch: in `/etc/apt/apt.conf.d/52gatecontrol-unattended-upgrades` die Zeile `"origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";` ergänzen. |
-| **deCONZ** | Version steht fest im Image (Tag + Digest in `docker-compose.yml`). Neuere Versionen kommen mit neueren Images; von Hand: die `image:`-Zeile des Dienstes `deconz` ändern, dann `sudo gatecontrol-start`. |
+| **Host-Teile** (systemd-Units, `/usr/local/sbin/gatecontrol-*`, `update.sh`, `docker-compose.yml`) | kommen mit dem Gateway-Update: nach einem gelungenen Update holt `gatecontrol-host-update` sie aus dem neuen Gateway-Image (siehe [unten](#host-teile-mit-dem-update)). Pis mit einem Image vor 1.64.0 brauchen dafür **einmal** den [Nachrüst-Befehl](#nachrüsten-pi-mit-älterem-image). |
+| **deCONZ** | Version steht fest in `docker-compose.yml` (Tag + Digest) und kommt mit den Host-Teilen. Von Hand geändert (`image:`-Zeile, dann `sudo gatecontrol-start`) gilt sie nur bis zum nächsten Update – die Compose-Datei gehört zu den Host-Teilen (die alte Fassung liegt danach in `/var/lib/gatecontrol/host-backup/`). |
 | **Lokale KI (Ollama)** | wie deCONZ: Version fest im Image (Dienst `ki`). Der Dienst wird nur angelegt, wenn die lokale KI in GateControl eingeschaltet ist ([docs/local-ai.md](../local-ai.md)); die Modelle lädt GateControl. |
 | **Kameras (ffmpeg)** | wie deCONZ: Version fest im Image (Dienst `kameras`), nur angelegt, wenn Kameras in GateControl eingeschaltet sind ([docs/cameras.md](../cameras.md)). Clips im Volume `cam-recordings` auf der SD-Karte. |
-| **neues Image** | nicht nötig – ein laufender Pi bleibt über die Wege oben aktuell. |
+| **neues Image** | nicht nötig – ein laufender Pi bleibt über die Wege oben aktuell (ältere Images: einmal nachrüsten). |
+
+### Host-Teile mit dem Update
+
+Das Auto-Update tauscht nur Container. Was auf dem Pi selbst liegt, gehört zum Image:
+systemd-Units (`/etc/systemd/system/gatecontrol-*`), die Skripte `/usr/local/sbin/gatecontrol-*`
+und `/usr/local/lib/gatecontrol/*.sh`, `update.sh`, die Compose-Datei, die udev-Regel
+des WLAN-Wächters, MOTD und Journal-Einstellung. Damit neue Funktionen mit Teilen auf
+dem Pi (z. B. Fernwartung per SSH, Firmware-Update des RaspBee II) ohne neues Image
+ankommen, liegen diese Teile ab 1.64.0 als **Host-Bundle** im Gateway-Image
+(`/opt/rpi-host-bundle`: `manifest.json` mit Fassung, SHA-256 und Rechten je Datei,
+Units, Paketliste).
+
+Ablauf nach einem gelungenen Update (`update.sh` → `gatecontrol-host-update.service`,
+läuft erst, wenn `update.sh` fertig ist):
+
+1. Image = das des laufenden Containers `gateway`, per Image-ID; es muss aus
+   `ghcr.io/callmetechie/gatecontrol-gateway` gezogen sein.
+2. Das Bundle wird aus einem frisch angelegten, nie gestarteten Container dieses
+   Images kopiert – also aus den unveränderlichen Image-Schichten. Der laufende
+   Container kann nichts unterschieben.
+3. Jede Datei muss auf der festen Liste von `gatecontrol-host-update` stehen, ihre
+   Prüfsumme muss passen, symbolische Links sind verboten; eine neue Compose-Datei
+   muss `docker compose config` bestehen. Sonst bleibt alles, wie es ist.
+4. Nur geänderte Dateien werden gesichert (`/var/lib/gatecontrol/host-backup/`, die
+   letzten drei) und atomar ersetzt; danach `systemctl daemon-reload`, neue Units
+   wie im Image einschalten (bewusst ausgeschaltete bleiben aus), geänderte
+   `.path`/`.timer` neu starten. Hat sich am Stack etwas geändert, startet
+   `gatecontrol-gateway.service` neu – wie beim Booten – und der Container `gateway`
+   muss gesund werden. Bei jedem Fehler kommt die alte Fassung vollständig zurück.
+5. Fehlende Pakete aus der Paketliste installiert `apt-get` aus den eingerichteten
+   Quellen; klappt das nicht (kein Netz), wird es beim nächsten Update wieder versucht.
+6. Stand in `/var/lib/gatecontrol/host-bundle.json`; `gatecontrol-hwdetect --refresh`
+   meldet ihn als `hardware.host_bundle` an GateControl (die serielle Schnittstelle
+   bleibt dabei in Ruhe).
+
+Nie angefasst: `settings.txt` und alles auf der Boot-Partition, `config/gateway.env`,
+`gateway-state/`, `deconz/` (Zigbee-Kopplungen), Volumes, `/etc/docker`, apt-Quellen.
+Von Hand: `sudo gatecontrol-host-update` (dasselbe, ohne neues Update).
+Protokoll: `journalctl -u gatecontrol-host-update`.
+
+### Nachrüsten: Pi mit älterem Image
+
+Ein Pi mit einem Image vor 1.64.0 kennt den Host-Updater noch nicht. Statt neu zu
+flashen genügt **einmal** dieser Befehl – an der Tastatur des Pi oder per SSH im
+Heimnetz, als Benutzer mit `sudo`. Das Gateway muss vorher auf 1.64.0 oder neuer
+aktualisiert sein (normales Update in GateControl):
+
+<!-- nachruesten-befehl -->
+```sh
+sudo docker run --rm --pull never --network none --entrypoint cat "$(sudo docker inspect -f '{{.Image}}' gatecontrol-gateway-gateway-1)" /opt/rpi-host-bundle/nachruesten > ~/gc-nachruesten && sudo python3 -I ~/gc-nachruesten --nachruesten; rm -f ~/gc-nachruesten
+```
+
+Der Befehl lädt nichts aus dem Internet: er liest den Installer aus genau dem Image des
+laufenden Gateway-Containers (per Image-ID, `--pull never`, ohne Netz). Der Installer prüft dann selbst
+das Image des laufenden Gateways (Herkunft `ghcr.io/callmetechie/gatecontrol-gateway`),
+liest das Bundle daraus und spielt es ein wie oben – mit Sicherung und Rollback.
+deCONZ-Daten, Zigbee-Kopplungen und Einstellungen bleiben; ist die Compose-Datei neu,
+startet der Stack einmal neu (wie beim Booten, ≈ 1 Minute). Ausgabe am Ende:
+„Fertig: Host-Teile … installiert“. Den Befehl noch einmal auszuführen schadet nicht.
+Danach kommen die Host-Teile mit jedem Gateway-Update von selbst; GateControl zeigt
+statt „Neues Pi-Image nötig“ den Stand der Host-Teile.
+
+Meldet er `no_bundle`: das laufende Gateway ist älter als 1.64.0 – erst aktualisieren.
+Läuft die Sitzung über die Fernwartung per SSH aus GateControl, kann sie beim Neustart des
+Stacks abreißen (der Tunnel läuft im Container `gateway`); der Installer arbeitet dann
+trotzdem zu Ende. Ergebnis: `sudo cat /var/lib/gatecontrol/host-bundle.json` oder die
+Anzeige in GateControl nach dem nächsten Herzschlag.
 
 ---
 
@@ -543,9 +611,10 @@ weg – das schont die SD-Karte. Für dauerhafte Logs in
 | `/opt/gatecontrol-gateway/gateway-state/` | Auto-Update-Flag, `last-pull`, `update.log`, `hardware.json` |
 | `/opt/gatecontrol-gateway/deconz/` | deCONZ-Daten |
 | `/opt/gatecontrol-gateway/update.sh` | = `deploy/update.sh` |
+| `/usr/local/sbin/gatecontrol-host-update` + `gatecontrol-host-update.service` | Host-Teile aus dem Gateway-Image nachziehen ([oben](#host-teile-mit-dem-update)) |
 | `/usr/local/sbin/gatecontrol-start`, `gatecontrol-hwdetect`, `gatecontrol-settings` | Start/Einrichtung, Funkmodul-Erkennung, `settings.txt` (WLAN, Zeitzone, SSH) |
 | `/usr/local/sbin/gatecontrol-ssh` + `gatecontrol-ssh.path` | Fernwartung per SSH mit GateControls Schlüssel (`gateway-state/ssh.want` → `ssh-status`) |
-| `/var/lib/gatecontrol/` | Stand von `gatecontrol-settings` (WLAN-SSID als Hash, SSH-Fingerprint – keine Geheimnisse) |
+| `/var/lib/gatecontrol/` | Stand von `gatecontrol-settings` (WLAN-SSID als Hash, SSH-Fingerprint – keine Geheimnisse), `host-bundle.json` (Stand der Host-Teile), `host-backup/` |
 | `/boot/firmware/gatecontrol/` | `LIESMICH.txt`, `settings.txt`, `STATUS.txt`; hierher kommt die `gateway.env` |
 
 System: Docker Engine + Compose-Plugin aus dem offiziellen Docker-Repository

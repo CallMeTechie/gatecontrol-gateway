@@ -24,6 +24,11 @@ install -d -m 0700 "${GW}/config"
 install -d -m 0755 "${GW}/gateway-state" "${GW}/deconz"
 install -d -m 0755 "${ROOTFS_DIR}/etc/gatecontrol"
 printf '%s\n' "${GC_IMAGE_VERSION}" >"${ROOTFS_DIR}/etc/gatecontrol/image-release"
+# Stand der Host-Teile (gatecontrol-host-update): dieses Image bringt die Fassung ${GC_IMAGE_VERSION} mit;
+# spätere Fassungen kommen mit dem Gateway-Update (docs/deployment/raspberry-pi.md).
+install -d -m 0700 "${ROOTFS_DIR}/var/lib/gatecontrol"
+printf '{\n "schema": 1,\n "installed": {"version": "%s", "sha256": null, "image": null, "at": null, "source": "image"},\n "last": null\n}\n' \
+	"${GC_IMAGE_VERSION}" >"${ROOTFS_DIR}/var/lib/gatecontrol/host-bundle.json"
 
 on_chroot <<CHROOT
 systemctl enable gatecontrol-settings.service gatecontrol-hwdetect.service gatecontrol-gateway.service \

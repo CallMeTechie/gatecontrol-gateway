@@ -68,6 +68,7 @@ no_password_hashes() {  # Feld 2 von /etc/shadow beginnt bei echten Hashes mit "
 echo "== Dateien"
 for f in /opt/gatecontrol-gateway/docker-compose.yml /opt/gatecontrol-gateway/update.sh \
          /usr/local/sbin/gatecontrol-start /usr/local/sbin/gatecontrol-hwdetect /usr/local/sbin/gatecontrol-settings \
+         /usr/local/sbin/gatecontrol-host-update /etc/systemd/system/gatecontrol-host-update.service /var/lib/gatecontrol/host-bundle.json \
          /usr/local/sbin/gatecontrol-wlan /usr/local/sbin/gatecontrol-dhcp /usr/local/sbin/gatecontrol-ssh /usr/local/lib/gatecontrol/ssh.sh /etc/udev/rules.d/90-gatecontrol-wlanwache.rules \
          /usr/local/lib/gatecontrol/common.sh /etc/docker/daemon.json \
          /etc/rpi/swap.conf.d/80-gatecontrol.conf /etc/systemd/journald.conf.d/40-gatecontrol.conf \
@@ -86,8 +87,10 @@ check "Edge-Dienst in der Compose-Datei (docs/edge.md)" grep -q 'src/edge/main.j
 check "Edge-Dienst als UID 61001" grep -q 'user: "61001:61001"' "$R/opt/gatecontrol-gateway/docker-compose.yml"
 check "MQTT-Broker (eclipse-mosquitto) mit Digest" grep -qE 'image: eclipse-mosquitto:[0-9.]+(-alpine)?@sha256:[0-9a-f]{64}' "$R/opt/gatecontrol-gateway/docker-compose.yml"
 check "settings.txt: EDGE dokumentiert" grep -q '^#EDGE=on' "$B/gatecontrol/settings.txt"
+check "Host-Updater ausführbar" test -x "$R/usr/local/sbin/gatecontrol-host-update"
 if [ -n "$EXPECT_VERSION" ]; then
   check "image-release = $EXPECT_VERSION" grep -qx "$EXPECT_VERSION" "$R/etc/gatecontrol/image-release"
+  check "host-bundle.json: Host-Teile $EXPECT_VERSION" grep -q "\"version\": \"$EXPECT_VERSION\"" "$R/var/lib/gatecontrol/host-bundle.json"
 fi
 
 echo "== Docker / Pakete"

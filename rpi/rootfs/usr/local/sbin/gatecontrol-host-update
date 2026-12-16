@@ -1,0 +1,652 @@
+#!/usr/bin/python3 -I
+"""GateControl Gateway (Raspberry-Pi-Image): Host-Teile aus dem Gateway-Image nachziehen.
+
+Das Auto-Update (update.sh) erneuert nur Container. Alles, was auf dem Pi selbst
+liegt – systemd-Units, /usr/local/sbin/gatecontrol-*, update.sh, die Compose-Datei –,
+kam bisher nur mit einem neu geflashten Image. Dieses Programm holt diese Teile
+nach einem gelungenen Gateway-Update aus dem Gateway-Image, das gerade läuft:
+
+  1. Image bestimmen: das Image des laufenden Containers „gateway“
+     (docker compose ps), per Image-ID (sha256, inhaltsadressiert). Es muss aus
+     ghcr.io/callmetechie/gatecontrol-gateway gezogen sein (RepoDigest).
+  2. Bundle lesen: aus einem frisch angelegten, nie gestarteten Container
+     dieses Images (docker create + docker cp /opt/rpi-host-bundle) – also aus
+     den unveränderlichen Image-Schichten, nicht aus dem laufenden Container.
+  3. Prüfen: manifest.json (Fassung, Dateien mit SHA-256 und Rechten,
+     Units zum Einschalten, Pakete). Jede Datei muss auf der festen Liste
+     unten stehen (ALLOWED); Nutzerdaten (settings.txt, config/gateway.env,
+     gateway-state/, deconz/, …) stehen nie darauf. Prüfsummen, keine
+     symbolischen Links, Größengrenzen; die Compose-Datei mit
+     „docker compose config“. Schlägt etwas fehl, bleibt alles unverändert.
+  4. Einspielen: geänderte Dateien sichern (/var/lib/gatecontrol/host-backup/),
+     neben dem Ziel schreiben und atomar umbenennen; systemctl daemon-reload,
+     neue Units einschalten (wie im Image), geänderte .path/.timer neu starten; hat sich
+     etwas am Stack geändert (Compose-Datei, gatecontrol-start, common.sh,
+     gatecontrol-gateway.service), gatecontrol-gateway.service neu starten
+     (wie beim Booten) und auf den gesunden Container „gateway“ warten.
+     Bei jedem Fehler: alles aus der Sicherung zurück, Units wie vorher.
+  5. Pakete aus manifest.json, die fehlen, mit apt-get aus den konfigurierten
+     Quellen nachinstallieren – fehlertolerant, nie zurückgerollt.
+  6. Stand in /var/lib/gatecontrol/host-bundle.json, dann
+     „gatecontrol-hwdetect --refresh“ (meldet ihn als hardware.host_bundle).
+
+update.sh startet gatecontrol-host-update.service nach einem gelungenen Update
+(die Unit läuft nach gatecontrol-gateway-update.service, update.sh ist dann
+fertig – auch eine neue update.sh gilt erst beim nächsten Update). Von Hand:
+
+  sudo gatecontrol-host-update            (dasselbe wie nach einem Update)
+  --nachruesten                           Ausgabe für den einmaligen Nachrüst-Befehl
+                                          (docs/deployment/raspberry-pi.md)
+
+Nur für die Tests (rpi/tests/test_host_update.py) überschreibbar:
+GC_HU_ROOT (Wurzel statt /), GC_HU_DOCKER, GC_HU_SYSTEMCTL, GC_HU_APT_GET,
+GC_HU_DPKG_QUERY, GC_HU_UDEVADM, GC_HU_HEALTH_TIMEOUT, GC_HU_POLL.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.environ.get("GC_HU_ROOT", "/")
+DOCKER = os.environ.get("GC_HU_DOCKER", "docker")
+SYSTEMCTL = os.environ.get("GC_HU_SYSTEMCTL", "systemctl")
+APT_GET = os.environ.get("GC_HU_APT_GET", "apt-get")
+DPKG_QUERY = os.environ.get("GC_HU_DPKG_QUERY", "dpkg-query")
+UDEVADM = os.environ.get("GC_HU_UDEVADM", "udevadm")
+HEALTH_TIMEOUT = int(os.environ.get("GC_HU_HEALTH_TIMEOUT", "300"))
+POLL = float(os.environ.get("GC_HU_POLL", "5"))
+
+REPO = "ghcr.io/callmetechie/gatecontrol-gateway"
+BUNDLE_IN_IMAGE = "/opt/rpi-host-bundle"
+GC_DIR = "/opt/gatecontrol-gateway"
+STATE_DIR = "/var/lib/gatecontrol"
+STATE_FILE = STATE_DIR + "/host-bundle.json"
+BACKUP_DIR = STATE_DIR + "/host-backup"
+WORK_DIR = STATE_DIR + "/host-update"
+KEEP_BACKUPS = 3
+HWDETECT = "/usr/local/sbin/gatecontrol-hwdetect"
+COMPOSE = GC_DIR + "/docker-compose.yml"
+
+# Die einzigen Ziele, die ein Bundle schreiben darf (ganzer Pfad). Die Zeichenklassen
+# schließen „/“ und „..“ aus; Nutzerdaten passen auf keines dieser Muster.
+ALLOWED = [re.compile(p) for p in (
+    r"/etc/systemd/system/gatecontrol-[a-z0-9-]{1,64}\.(?:service|path|timer)",
+    r"/usr/local/sbin/gatecontrol-[a-z0-9-]{1,64}",
+    r"/usr/local/lib/gatecontrol/[a-z0-9-]{1,64}\.sh",
+    r"/etc/udev/rules\.d/90-gatecontrol-[a-z0-9-]{1,64}\.rules",
+    r"/etc/update-motd\.d/60-gatecontrol",
+    r"/etc/systemd/journald\.conf\.d/40-gatecontrol\.conf",
+    r"/opt/gatecontrol-gateway/update\.sh",
+    r"/opt/gatecontrol-gateway/docker-compose\.yml",
+)]
+UNIT_RE = re.compile(r"^gatecontrol-[a-z0-9-]{1,64}\.(?:service|path|timer)$")
+PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,62}$")
+SEMVER_RE = re.compile(r"^\d{1,6}\.\d{1,6}\.\d{1,6}$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+CID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+MODES = {"0644": 0o644, "0755": 0o755}
+MAX_FILES = 200
+MAX_FILE = 4 * 1024 * 1024
+MAX_MANIFEST = 1024 * 1024
+# Ändert sich eine dieser Dateien, startet der Stack neu (wie beim Booten)
+STACK_FILES = {COMPOSE, "/usr/local/sbin/gatecontrol-start", "/usr/local/lib/gatecontrol/common.sh",
+               "/etc/systemd/system/gatecontrol-gateway.service"}
+
+VERBOSE = False
+
+
+class Fail(Exception):
+    def __init__(self, code, text):
+        super().__init__(f"{code}: {text}")
+        self.code = code
+        self.text = text
+
+
+def out(msg, err=False):
+    """Ausgabe, die nie scheitert: bricht die Sitzung ab (SSH), läuft das Einspielen trotzdem zu Ende."""
+    try:
+        print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+    except (OSError, ValueError):
+        # Sitzung weg: ab jetzt ins Leere (sonst scheitert auch das Leeren beim Beenden)
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def log(msg):
+    out(f"gatecontrol-host-update: {msg}")
+
+
+def say(msg):
+    """Ausgabe für den Nachrüst-Befehl (Konsole); sonst ins Journal."""
+    if VERBOSE:
+        out(msg)
+    else:
+        log(msg)
+
+
+def host(path):
+    """Pfad auf dem Host (unter GC_HU_ROOT in den Tests)."""
+    return os.path.join(ROOT, path.lstrip("/"))
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def run(cmd, timeout=120, check=True, env=None):
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, env=env, check=False)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        if check:
+            raise Fail("command", f"{os.path.basename(cmd[0])} {cmd[1] if len(cmd) > 1 else ''}: {err}") from err
+        return 127, "", str(err)
+    out = p.stdout.decode("utf-8", "replace")
+    errout = p.stderr.decode("utf-8", "replace")
+    if check and p.returncode != 0:
+        raise Fail("command", f"{' '.join(os.path.basename(c) if i == 0 else c for i, c in enumerate(cmd[:3]))}: "
+                              f"{errout.strip()[-200:] or p.returncode}")
+    return p.returncode, out, errout
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def allowed(path):
+    return isinstance(path, str) and os.path.normpath(path) == path and any(r.fullmatch(path) for r in ALLOWED)
+
+
+# ─── Image und Bundle ─────────────────────────────────────────────────────
+
+def compose_cmd(*args):
+    return [DOCKER, "compose", "--project-directory", host(GC_DIR), "-f", host(COMPOSE), *args]
+
+
+def gateway_container():
+    _, out, _ = run(compose_cmd("ps", "-q", "gateway"), timeout=60, check=False)
+    cid = (out.strip().splitlines() or [""])[0].strip()
+    return cid if CID_RE.match(cid) else None
+
+
+def gateway_image():
+    """Image-ID und RepoDigest des laufenden Gateways – nur ein Image aus REPO."""
+    cid = gateway_container()
+    if not cid:
+        raise Fail("no_gateway", "der Container „gateway“ läuft nicht")
+    _, img, _ = run([DOCKER, "inspect", "--format", "{{.Image}}", cid], timeout=60)
+    img = img.strip()
+    if not IMAGE_ID_RE.match(img):
+        raise Fail("image_unknown", "Image des Containers „gateway“ nicht lesbar")
+    _, rd, _ = run([DOCKER, "image", "inspect", "--format", "{{json .RepoDigests}}", img], timeout=60)
+    try:
+        digests = json.loads(rd.strip() or "null") or []
+    except ValueError:
+        digests = []
+    ok = [d for d in digests if isinstance(d, str) and re.fullmatch(re.escape(REPO) + r"@sha256:[0-9a-f]{64}", d)]
+    if not ok:
+        raise Fail("image_unverified", f"das laufende Gateway-Image stammt nicht aus {REPO}")
+    return img, ok[0]
+
+
+def extract_bundle(image_id, dest):
+    """Bundle aus einem neuen, nie gestarteten Container des Images kopieren (nicht aus dem laufenden)."""
+    _, out, _ = run([DOCKER, "create", "--network", "none", image_id], timeout=120)
+    cid = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not CID_RE.match(cid):
+        raise Fail("extract", "docker create ohne Container-ID")
+    try:
+        rc, _, err = run([DOCKER, "cp", f"{cid}:{BUNDLE_IN_IMAGE}", dest], timeout=300, check=False)
+        if rc != 0:
+            if "no such file" in err.lower() or "could not find" in err.lower():
+                raise Fail("no_bundle", "dieses Gateway-Image enthält noch keine Host-Teile – erst das Gateway aktualisieren")
+            raise Fail("extract", f"docker cp: {err.strip()[-200:]}")
+    finally:
+        run([DOCKER, "rm", "-f", "-v", cid], timeout=120, check=False)
+
+
+def load_manifest(bundle):
+    mpath = os.path.join(bundle, "manifest.json")
+    st = os.lstat(mpath) if os.path.lexists(mpath) else None
+    if st is None or not os.path.isfile(mpath) or os.path.islink(mpath) or st.st_size > MAX_MANIFEST:
+        raise Fail("manifest_invalid", "manifest.json fehlt oder ist ungültig")
+    with open(mpath, "rb") as fh:
+        raw = fh.read()
+    try:
+        m = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as err:
+        raise Fail("manifest_invalid", f"manifest.json: {err}") from err
+    if not isinstance(m, dict) or m.get("schema") != 1:
+        raise Fail("manifest_invalid", "manifest.json: schema")
+    if not isinstance(m.get("version"), str) or not SEMVER_RE.match(m["version"]):
+        raise Fail("manifest_invalid", "manifest.json: version")
+    files = m.get("files")
+    if not isinstance(files, list) or not files or len(files) > MAX_FILES:
+        raise Fail("manifest_invalid", "manifest.json: files")
+    seen = set()
+    out = []
+    for f in files:
+        if not isinstance(f, dict):
+            raise Fail("manifest_invalid", "manifest.json: Eintrag")
+        path, sha, mode = f.get("path"), f.get("sha256"), f.get("mode")
+        if not allowed(path):
+            raise Fail("path_not_allowed", f"{path!r} steht nicht auf der Liste der Host-Teile")
+        if path in seen:
+            raise Fail("manifest_invalid", f"{path} doppelt")
+        seen.add(path)
+        if not isinstance(sha, str) or not SHA_RE.match(sha) or mode not in MODES:
+            raise Fail("manifest_invalid", f"{path}: sha256/mode")
+        src = os.path.join(bundle, "files", path.lstrip("/"))
+        # kein symbolischer Link, weder die Datei noch ein Ordner auf dem Weg
+        rel = os.path.relpath(src, bundle)
+        cur = bundle
+        for part in rel.split(os.sep):
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                raise Fail("checksum", f"{path}: symbolischer Link im Bundle")
+        if not os.path.isfile(src) or os.path.getsize(src) > MAX_FILE:
+            raise Fail("checksum", f"{path}: fehlt im Bundle oder zu groß")
+        if sha256_file(src) != sha:
+            raise Fail("checksum", f"{path}: Prüfsumme passt nicht")
+        out.append({"path": path, "sha256": sha, "mode": MODES[mode], "src": src})
+    enable = m.get("enable", [])
+    if not isinstance(enable, list) or any(not isinstance(u, str) or not UNIT_RE.match(u) for u in enable):
+        raise Fail("manifest_invalid", "manifest.json: enable")
+    if any("/etc/systemd/system/" + u not in seen for u in enable):
+        raise Fail("manifest_invalid", "manifest.json: enable nennt eine Unit, die nicht im Bundle liegt")
+    packages = m.get("packages", [])
+    if not isinstance(packages, list) or len(packages) > 32 or any(not isinstance(p, str) or not PKG_RE.match(p) for p in packages):
+        raise Fail("manifest_invalid", "manifest.json: packages")
+    return {"version": m["version"], "sha256": hashlib.sha256(raw).hexdigest(), "files": out,
+            "enable": enable, "packages": packages}
+
+
+# ─── Einspielen mit Sicherung und Rollback ────────────────────────────────
+
+def file_state(path):
+    """(sha256, mode) der Zieldatei oder None, wenn sie fehlt."""
+    t = host(path)
+    if not os.path.lexists(t):
+        return None
+    if os.path.islink(t):
+        return ("link", 0)  # wird durch eine echte Datei ersetzt (os.replace folgt dem Link nicht)
+    if not os.path.isfile(t):
+        raise Fail("install_failed", f"{path} ist keine Datei")
+    return sha256_file(t), os.stat(t).st_mode & 0o7777
+
+
+def write_new(target, data_src, mode):
+    """Inhalt neben das Ziel schreiben (gleiches Dateisystem); Rückgabe: Pfad der neuen Datei."""
+    d = os.path.dirname(target)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    tmp = os.path.join(d, f".{os.path.basename(target)}.gc-new")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with open(data_src, "rb") as src, os.fdopen(os.dup(fd), "wb") as out:
+            shutil.copyfileobj(src, out)
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+    finally:
+        os.close(fd)
+    return tmp
+
+
+def fsync_dir(d):
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def is_enabled(unit):
+    _, out, _ = run([SYSTEMCTL, "is-enabled", unit], timeout=30, check=False)
+    return out.strip() in ("enabled", "enabled-runtime", "static", "alias", "indirect", "generated")
+
+
+def wait_gateway_healthy():
+    deadline = time.monotonic() + HEALTH_TIMEOUT
+    while time.monotonic() < deadline:
+        cid = gateway_container()
+        if cid:
+            rc, out, _ = run([DOCKER, "inspect", "--format",
+                              "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", cid],
+                             timeout=30, check=False)
+            hs = out.strip() if rc == 0 else "starting"
+            if hs in ("healthy", "none"):
+                return True
+            if hs == "unhealthy":
+                return False
+        time.sleep(POLL)
+    return False
+
+
+class Install:
+    def __init__(self, manifest):
+        self.m = manifest
+        self.staged = {}      # Ziel → .gc-new
+        self.done = []        # (path, backup oder None)
+        self.enabled = []     # neu eingeschaltete Units
+        self.started = []     # neu gestartete .path/.timer
+        self.backup = None
+        self.stack_restarted = False
+        self.new_paths = set()  # Dateien, die es vorher nicht gab
+
+    def changed(self):
+        out = []
+        for f in self.m["files"]:
+            if file_state(f["path"]) != (f["sha256"], f["mode"]):
+                out.append(f)
+        return out
+
+    def stage(self, files):
+        for f in files:
+            self.staged[f["path"]] = write_new(host(f["path"]), f["src"], f["mode"])
+            if sha256_file(self.staged[f["path"]]) != f["sha256"]:
+                raise Fail("checksum", f"{f['path']}: Prüfsumme nach dem Schreiben passt nicht")
+        if COMPOSE in self.staged:
+            text = open(self.staged[COMPOSE], encoding="utf-8", errors="replace").read()
+            if re.search(r"@[A-Z_]+@", text):
+                raise Fail("compose_invalid", "Platzhalter in der Compose-Datei nicht ersetzt")
+            rc, _, err = run([DOCKER, "compose", "--project-directory", host(GC_DIR), "-f", self.staged[COMPOSE],
+                              "config", "-q"], timeout=120, check=False)
+            if rc != 0:
+                raise Fail("compose_invalid", f"docker compose config: {err.strip()[-200:]}")
+
+    def drop_staged(self):
+        for tmp in self.staged.values():
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        self.staged = {}
+
+    def commit(self, files, before_version):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        os.makedirs(host(BACKUP_DIR), mode=0o700, exist_ok=True)
+        self.backup = tempfile.mkdtemp(prefix=f"{stamp}-{before_version or 'vorher'}-", dir=host(BACKUP_DIR))
+        index = []
+        for f in files:
+            t = host(f["path"])
+            bk = None
+            if os.path.lexists(t):
+                bk = os.path.join(self.backup, f["path"].lstrip("/"))
+                os.makedirs(os.path.dirname(bk), mode=0o700, exist_ok=True)
+                shutil.copy2(t, bk, follow_symlinks=False)
+            index.append({"path": f["path"], "existed": bk is not None})
+            self.done.append((f["path"], bk))
+            if bk is None:
+                self.new_paths.add(f["path"])
+            os.replace(self.staged.pop(f["path"]), t)
+            fsync_dir(os.path.dirname(t))
+        with open(os.path.join(self.backup, "index.json"), "w", encoding="utf-8") as fh:
+            json.dump({"before": before_version, "to": self.m["version"], "files": index}, fh, indent=1)
+
+    def apply_units(self, files):
+        paths = {f["path"] for f in files}
+        units = [p for p in paths if p.startswith("/etc/systemd/system/")]
+        if units:
+            run([SYSTEMCTL, "daemon-reload"], timeout=120)
+        # nur neue Units einschalten – eine Unit, die jemand auf dem Pi bewusst ausgeschaltet hat, bleibt aus
+        for u in self.m["enable"]:
+            if "/etc/systemd/system/" + u in self.new_paths and not is_enabled(u):
+                run([SYSTEMCTL, "enable", u], timeout=60)
+                self.enabled.append(u)
+                if u.endswith((".path", ".timer")):
+                    run([SYSTEMCTL, "start", u], timeout=60)
+                    self.started.append(u)
+        for p in sorted(units):
+            u = os.path.basename(p)
+            if u.endswith((".path", ".timer")) and u not in self.started and is_enabled(u):
+                run([SYSTEMCTL, "restart", u], timeout=60)
+        if any(p.startswith("/etc/udev/rules.d/") for p in paths):
+            run([UDEVADM, "control", "--reload"], timeout=60, check=False)
+        if paths & STACK_FILES:
+            say("Stack wird neu gestartet (wie beim Booten; deCONZ-Daten und Einstellungen bleiben) …")
+            self.stack_restarted = True
+            run([SYSTEMCTL, "restart", "gatecontrol-gateway.service"], timeout=35 * 60)
+            if not wait_gateway_healthy():
+                raise Fail("stack_failed", "der Container „gateway“ wurde nach dem Neustart des Stacks nicht gesund")
+
+    def rollback(self):
+        log("Rollback: alte Host-Teile zurück")
+        self.drop_staged()
+        errors = []
+        for path, bk in reversed(self.done):
+            t = host(path)
+            try:
+                if bk is None:
+                    if os.path.lexists(t):
+                        os.unlink(t)
+                else:
+                    tmp = os.path.join(os.path.dirname(t), f".{os.path.basename(t)}.gc-old")
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+                    shutil.copy2(bk, tmp, follow_symlinks=False)
+                    os.replace(tmp, t)
+                fsync_dir(os.path.dirname(t))
+            except OSError as err:
+                errors.append(f"{path}: {err}")
+        for u in self.started:
+            run([SYSTEMCTL, "stop", u], timeout=60, check=False)
+        for u in self.enabled:
+            run([SYSTEMCTL, "disable", u], timeout=60, check=False)
+        if any(p.startswith("/etc/systemd/system/") for p, _ in self.done):
+            run([SYSTEMCTL, "daemon-reload"], timeout=120, check=False)
+            for p, _ in self.done:
+                u = os.path.basename(p)
+                if p.startswith("/etc/systemd/system/") and u.endswith((".path", ".timer")) and u not in self.enabled \
+                        and is_enabled(u):
+                    run([SYSTEMCTL, "restart", u], timeout=60, check=False)
+        if any(p.startswith("/etc/udev/rules.d/") for p, _ in self.done):
+            run([UDEVADM, "control", "--reload"], timeout=60, check=False)
+        if self.stack_restarted:
+            run([SYSTEMCTL, "restart", "gatecontrol-gateway.service"], timeout=35 * 60, check=False)
+        return errors
+
+
+# ─── Pakete ───────────────────────────────────────────────────────────────
+
+def missing_packages(pkgs):
+    out = []
+    for p in pkgs:
+        rc, st, _ = run([DPKG_QUERY, "-W", "-f", "${Status}", p], timeout=60, check=False)
+        if rc != 0 or "install ok installed" not in st:
+            out.append(p)
+    return out
+
+
+def install_packages(pkgs):
+    """Fehlende Pakete aus den konfigurierten Quellen (fehlertolerant). Rückgabe: weiterhin fehlende."""
+    miss = missing_packages(pkgs)
+    if not miss:
+        return []
+    say(f"Pakete nachinstallieren: {' '.join(miss)}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    cmd = [APT_GET, "-y", "-q", "--no-install-recommends", "-o", "Dpkg::Options::=--force-confold",
+           "-o", "DPkg::Lock::Timeout=300", "install", *miss]
+    rc, _, err = run(cmd, timeout=20 * 60, check=False, env=env)
+    if rc != 0:
+        run([APT_GET, "-q", "-o", "DPkg::Lock::Timeout=300", "update"], timeout=10 * 60, check=False, env=env)
+        rc, _, err = run(cmd, timeout=20 * 60, check=False, env=env)
+    left = missing_packages(miss)
+    if left:
+        log(f"Pakete fehlen weiterhin: {' '.join(left)} ({err.strip()[-200:]})")
+    return left
+
+
+# ─── Stand ────────────────────────────────────────────────────────────────
+
+def read_state():
+    try:
+        with open(host(STATE_FILE), encoding="utf-8") as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(st):
+    d = host(STATE_DIR)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = os.path.join(d, ".host-bundle.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, indent=1)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, host(STATE_FILE))
+
+
+def prune_backups():
+    d = host(BACKUP_DIR)
+    try:
+        names = sorted(n for n in os.listdir(d) if re.match(r"^\d{8}-\d{6}-", n))
+    except OSError:
+        return
+    for n in names[:-KEEP_BACKUPS]:
+        shutil.rmtree(os.path.join(d, n), ignore_errors=True)
+
+
+def refresh_hardware():
+    hw = host(HWDETECT)
+    if os.access(hw, os.X_OK):
+        run([hw, "--refresh"], timeout=120, check=False)
+
+
+# ─── Ablauf ───────────────────────────────────────────────────────────────
+
+def lock():
+    os.makedirs(host(GC_DIR), mode=0o755, exist_ok=True)
+    fh = open(host(GC_DIR + "/.update.lock"), "a")  # dieselbe Sperre wie update.sh
+    deadline = time.monotonic() + 30 * 60
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise Fail("locked", "update.sh läuft noch") from None
+            time.sleep(min(POLL, 5))
+
+
+def update(reason):
+    st = read_state()
+    before = (st.get("installed") or {}).get("version") if isinstance(st.get("installed"), dict) else None
+    result = {"ok": False, "at": now_ms(), "reason": reason, "version": None, "error": None, "changed": 0,
+              "packages_missing": []}
+    _lock = lock()
+    work = None
+    inst = None
+    try:
+        image_id, repo_digest = gateway_image()
+        say(f"Gateway-Image: {repo_digest}")
+        os.makedirs(host(WORK_DIR), mode=0o700, exist_ok=True)
+        work = tempfile.mkdtemp(prefix="bundle-", dir=host(WORK_DIR))
+        bundle = os.path.join(work, "b")
+        extract_bundle(image_id, bundle)
+        m = load_manifest(bundle)
+        result["version"] = m["version"]
+        say(f"Host-Teile {m['version']}: {len(m['files'])} Dateien geprüft")
+        inst = Install(m)
+        files = inst.changed()
+        result["changed"] = len(files)
+        if files:
+            inst.stage(files)
+            say("Ändern: " + ", ".join(f["path"] for f in files))
+            inst.commit(files, before)
+            inst.apply_units(files)
+        else:
+            say("Host-Teile sind schon auf diesem Stand")
+        result["packages_missing"] = install_packages(m["packages"])
+        result["ok"] = True
+        st["installed"] = {"version": m["version"], "sha256": m["sha256"], "image": repo_digest, "at": now_ms()}
+        if inst.backup:
+            prune_backups()
+        return_code = 0
+    except Fail as err:
+        result["error"] = f"{err.code}: {err.text}"[:300]
+        log(f"FEHLER {result['error']}")
+        if inst is not None and inst.done:
+            errs = inst.rollback()
+            if errs:
+                result["error"] = (result["error"] + " | Rollback: " + "; ".join(errs))[:300]
+        elif inst is not None:
+            inst.drop_staged()
+        return_code = 1
+    except OSError as err:
+        result["error"] = f"install_failed: {err}"[:300]
+        log(f"FEHLER {result['error']}")
+        if inst is not None:
+            errs = inst.rollback() if inst.done else []
+            inst.drop_staged()
+            if errs:
+                result["error"] = (result["error"] + " | Rollback: " + "; ".join(errs))[:300]
+        return_code = 1
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        _lock.close()
+    result["at"] = now_ms()
+    st["schema"] = 1
+    st["last"] = result
+    write_state(st)
+    refresh_hardware()
+    return return_code, result, st
+
+
+def main(argv):
+    global VERBOSE
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
+    VERBOSE = "--nachruesten" in argv
+    if VERBOSE:
+        # Von Hand gestartet, auch über die Fernwartung per SSH, deren Tunnel im Container „gateway“ läuft:
+        # startet der Stack neu, reißt die Sitzung ab. Dann zu Ende arbeiten (die Kindprozesse erben das
+        # Ignorieren), das Ergebnis steht in host-bundle.json und in GateControl.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if os.geteuid() != 0 and ROOT == "/":
+        out("Bitte als root ausführen (sudo).", err=True)
+        return 1
+    if not os.path.isfile(host(COMPOSE)):
+        out(f"{COMPOSE} fehlt – das ist kein GateControl-Raspberry-Pi-Image.", err=True)
+        return 1
+    rc, res, st = update("nachruesten" if VERBOSE else "update")
+    if VERBOSE:
+        if rc == 0:
+            out(f"Fertig: Host-Teile {st['installed']['version']} installiert ({res['changed']} Dateien geändert).")
+            if res["packages_missing"]:
+                out(f"Hinweis: Pakete fehlen noch ({' '.join(res['packages_missing'])}); "
+                    "beim nächsten Update wird es wieder versucht.")
+            out("Ab jetzt kommen die Host-Teile mit jedem Gateway-Update automatisch mit.")
+        else:
+            out(f"Nicht gelungen: {res['error']}", err=True)
+            out("Am Pi hat sich nichts geändert (alte Fassung wiederhergestellt).", err=True)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
