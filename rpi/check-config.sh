@@ -154,8 +154,13 @@ enet="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json 
 [ "$enet" = none ] || die "edge: network_mode muss none sein (ist: $enet)"
 mimg="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -r '.services.mqtt.image')"
 [[ "$mimg" =~ ^eclipse-mosquitto:[0-9.]+(-alpine)?@sha256:[0-9a-f]{64}$ ]] || die "mqtt: Image nicht per Tag+Digest gepinnt ($mimg)"
-# deCONZ (docs/radio.md): wie im Beispiel (dort mit Profil zigbee), Wächter statt devices:, nur die drei tty-Majors
-pick='.services.deconz | {image, entrypoint, network_mode, device_cgroup_rules, devices, privileged, cap_add, healthcheck, environment, volumes: [.volumes[] | {type, source, target, read_only}]}'
+# deCONZ (docs/radio.md): wie im Beispiel (dort mit Profil zigbee), Wächter statt devices:, nur die drei tty-Majors;
+# einziger Unterschied: GC_DECONZ_WEB80=1 („Für Amazon Alexa freigeben“, deCONZ auf Port 80) nur im Pi-Image
+pick='.services.deconz | {image, entrypoint, network_mode, device_cgroup_rules, devices, privileged, cap_add, healthcheck, environment: (.environment | del(.GC_DECONZ_WEB80)), volumes: [.volumes[] | {type, source, target, read_only}]}'
+w80="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -r '.services.deconz.environment.GC_DECONZ_WEB80 // ""')"
+[ "$w80" = 1 ] || die "Dienst deconz: GC_DECONZ_WEB80=1 fehlt im Pi-Image (Alexa)"
+w80="$(cd "$CDIR" && docker compose -f example.yml --profile zigbee config --format json | jq -r '.services.deconz.environment.GC_DECONZ_WEB80 // ""')"
+[ -z "$w80" ] || die "docker-compose.example.yml: GC_DECONZ_WEB80 gehört nur ins Pi-Image (Port 80 ist dort frei)"
 a="$(cd "$CDIR" && docker compose -f example.yml --profile zigbee config --format json | jq -S "$pick")"
 b="$(cd "$CDIR" && docker compose -f docker-compose.yml config --format json | jq -S "$pick")"
 if [ "$a" = "$b" ]; then echo "ok: Dienst deconz wie in docker-compose.example.yml"; else
