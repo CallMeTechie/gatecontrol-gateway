@@ -420,10 +420,16 @@ die Fähigkeit `mqtt.topics` des Plugins ((Pflicht ∪ optional) ∩ Genehmigung
 als ein genehmigter Filter. QoS 0/1, höchstens 64 Abos je Plugin, Nutzlast ≤
 256 KB. Endet ein Edge-Prozess, werden seine Abos aufgeräumt.
 
-**Status:** `mqtt: { running, clients, tls, tlsSha256?, tlsCert?, accounts:
-[{ user, connected, lastSeen }] }` – `running` = internes Konto verbunden,
-`clients` ohne das interne Konto (aus `$SYS`), `connected`/`lastSeen` aus den
-Verbindungsmeldungen des Brokers (`$SYS/broker/log/N`). `tls`: `off` | `on` |
+**Status:** `mqtt: { running, clients, untracked, clientList, tls, tlsSha256?, tlsCert?, accounts:
+[{ user, connected, lastSeen }] }` – `running` = internes Konto verbunden.
+`clients`, `clientList` und `connected`/`lastSeen` kommen aus **einer** Quelle,
+den Verbindungsmeldungen des Brokers (`$SYS/broker/log/N`): je Client-ID eine
+Sitzung, eine Übernahme (gleiche Client-ID verbindet neu) ersetzt sie, eine
+Trennmeldung mit anderer Adresse (abgelehnter Anmeldeversuch) lässt sie stehen.
+`clientList` (höchstens 128, älteste zuerst): `{ id, user, ip, since, protocol,
+tls }` – nie Passwörter. `untracked`: Clients, die schon vor dem Abo der
+Meldungen verbunden waren (laut `$SYS/broker/clients/connected`, ohne
+Einzelheiten); `clients` zählt sie mit, das interne Konto nie. `tls`: `off` | `on` |
 `missing_cert`; nur mit `on` dazu `tlsSha256` (64 Hex-Zeichen, klein) und
 `tlsCert` (das Zertifikat als PEM – öffentlich, nie der Schlüssel).
 
