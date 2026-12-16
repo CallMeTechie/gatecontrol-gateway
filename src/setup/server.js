@@ -37,7 +37,10 @@ function loadAssets() {
   return out;
 }
 
-function createSetupServer({ controller, logger, port, altPort = null, allowedHosts = [], bind = null }) {
+// Port belegt (z. B. Port 80 noch bei deCONZ, nachdem „Für Amazon Alexa freigeben“ aus ist): erneut versuchen
+const RETRY_MS = 15_000;
+
+function createSetupServer({ controller, logger, port, altPort = null, allowedHosts = [], bind = null, retryMs = RETRY_MS }) {
   const assets = loadAssets();
 
   function head(res, status, type, extra = {}) {
@@ -123,6 +126,7 @@ function createSetupServer({ controller, logger, port, altPort = null, allowedHo
   }
 
   const servers = new Map(); // port → { server, sockets }
+  const failed = new Set();  // Ports, die zuletzt belegt waren (Warnung nur einmal, danach leise neu versuchen)
 
   function open(p) {
     return new Promise((resolve) => {
@@ -143,11 +147,15 @@ function createSetupServer({ controller, logger, port, altPort = null, allowedHo
         sockets.add(socket);
         socket.on('close', () => sockets.delete(socket));
       });
-      const done = (ok) => { if (ok) servers.set(p, { server, sockets }); resolve(ok); };
+      const done = (ok) => {
+        if (ok) { servers.set(p, { server, sockets }); failed.delete(p); } else failed.add(p);
+        resolve(ok);
+      };
       const listen = (host, fallback) => {
         server.once('error', (err) => {
           if (fallback && (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL' || err.code === 'EINVAL')) return listen(fallback, null);
-          logger.warn({ port: p, code: err.code }, 'setup page: port not available');
+          if (failed.has(p)) logger.debug({ port: p, code: err.code }, 'setup page: port still not available');
+          else logger.warn({ port: p, code: err.code }, 'setup page: port not available');
           done(false);
         });
         server.listen({ port: p, host, ipv6Only: false }, () => {
@@ -173,23 +181,39 @@ function createSetupServer({ controller, logger, port, altPort = null, allowedHo
   }
 
   let chain = Promise.resolve();
+  let retry = null;
+  let stopped = false;
   /** Port(s) öffnen oder schließen, je nachdem ob die Seite gerade sichtbar sein soll. */
   function sync() {
     chain = chain.then(async () => {
+      if (stopped) return;
       const want = controller.visible();
+      // der zweite Port (Pi-Image: 80) gehört mit „Für Amazon Alexa freigeben“ deCONZ
+      const released = typeof controller.altReleased === 'function' && controller.altReleased() === true;
+      let missing = false;
       for (const p of [port, altPort]) {
         if (p === null || p === undefined) continue;
-        if (want && !servers.has(p)) await open(p);
-        else if (!want && servers.has(p)) { await close(p); logger.info({ port: p }, 'Setup page closed (status page switched off)'); }
+        const on = want && !(p === altPort && p !== port && released);
+        if (on && !servers.has(p)) { if (!await open(p)) missing = true; } else if (!on && servers.has(p)) {
+          await close(p);
+          logger.info({ port: p }, want ? 'Setup page: port handed over (Alexa)' : 'Setup page closed (status page switched off)');
+        }
+      }
+      if (retry) { clearTimeout(retry); retry = null; }
+      if (missing && !stopped) {
+        retry = setTimeout(() => { retry = null; sync(); }, retryMs);
+        if (retry.unref) retry.unref();
       }
     }).catch((err) => logger.warn({ err: err.message }, 'setup page: sync failed'));
     return chain;
   }
 
-  const off = controller.onChange(() => { sync(); });
+  const off = controller.onChange(() => sync());
 
   async function stop() {
     off();
+    stopped = true;
+    if (retry) { clearTimeout(retry); retry = null; }
     await chain;
     for (const p of [...servers.keys()]) await close(p);
   }

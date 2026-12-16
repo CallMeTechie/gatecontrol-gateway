@@ -10,6 +10,11 @@
 // altes Pi-Image) startet das Image deCONZ selbst – dann zeigt das Gateway nur,
 // was läuft, und kann trotzdem anlernen.
 //
+// „Für Amazon Alexa freigeben“ (features.radio.alexa, radio.js): zusätzlich
+// WEB_PORT=80 in zigbee.env – der Wächter startet deCONZ dann mit Port 80
+// (Hue-Bridge-Emulation), wenn er es kann (Fähigkeit web80 in deconz.caps).
+// Alle Zugriffe des Gateways auf deCONZ folgen dem Port in zigbee.env (webPort()).
+//
 // Pi-Image: /state/radio.json (Wunsch für den nächsten Start) und
 // /state/radio-start (Host legt den deCONZ-Container an, gatecontrol-radio.path).
 
@@ -34,6 +39,9 @@ const PAIR_TAIL_MS = 30_000;
 const MAC_RE = /^([0-9a-f]{2}:){7}[0-9a-f]{2}/i;
 // „<Zustand> <Gerät|Grund|Exit-Code|-> <Unix-Sekunden>“ (Wächter im deCONZ-Dienst; flash = Firmware wird geschrieben)
 const STATE_RE = /^(idle|wait|running|exit|flash) ([A-Za-z0-9-]{1,16}) ([0-9]{1,12})\s*$/;
+// deCONZ-Webserver: Standard 8090, mit „Für Amazon Alexa freigeben“ 80
+const WEB_PORT = 8090;
+const ALEXA_PORT = 80;
 
 function readText(file, max = 4096) {
   try {
@@ -119,7 +127,10 @@ class Zigbee {
     this.devicesUp = null;       // davon gerade erreichbar
     this.hold = false;           // Firmware-Update: Steuerdatei nicht anfassen (firmware.js)
     this.updating = false;       // Firmware-Update läuft: Zustand „updating“, kein Anlernen/Entsperren
+    this.web80 = false;          // Alexa: deCONZ auf Port 80 (radio.js setzt es erst, wenn die Gateway-Seite Port 80 frei hat)
     this.key = this._loadKey();
+    // Neustart des Gateways: deCONZ läuft vielleicht schon auf Port 80 – nicht zwischendurch auf 8090 zurück
+    this.web80 = this.webPort() === ALEXA_PORT;
   }
 
   // ─── Wunsch und Gerät ─────────────────────────────────────────────────
@@ -142,7 +153,8 @@ class Zigbee {
   }
 
   /** Neue Einstellung / neue Hardware → Steuerdatei (und Wunsch für den Pi-Host) schreiben. */
-  apply({ mode, sticks, hostProfile, manual }) {
+  apply({ mode, sticks, hostProfile, manual, web80 }) {
+    if (web80 !== undefined) this.web80 = web80 === true;
     if (mode !== undefined) this.mode = typeof mode === 'boolean' ? mode : null;
     if (Array.isArray(sticks)) this.sticks = sticks;
     if (manual !== undefined) this.manual = manual && typeof manual === 'object' ? { stick: manual.stick || null } : null;
@@ -163,10 +175,11 @@ class Zigbee {
     const file = path.join(this.ctlDir, 'zigbee.env');
     try {
       if (!dev) { fs.rmSync(file, { force: true }); return; }
-      const text = `DEVICE=${dev.tty}\nDEV=${dev.dev}\nBAUD=${dev.baud || 0}\n`;
+      // WEB_PORT nur mit Alexa: ohne Alexa bleibt die Datei wie bisher (kein Neustart von deCONZ beim Update)
+      const text = `DEVICE=${dev.tty}\nDEV=${dev.dev}\nBAUD=${dev.baud || 0}\n${this.web80 ? `WEB_PORT=${ALEXA_PORT}\n` : ''}`;
       if (readText(file) === text) return;
       writeAtomic(file, text);
-      logger.info({ device: dev.tty, model: dev.model }, 'radio: deCONZ switched on');
+      logger.info({ device: dev.tty, model: dev.model, port: this.web80 ? ALEXA_PORT : WEB_PORT }, 'radio: deCONZ switched on');
     } catch (e) { logger.warn({ err: e.message }, 'radio: zigbee.env not written'); }
   }
 
@@ -185,6 +198,20 @@ class Zigbee {
     const at = Number(m[3]);
     const alive = Number.isFinite(at) && Math.abs(this.now() / 1000 - at) <= ALIVE_S;
     return { state: m[1], tty: m[2] === '-' ? null : m[2], alive };
+  }
+
+  /** Fähigkeiten des Wächters (/gc-radio/deconz.caps): fw1, flasher, web80 (deCONZ auf Port 80 für Alexa). */
+  watcherCaps() {
+    if (!this._ctlUsable()) return new Set();
+    const t = readText(path.join(this.ctlDir, 'deconz.caps'), 256) || '';
+    return new Set(t.split(/\s+/).filter((w) => /^[a-z0-9]{1,16}$/.test(w)));
+  }
+
+  /** Port des deCONZ-Webservers laut Steuerdatei: 80 (Alexa) oder 8090 – der Wächter startet deCONZ genau damit. */
+  webPort() {
+    if (!this._ctlUsable()) return WEB_PORT;
+    const t = readText(path.join(this.ctlDir, 'zigbee.env')) || '';
+    return /^WEB_PORT=80$/m.test(t) ? ALEXA_PORT : WEB_PORT;
   }
 
   /** managed (Wächter läuft) | absent (Volume da, Container nicht) | image (deCONZ ohne Wächter) | missing */
@@ -387,6 +414,7 @@ class Zigbee {
       state,
       model: (this.info && this.info.devicename) || (dev ? dev.model : null),
       device: dev ? dev.tty : null,
+      webPort: this.webPort(),
       firmware: (this.info && this.info.firmware) || (dev && dev.firmware) || null,
       channel: this.info ? this.info.channel : null,
       devices: this.reachable && this.keyState === 'ok' ? this.devices.size : null,
@@ -397,4 +425,4 @@ class Zigbee {
   }
 }
 
-module.exports = { Zigbee, devicesOf, reachableCount, macOf, START_FLAG, WANT_FILE, KEY_FILE };
+module.exports = { Zigbee, devicesOf, reachableCount, macOf, START_FLAG, WANT_FILE, KEY_FILE, WEB_PORT, ALEXA_PORT };

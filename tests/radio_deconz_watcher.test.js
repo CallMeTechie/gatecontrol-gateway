@@ -113,3 +113,48 @@ describe('radio: deCONZ watcher (sh) with firmware jobs', () => {
     assert.equal(watcherScript('rpi/rootfs/opt/gatecontrol-gateway/docker-compose.yml'), watcherScript('docker-compose.example.yml'));
   });
 });
+
+// „Für Amazon Alexa freigeben“: WEB_PORT=80 in zigbee.env → deCONZ auf Port 80, nur mit GC_DECONZ_WEB80=1 (Pi-Image)
+for (const web80 of [true, false]) {
+  describe(`radio: deCONZ watcher (sh), web port for Alexa (GC_DECONZ_WEB80=${web80 ? 1 : 'unset'})`, () => {
+    let dir; let ctl; let dev; let bin; let child;
+    before(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-watch80-'));
+      [ctl, dev, bin] = ['ctl', 'dev', 'bin'].map((n) => path.join(dir, n));
+      for (const d of [ctl, dev, bin]) fs.mkdirSync(d);
+      const stub = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      stub('mknod', 'ln -sf /dev/null "$1"');
+      stub('chgrp', 'exit 0');
+      stub('chmod', 'exit 0');
+      stub('start.sh', `echo "$DECONZ_WEB_PORT" >>"${dir}/ports"\nexec sleep 1000`);
+      const script = watcherScript('rpi/rootfs/opt/gatecontrol-gateway/docker-compose.yml')
+        .replace('C=/gc-radio', `C=${ctl}`)
+        .replace(/\/opt\/deCONZ\//g, `${dir}/`)
+        .replace(/\/usr\/bin\/GCFFlasher_internal/g, `${bin}/none`)
+        .replace(/\/start\.sh/g, `${bin}/start.sh`)
+        .replace(/"\/dev\//g, `"${dev}/`)
+        .replace(/sleep 2 & wait/, 'sleep 0.1 & wait')
+        .replace(/sleep 8/, 'sleep 0.1');
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DECONZ_WEB_PORT: '8090' };
+      if (web80) env.GC_DECONZ_WEB80 = '1'; else delete env.GC_DECONZ_WEB80;
+      child = spawn('sh', ['-c', script], { env, stdio: 'ignore' });
+    });
+    after(async () => {
+      child.kill('SIGTERM');
+      await new Promise((r) => { if (child.exitCode !== null) r(); else child.on('exit', r); });
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it(web80 ? 'announces web80; WEB_PORT=80 starts deCONZ on port 80, without it back on 8090' : 'no web80; WEB_PORT=80 is ignored (deCONZ stays on 8090)', async () => {
+      assert.equal(await until(() => read(path.join(ctl, 'deconz.caps'))), web80 ? 'fw1\nweb80\n' : 'fw1\n');
+      fs.writeFileSync(path.join(ctl, 'zigbee.env'), 'DEVICE=ttyACM0\nDEV=166:0\nBAUD=115200\n');
+      await until(() => read(path.join(dir, 'ports')).split('\n').filter(Boolean).length === 1);
+      fs.writeFileSync(path.join(ctl, 'zigbee.env'), 'DEVICE=ttyACM0\nDEV=166:0\nBAUD=115200\nWEB_PORT=80\n');
+      await until(() => read(path.join(dir, 'ports')).split('\n').filter(Boolean).length === 2);
+      // nur 80 zählt: ein anderer Wert ist kein Port für deCONZ
+      fs.writeFileSync(path.join(ctl, 'zigbee.env'), 'DEVICE=ttyACM0\nDEV=166:0\nBAUD=115200\nWEB_PORT=22\n');
+      await until(() => read(path.join(dir, 'ports')).split('\n').filter(Boolean).length === 3);
+      assert.deepEqual(read(path.join(dir, 'ports')).split('\n').filter(Boolean), web80 ? ['8090', '80', '8090'] : ['8090', '8090', '8090']);
+    });
+  });
+}

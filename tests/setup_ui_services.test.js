@@ -103,6 +103,23 @@ describe('setup page UI: services on this gateway', () => {
     assert.equal(byAttr(named, 'data-phoscon')[0].attrs.href, 'http://gatecontrol.local:8090/');
   });
 
+  it('Shared with Alexa: Phoscon link on port 80, hint that this page stays on port 8642 (DE/EN)', async () => {
+    const zb = { ...ZB, phoscon: { factoryPassword: false, port: 80 }, alexa: true };
+    const app = await render({ ...BASE, services: [zb] });
+    assert.equal(byAttr(app, 'data-phoscon')[0].attrs.href, 'http://192.168.0.20/');
+    const [note] = byAttr(app, 'data-alexa');
+    assert.ok(note, 'hint shown');
+    assert.equal(note.attrs.class, 'note help');
+    assert.match(note.textContent, /Für Amazon Alexa freigegeben\./);
+    assert.match(note.textContent, /Port 8642/);
+    const en = await render({ ...BASE, services: [zb] }, { lang: 'en' });
+    assert.match(byAttr(en, 'data-alexa')[0].textContent, /Shared with Amazon Alexa\..*port 8642/);
+    // ohne Alexa: kein Hinweis, Port 8090
+    const off = await render({ ...BASE, services: [{ ...ZB, phoscon: { factoryPassword: false, port: 8090 } }] });
+    assert.equal(byAttr(off, 'data-alexa').length, 0);
+    assert.equal(byAttr(off, 'data-phoscon')[0].attrs.href, 'http://192.168.0.20:8090/');
+  });
+
   it('password hint on while the factory password holds, off otherwise', async () => {
     const on = await render({ ...BASE, services: SERVICES });
     const [warn] = byAttr(on, 'data-phoscon-warn');

@@ -77,8 +77,8 @@ Knoten an – an der Compose-Datei ändert sich nichts.
 | Teil | Wie | Zustand in `/state` |
 |---|---|---|
 | Erkennung | alle 30 s aus sysfs (im Container lesbar, keine Compose-Änderung nötig): `/sys/class/tty/tty{ACM,USB}*` → USB-Gerät (idVendor, idProduct, manufacturer, product), `/sys/class/bluetooth/hci*`; RaspBee auf der GPIO-Leiste aus `hardware.json` (Pi-Image, `gatecontrol-hwdetect`) | – |
-| Zigbee an/aus | Steuerdatei `/gc-radio/zigbee.env` (`DEVICE=ttyACM0`, `DEV=166:0`, `BAUD=115200`) im tmpfs-Volume `radio-ctl`; der Wächter im Dienst `deconz` startet/beendet deCONZ und meldet sich in `/gc-radio/deconz.state` | `radio.json` (Wunsch für den nächsten Start des Pi), `radio-start` (Pi: Host soll den Container anlegen) |
-| deCONZ | REST `http://127.0.0.1:8090`: eigener Schlüssel (`POST /api`, zuerst mit der Werkseinstellung `delight`/`delight`, sonst nur wenn entsperrt), Status alle 60 s (Kanal, Firmware, Geräte je MAC), Anlernen `PUT /config {permitjoin}`, Entsperren `PUT /config {unlock: 60}` | `radio-deconz.json` (0600) |
+| Zigbee an/aus | Steuerdatei `/gc-radio/zigbee.env` (`DEVICE=ttyACM0`, `DEV=166:0`, `BAUD=115200`, mit Alexa `WEB_PORT=80`) im tmpfs-Volume `radio-ctl`; der Wächter im Dienst `deconz` startet/beendet deCONZ und meldet sich in `/gc-radio/deconz.state` | `radio.json` (Wunsch für den nächsten Start des Pi), `radio-start` (Pi: Host soll den Container anlegen) |
+| deCONZ | REST `http://127.0.0.1:8090` (mit Alexa Port 80): eigener Schlüssel (`POST /api`, zuerst mit der Werkseinstellung `delight`/`delight`, sonst nur wenn entsperrt), Status alle 60 s (Kanal, Firmware, Geräte je MAC), Anlernen `PUT /config {permitjoin}`, Entsperren `PUT /config {unlock: 60}` | `radio-deconz.json` (0600) |
 | zigbee2mqtt | Steuerdatei `/gc-radio/z2m.env` (`DEVICE`, `DEV`, `ADAPTER`, `BAUD`, `MQTT_USER`, `MQTT_PASS`; 0600) – nur wenn der MQTT-Broker des Gateways läuft; Wächter im Dienst `zigbee2mqtt` → `/gc-radio/z2m.state`. Eigenes Konto `gc-zigbee2mqtt` am Broker (nur `zigbee2mqtt/#`), das Gateway liest `zigbee2mqtt/bridge/*` und die Gerätezustände | `radio-z2m.json` (Passwort + Hash, 0600) |
 | Thread | Steuerdatei `/gc-radio/thread.env` (`DEVICE`, `DEV`, `BAUD`, `INFRA` = LAN-Schnittstelle); Wächter im Dienst `otbr` → `/gc-radio/otbr.state`; REST des Border Routers `http://127.0.0.1:8081` | – |
 | Bluetooth | `gc-blescan` (statisches C-Programm im Image): HCI-Raw-Socket, **passiver** Scan, nur Werbepakete mit 16-bit-Service-Daten; Formate BTHome v2 (auch verschlüsselt), ATC1441, pvvx, MiBeacon (Klartext; v4/v5 verschlüsselt mit Bindkey). Bericht `POST /api/v1/gateway/radio/ble` (≤ 64 Sensoren, je Sensor `keyState`) bei Änderung höchstens alle 30 s, sonst alle 5 Min. | `radio-ble-keys.bin` (Schlüssel, verschlüsselt, 0600) |
@@ -202,6 +202,46 @@ Version, die zigbee2mqtt meldet (`reason: not_deconz`).
   `/dev/ttyAMA0` erkannt hat und die Leitung `GPIO17` heißt. Ergebnis in
   `gateway-state/raspbee-reset.done`. `hardware.json` meldet `raspbee_reset: true`.
 * Auf echter Hardware prüfen: [radio-firmware-test.md](radio-firmware-test.md).
+
+## Für Amazon Alexa freigeben
+
+Amazon Echo findet deCONZ-Geräte nur über die **Hue-Bridge-Emulation** von
+deCONZ – und die verlangt den deCONZ-Webserver auf **Port 80** (deCONZ meldet sich
+per SSDP/UPnP, UDP 1900, mit `http://<ip>:<port>/description.xml`; Alexa fragt nur
+Port 80). Auf dem Pi hat Port 80 sonst die Einrichtungs-/Statusseite
+(`GC_SETUP_ALT_PORT=80`). Der Schalter **„Für Amazon Alexa freigeben“** in
+GateControl (Gateway › Funk, `features.radio.alexa`, Standard aus) tauscht das:
+
+* **An:** zuerst gibt die Gateway-Seite Port 80 frei (sie bleibt unter
+  `http://<ip>:8642` erreichbar und sagt das), dann schreibt das Gateway
+  `WEB_PORT=80` in `/gc-radio/zigbee.env` und der Wächter startet deCONZ mit
+  `DECONZ_WEB_PORT=80` neu (WebSocket bleibt 8091). Alle Zugriffe des Gateways auf
+  deCONZ (Status, Anlernen, Entsperren, Firmware, Touchlink, Healthcheck des Dienstes)
+  folgen dem Port in `zigbee.env`; die Telemetrie meldet ihn als
+  `features.radio.zigbee.webPort`, GateControl stellt Phoscon-Links und die Route
+  „Im Smart Home einbinden“ (LAN-Port 8090 ↔ 80) selbst um.
+* **Aus:** deCONZ sofort zurück auf 8090, die Seite nimmt sich Port 80 wieder,
+  sobald er frei ist (sie versucht es alle 15 s).
+* **Neustart des Gateways:** steht in `zigbee.env` schon `WEB_PORT=80`, bleibt deCONZ
+  dabei (kein Zwischenstopp auf 8090); die Seite findet Port 80 belegt und versucht
+  es leise weiter, bis GateControl „aus“ sagt.
+* **Nur mit deCONZ** (RaspBee/ConBee): mit zigbee2mqtt `reason: stack`, Zigbee aus
+  `zigbee_off`. Der Wächter kann Port 80 nur mit `GC_DECONZ_WEB80=1` (Compose-Datei
+  des Pi-Images, Fähigkeit `web80` in `deconz.caps`; das deCONZ-Image erlaubt
+  Port 80 über `setcap CAP_NET_BIND_SERVICE` auf `/usr/bin/deCONZ`). Ältere
+  Compose-Datei → `service_outdated` (kommt mit dem Host-Update ab 1.64.0).
+  Docker auf anderen Linux-Rechnern und Proxmox-LXC melden die Capability
+  `radio-alexa` nicht – dort gibt es den Schalter nicht (Port 80 gehört dort oft
+  einem anderen Dienst; LXC hat keinen deCONZ-Dienst).
+* Telemetrie `features.radio.zigbee.alexa`: `{ enabled, available, reason, state }`,
+  `state` = `off` | `switching` | `active` | `unavailable`.
+
+**In der Alexa-App:** Phoscon-Passwort muss gesetzt sein. Wer vorher ein anderes
+Gateway in Alexa hatte, löscht dessen Geräte in der Alexa-App. Dann in GateControl
+„Entsperren (60 s)“ bzw. in Phoscon Einstellungen › Gateway › Erweitert › „App
+authentifizieren“ und innerhalb von 60 s in der Alexa-App **„Geräte suchen“**
+(Echo legt sich mit `POST /api` einen eigenen Schlüssel an – das geht nur entsperrt).
+Echo und Pi müssen im selben Netz (Subnetz, Multicast erlaubt) sein.
 
 ## Der deCONZ-Dienst
 

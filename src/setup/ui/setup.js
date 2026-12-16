@@ -70,7 +70,9 @@
       phoscon_warn: 'Phoscon hat noch kein eigenes Passwort.',
       phoscon_warn_sub: 'Bis du eins setzt, kann jeder im Heimnetz dein Zigbee-Netz übernehmen. Öffne Phoscon und lege beim ersten Mal ein Passwort an.',
       phoscon_open: 'Phoscon öffnen', smarthome: 'Im Smart Home einbinden',
-      phoscon_vpn: 'Phoscon öffnest du im Heimnetz unter der Adresse dieses Gateways, Port 8090.',
+      phoscon_vpn: 'Phoscon öffnest du im Heimnetz unter der Adresse dieses Gateways, Port {port}.',
+      alexa_on: 'Für Amazon Alexa freigegeben.',
+      alexa_on_sub: 'Phoscon läuft auf Port 80, damit Alexa die Zigbee-Geräte findet. Diese Seite erreichst du weiter unter Port 8642.',
       ok_note: 'Funktionen und Einstellungen verwaltest du in GateControl. Erneuerst du dort den Zugang, fragt diese Seite von selbst nach einem neuen Code.',
       inv_title: 'Neuen Code eingeben',
       inv_text: '{server} nimmt den Zugang dieses Gateways nicht mehr an. Wähle in GateControl beim Gateway „Zugang erneuern“ und gib den neuen Einrichtungscode hier ein.',
@@ -163,7 +165,9 @@
       phoscon_warn: 'Phoscon has no password of its own yet.',
       phoscon_warn_sub: 'Until you set one, anyone in the home network can take over your Zigbee network. Open Phoscon and create a password the first time.',
       phoscon_open: 'Open Phoscon', smarthome: 'Add to Smart Home',
-      phoscon_vpn: 'Open Phoscon in the home network at the address of this gateway, port 8090.',
+      phoscon_vpn: 'Open Phoscon in the home network at the address of this gateway, port {port}.',
+      alexa_on: 'Shared with Amazon Alexa.',
+      alexa_on_sub: 'Phoscon runs on port 80 so that Alexa finds the Zigbee devices. This page stays available on port 8642.',
       ok_note: 'Features and settings are managed in GateControl. If you renew the access there, this page asks for a new code by itself.',
       inv_title: 'Enter a new code',
       inv_text: '{server} no longer accepts the access of this gateway. In GateControl choose “Renew access” for the gateway and enter the new setup code here.',
@@ -488,13 +492,14 @@
   // ── Dienste auf diesem Gateway (docs/setup-page.md): nur Name und grober Zustand ──
   function many(key, n) { return t(n === 1 ? key + '_1' : key + '_n', { n: n }); }
   function num(n) { return typeof n === 'number' && isFinite(n) && n >= 0; }
-  /** Phoscon auf diesem Gateway: dieselbe Adresse wie diese Seite, Port 8090 – nur im Heimnetz (http). */
-  function phosconUrl() {
+  /** Phoscon auf diesem Gateway: dieselbe Adresse wie diese Seite, Port 8090 (mit Alexa 80) – nur im Heimnetz (http). */
+  function phosconPort(x) { return x && x.phoscon && x.phoscon.port === 80 ? 80 : 8090; }
+  function phosconUrl(port) {
     if (state.via === 'vpn') return null;
     try {
       var u = new URL(window.location.href);
       if (u.protocol !== 'http:') return null;
-      u.port = '8090'; u.pathname = '/'; u.search = ''; u.hash = '';
+      u.port = String(port || 8090); u.pathname = '/'; u.search = ''; u.hash = '';
       return u.href;
     } catch (e) { return null; }
   }
@@ -530,10 +535,13 @@
       if (x.phoscon && x.phoscon.factoryPassword === true) {
         extra.push(h('div', { class: 'note warn', role: 'note', 'data-phoscon-warn': '' }, [h('b', { text: t('phoscon_warn') }), h('span', { text: t('phoscon_warn_sub') })]));
       }
+      if (x.alexa === true) {
+        extra.push(h('div', { class: 'note help', role: 'note', 'data-alexa': '' }, [h('b', { text: t('alexa_on') }), h('span', { text: t('alexa_on_sub') })]));
+      }
       var links = [];
-      var ph = phosconUrl();
+      var ph = phosconUrl(phosconPort(x));
       if (ph) links.push(h('a', { class: 'btn', href: ph, target: '_blank', rel: 'noopener noreferrer', 'data-phoscon': '' }, [t('phoscon_open'), icon('i-ext')]));
-      else if (state.via === 'vpn') extra.push(h('span', { class: 'hint', text: t('phoscon_vpn') }));
+      else if (state.via === 'vpn') extra.push(h('span', { class: 'hint', text: t('phoscon_vpn', { port: phosconPort(x) }) }));
       if (/^https:\/\//.test(state.smarthomeUrl || '')) {
         links.push(h('a', { class: 'btn ghost', href: state.smarthomeUrl, target: '_blank', rel: 'noopener noreferrer', 'data-smarthome': '' }, [t('smarthome'), icon('i-ext')]));
       }

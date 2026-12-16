@@ -13,6 +13,9 @@
 //   sticks:  [{ id, use }] – von Hand festgelegte Sticks (Capability radio-stick-assign):
 //            id = feste Kennung aus der Erkennung (by-id-Name, port:…, uart:…),
 //            use = 'zigbee' | 'thread' | 'none'; nicht genannte Sticks = automatisch
+//   alexa:   true | false – „Für Amazon Alexa freigeben“ (Capability radio-alexa): deCONZ/Phoscon
+//            auf Port 80 (Hue-Bridge-Emulation, Alexa findet die Geräte), die Gateway-Seite gibt
+//            Port 80 frei und bleibt unter Port 8642 erreichbar. Nur mit deCONZ, Standard aus.
 // Fehlt `features.radio` (älterer Server) → Zigbee automatisch mit deCONZ, Rest aus.
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -43,6 +46,7 @@ function normalizeRadio(raw) {
     thread: r.thread === true,
     bleKeys: typeof r.bleKeys === 'string' && /^[0-9a-f]{8,64}$/.test(r.bleKeys) ? r.bleKeys : null,
     sticks: normalizeSticks(r.sticks),
+    alexa: r.alexa === true,
   };
 }
 

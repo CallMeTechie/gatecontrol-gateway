@@ -1,6 +1,7 @@
 'use strict';
 
-// Kleiner REST-Client für deCONZ auf demselben Host (127.0.0.1:8090, beide
+// Kleiner REST-Client für deCONZ auf demselben Host (127.0.0.1:8090, mit
+// „Für Amazon Alexa freigeben“ Port 80 – `port` darf eine Funktion sein; beide
 // Container im Host-Netz). Nur das, was das Gateway braucht: erreichbar?,
 // eigener API-Schlüssel, Status (Kanal, Firmware, Geräte), Anlernen
 // (permitjoin), Entsperren für das Smart-Home-Plugin (unlock), Sicherung
@@ -64,7 +65,8 @@ function tlId(id) {
 
 function createDeconzClient({ host = '127.0.0.1', port = 8090, timeoutMs = 5000, send = request } = {}) {
   async function call(method, path, body, headers) {
-    const r = await send({ host, port, method, path, body, headers, timeoutMs });
+    const p = typeof port === 'function' ? port() : port;
+    const r = await send({ host, port: p, method, path, body, headers, timeoutMs });
     if (r.json === undefined) throw err('bad_response', 'no JSON');
     const de = deconzError(r.json);
     if (de) throw de;

@@ -65,6 +65,7 @@ function createSetupController({
     statusPage: readPrefs().status !== false,
     peerId: null,        // Kennung dieses Gateways in GateControl (Config-Pull)
     smarthomeLink: false, // GateControl bietet „Im Smart Home einbinden“ für dieses Gateway an (features.setup_page.smarthome)
+    altReleased: false,  // „Für Amazon Alexa freigeben“: der zweite Port (Pi-Image: 80) gehört deCONZ, die Seite bleibt auf dem Hauptport
   };
   let pairWaiter = null;
   let wgCache = { at: 0, fresh: false };
@@ -80,7 +81,12 @@ function createSetupController({
       logger.debug({ err: err.message }, 'setup page: preference not stored');
     }
   }
-  function changed() { for (const fn of listeners) { try { fn(); } catch { /* Zuhörer */ } } }
+  /** Zuhörer benachrichtigen; das Promise ist erfüllt, wenn alle fertig sind (Server: Ports geöffnet/geschlossen). */
+  function changed() {
+    const out = [];
+    for (const fn of listeners) { try { out.push(Promise.resolve(fn()).catch(() => {})); } catch { /* Zuhörer */ } }
+    return Promise.all(out);
+  }
 
   function adopt(config, envContent) {
     s.config = config;
@@ -241,6 +247,18 @@ function createSetupController({
       s.startFailed = true;
       changed();
     },
+    /**
+     * „Für Amazon Alexa freigeben“ (radio.js): true = zweiten Port (Pi-Image: 80) für deCONZ freigeben,
+     * false = zurücknehmen. Erfüllt, sobald der Port geschlossen ist (bzw. der Server es versucht hat).
+     */
+    releaseAltPort(release) {
+      const r = release === true;
+      if (r === s.altReleased) return changed();
+      s.altReleased = r;
+      logger.info({ released: r }, r ? 'Setup page: second port handed to deCONZ (Alexa)' : 'Setup page: second port taken back');
+      servicesCache = { at: 0, list: [] };
+      return changed();
+    },
     /** Zustand für die Seite aus dem VPN (vpnHttps.js) – sie nimmt CSRF-Token und Einrichtungsteil heraus. */
     snapshotForVpn() {
       return snapshot({ recheck: false });
@@ -303,6 +321,8 @@ function createSetupController({
       vpnCert: vpnCertView(t),
       services,
       smarthomeUrl: smarthomeUrl(services),
+      // Port 80 gehört deCONZ/Phoscon (Alexa): die Seite sagt, unter welchem Port sie bleibt
+      alexa: s.altReleased,
     };
   }
 
@@ -349,6 +369,7 @@ function createSetupController({
   return {
     load, waitForPairing, pair, snapshot, hooks, visible, tunnel, csrf,
     mode: () => s.mode,
+    altReleased: () => s.altReleased,
     onChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     _state: s,
   };
