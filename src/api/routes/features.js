@@ -37,6 +37,14 @@ const AI_ANSWER_MAX = 256 * 1024;
 //   POST /api/radio/zigbee/firmware/status { check? }  – Firmware des deCONZ-Funkmoduls: Stand, Auftrag, Sicherungen
 //   POST /api/radio/zigbee/firmware/update { version } – Firmware jetzt schreiben (genau diese geprüfte Version)
 //   POST /api/radio/zigbee/backup/download { id }      – Sicherung des Zigbee-Netzes (application/gzip, enthält den Netzschlüssel)
+//   POST /api/radio/zigbee/diag { refresh? }           – Zigbee-Diagnose: Note, Befunde, Geräte, Pi, Kanal, WLAN, Neustarts
+//   POST /api/radio/zigbee/diag/wifi { rescan? }       – WLAN der Umgebung (nur Kanal, Breite, Stärke)
+//   POST /api/radio/zigbee/events { since?, ieee?, limit? } – Zeitleiste (Ringpuffer 48 h, höchstens 5000)
+//   POST /api/radio/zigbee/channel/plan {}             – Kanalvorschlag (deCONZ: 11, 15, 20, 25)
+//   POST /api/radio/zigbee/channel/change { channel, at? } – geführter Kanalwechsel (jetzt | nachts 03:00)
+//   POST /api/radio/zigbee/channel/status {}           – Kanalwechsel: Auftrag und Nachkontrolle
+//   POST /api/radio/zigbee/channel/cancel {}           – geplanten Kanalwechsel absagen
+//   POST /api/radio/zigbee/netmap {} / netmap/result {} – zigbee2mqtt: Netzwerkkarte (höchstens alle 10 Min.)
 //   POST /api/radio/thread/form { name? }         – Thread: neues Netz anlegen
 //   POST /api/radio/thread/join { dataset }       – Thread: Datensatz (TLV-Hex) übernehmen – nie ins Log
 //   POST /api/radio/thread/dataset {}             – Thread: aktiver Datensatz (TLV-Hex) für Matter-Controller
@@ -192,6 +200,77 @@ function createFeaturesRouter({ featureMgr }) {
     res.set('Content-Type', 'application/gzip');
     res.set('Content-Disposition', `attachment; filename="zigbee-backup-${id}.tar.gz"`);
     return res.end(buf);
+  });
+  // Zigbee-Diagnose (src/radio/diag/diag.js, Capabilities radio-diag, radio-channel, radio-netmap)
+  router.post('/radio/zigbee/diag', async (req, res) => {
+    const d = radio().diagnose ? await radio().diagnose({ refresh: !!(req.body && req.body.refresh === true) }) : null;
+    if (!d) return res.status(503).json({ error: 'feature_disabled' });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ diag: d });
+  });
+  router.post('/radio/zigbee/diag/wifi', async (req, res) => {
+    const r = radio().diagWifi ? await radio().diagWifi({ rescan: !!(req.body && req.body.rescan === true) }) : { error: 'disabled' };
+    if (r.error === 'disabled') return res.status(503).json({ error: 'feature_disabled' });
+    if (r.error) return res.status(409).json({ error: 'no_wifi', reason: r.reason || null });
+    return res.json({ wifi: r });
+  });
+  const MAC_ANY_RE = /^(0x[0-9a-f]{16}|([0-9a-f]{2}:){7}[0-9a-f]{2})$/;
+  const toMac = (v) => (v.startsWith('0x') ? v.slice(2).match(/../g).join(':') : v);
+  router.post('/radio/zigbee/events', (req, res) => {
+    const b = req.body || {};
+    let since = null;
+    if (b.since !== undefined && b.since !== null) {
+      if (typeof b.since === 'number' && Number.isFinite(b.since) && b.since >= 0) since = b.since;
+      else if (typeof b.since === 'string' && b.since.length <= 40 && Number.isFinite(Date.parse(b.since))) since = b.since;
+      else return res.status(400).json({ error: 'invalid_request' });
+    }
+    let ieee = null;
+    if (b.ieee !== undefined && b.ieee !== null) {
+      const list = Array.isArray(b.ieee) ? b.ieee : [b.ieee];
+      if (!list.length || list.length > 32 || !list.every((x) => typeof x === 'string' && MAC_ANY_RE.test(x.toLowerCase()))) return res.status(400).json({ error: 'invalid_request' });
+      ieee = list.map((x) => toMac(x.toLowerCase()));
+    }
+    if (b.limit !== undefined && !(Number.isInteger(b.limit) && b.limit >= 1 && b.limit <= 2000)) return res.status(400).json({ error: 'invalid_request' });
+    const events = radio().diagEvents ? radio().diagEvents({ since, ieee, limit: b.limit }) : null;
+    if (!events) return res.status(503).json({ error: 'feature_disabled' });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ events });
+  });
+  router.post('/radio/zigbee/channel/plan', (req, res) => {
+    const p = radio().channelPlan ? radio().channelPlan() : null;
+    if (!p) return res.status(503).json({ error: 'feature_disabled' });
+    return res.json(p);
+  });
+  router.post('/radio/zigbee/channel/change', async (req, res) => {
+    const b = req.body || {};
+    if (![11, 15, 20, 25].includes(b.channel) || (b.at !== undefined && b.at !== 'now' && b.at !== 'night')) return res.status(400).json({ error: 'invalid_request' });
+    const r = radio().requestChannelChange ? await radio().requestChannelChange({ channel: b.channel, at: b.at || 'now' }) : { outcome: 'disabled' };
+    if (r.outcome === 'accepted') return res.status(202).json({ job: r.job });
+    if (['busy', 'not_running', 'firmware_update', 'same', 'not_deconz', 'service_outdated'].includes(r.outcome)) return res.status(409).json({ error: r.outcome });
+    if (r.outcome === 'invalid') return res.status(400).json({ error: 'invalid_request' });
+    if (r.outcome === 'failed') return res.status(502).json({ error: 'deconz_failed' });
+    return res.status(503).json({ error: 'feature_disabled' });
+  });
+  router.post('/radio/zigbee/channel/status', (req, res) => {
+    if (!radio().channelStatus) return res.status(503).json({ error: 'feature_disabled' });
+    return res.json({ job: radio().channelStatus() });
+  });
+  router.post('/radio/zigbee/channel/cancel', (req, res) => {
+    if (!radio().requestChannelCancel) return res.status(503).json({ error: 'feature_disabled' });
+    const r = radio().requestChannelCancel();
+    if (r === 'accepted') return res.json({ cancelled: true });
+    return res.status(409).json({ error: 'not_scheduled' });
+  });
+  router.post('/radio/zigbee/netmap', (req, res) => {
+    const r = radio().requestNetmap ? radio().requestNetmap() : { outcome: 'disabled' };
+    if (r.outcome === 'accepted') return res.status(202).json({ accepted: true });
+    if (r.outcome === 'too_soon') return res.status(409).json({ error: 'too_soon', retryAfter: r.retryAfter });
+    if (['not_z2m', 'not_running', 'busy'].includes(r.outcome)) return res.status(409).json({ error: r.outcome });
+    return res.status(503).json({ error: 'feature_disabled' });
+  });
+  router.post('/radio/zigbee/netmap/result', (req, res) => {
+    if (!radio().netmapResult) return res.status(503).json({ error: 'feature_disabled' });
+    return res.json({ netmap: radio().netmapResult() });
   });
   router.post('/radio/thread/form', async (req, res) => {
     const name = req.body && req.body.name;

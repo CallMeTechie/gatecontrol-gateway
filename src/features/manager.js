@@ -40,6 +40,9 @@ const logger = require('../logger');
 // radio-stick-assign: Funksticks von Hand Zigbee/Thread/„nicht verwenden“ zuordnen (features.radio.sticks, docs/radio.md)
 // radio-touchlink: Lampen per Touchlink suchen, blinken lassen, zurücksetzen (/api/radio/zigbee/touchlink/*, docs/radio.md)
 // radio-firmware: Firmware des deCONZ-Funkmoduls aktualisieren, Sicherung des Zigbee-Netzes (/api/radio/zigbee/firmware/*, docs/radio.md)
+// radio-diag: Zigbee-Diagnose – Note, Befunde, Geräteverlauf, Pi-Prüfungen, WLAN der Umgebung, Zeitleiste (/api/radio/zigbee/diag, …/events, docs/radio.md)
+// radio-channel: Kanalvorschlag und geführter Kanalwechsel mit deCONZ (/api/radio/zigbee/channel/*, docs/radio.md)
+// radio-netmap: Netzwerkkarte mit zigbee2mqtt auf Knopfdruck (/api/radio/zigbee/netmap, docs/radio.md)
 // radio-alexa (nur gemeldet, wo es geht – Pi-Image): „Für Amazon Alexa freigeben“, deCONZ/Phoscon auf Port 80 (features.radio.alexa, docs/radio.md)
 // ipv6-lan: Heimnetz ohne IPv4 – meldet lan_ip6/lan_subnets6 (ULA), USV-Server auch unter einer privaten IPv6-Adresse
 // dns-vpn-names: der DNS-Filter behandelt die Zonen der VPN-Gerätenamen gesondert (features.internal_dns, docs/dns-cache.md)
@@ -51,7 +54,7 @@ const logger = require('../logger');
 //   „Fernwartung per SSH“ mit dem GateControl-Schlüssel (features.ssh, telemetry.features.ssh, docs/deployment/raspberry-pi.md)
 // wlanguard-sensor (nur gemeldet, solange ein USB-WLAN-Stick erkannt bzw. der Funk-Sensor eingeschaltet ist):
 //   Stufe 2, Funk-Sensor „wlanwache“ (features.wlanguard.sensor, telemetry.features.wlanguard.sensor)
-const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
+const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'radio-diag', 'radio-channel', 'radio-netmap', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
 // DNS-Einstellung und Zeitzone überstehen den Neustart: Zeigt der Router auch
 // den Gateway-Host auf den Filter, braucht schon der erste Config-Pull ihn.
 const BOOT_FILE = 'features-boot.json';

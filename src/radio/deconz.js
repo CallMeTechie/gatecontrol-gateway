@@ -125,6 +125,13 @@ function createDeconzClient({ host = '127.0.0.1', port = 8090, timeoutMs = 5000,
     sensors: async (key) => call('GET', keyPath(key, '/sensors')),
     permitJoin: async (key, seconds) => call('PUT', keyPath(key, '/config'), { permitjoin: seconds }),
     unlock: async (key, seconds) => call('PUT', keyPath(key, '/config'), { unlock: seconds }),
+    /** Regeln (Ketten „läuft auf deCONZ“): { <id>: { name, lasttriggered, timestriggered, status, … } } */
+    rules: async (key) => call('GET', keyPath(key, '/rules')),
+    /** Kanalwechsel (Diagnose): deCONZ nimmt nur 11, 15, 20 und 25 an und sagt ihn den Routern an. */
+    setChannel: async (key, channel) => {
+      if (![11, 15, 20, 25].includes(channel)) throw err('bad_request', 'zigbee channel');
+      return call('PUT', keyPath(key, '/config'), { zigbeechannel: channel });
+    },
     /** Sicherung anlegen: deCONZ schreibt deCONZ.tar.gz in sein Datenverzeichnis (/opt/deCONZ im Dienst deconz). */
     exportConfig: async (key) => call('POST', keyPath(key, '/config/export'), {}),
     /** Touchlink-Suche starten (≈ 10–15 s, deCONZ verlässt dafür kurz das eigene Netz); 503 = läuft schon. */

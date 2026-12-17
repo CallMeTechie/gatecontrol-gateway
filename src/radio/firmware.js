@@ -169,6 +169,7 @@ class FirmwareUpdater {
     this.job = this._loadJob();
     this.running = null;         // Promise des laufenden Auftrags (Tests)
     this.progress = null;
+    this.snapping = false;       // Sicherung außerhalb des Auftrags läuft (snapshot)
   }
 
   // ─── Angebot ──────────────────────────────────────────────────────────
@@ -227,7 +228,7 @@ class FirmwareUpdater {
    * → 'accepted' | 'busy' | 'no_update' | 'not_running' | 'key_needed' | 'service_outdated' | 'no_flasher' | 'unknown_module'
    */
   async start({ version } = {}) {
-    if (this.active() || this.busy()) return 'busy';
+    if (this.active() || this.snapping || this.busy()) return 'busy';
     const why = this.reason();
     if (why) return why;
     if (!await this.zigbee._ensureKey(true)) return 'key_needed';
@@ -316,9 +317,42 @@ class FirmwareUpdater {
 
   // ─── Sicherung ────────────────────────────────────────────────────────
   async _backup() {
+    const id = await this._snapshot(this.job.id.slice(0, 6), this.job);
+    this.job.backup = id;
+    this._save();
+  }
+
+  /** Warum gerade keine Sicherung geht (null = geht): Wächter mit Aufträgen (fw1), deCONZ läuft, Schlüssel. */
+  backupReason() {
+    if (!this.stateDir) return 'no_state';
+    const svc = this.zigbee.service();
+    if (svc !== 'managed') return svc === 'absent' ? 'not_running' : 'service_outdated';
+    if (!this.watcherCaps().has('fw1')) return 'service_outdated';
+    if (!this.zigbee.reachable || !this.zigbee.key) return 'not_running';
+    return null;
+  }
+
+  /**
+   * Sicherung außerhalb des Firmware-Auftrags (Zigbee-Diagnose: einmal pro Woche und vor dem
+   * Kanalwechsel) – dieselbe Ablage, die letzten 3 bleiben. → Kennung der Sicherung.
+   */
+  async snapshot() {
+    if (this.active() || this.snapping) throw fail('busy', 'another job runs');
+    const why = this.backupReason();
+    if (why) throw fail(why);
+    this.snapping = true;
+    try {
+      return await this._snapshot(crypto.randomBytes(3).toString('hex'), null);
+    } finally {
+      this.snapping = false;
+      try { fs.rmSync(path.join(this.ctlDir, 'fwjob.env'), { force: true }); } catch { /* egal */ }
+    }
+  }
+
+  async _snapshot(suffix, job) {
     if (!this.stateDir) throw fail('backup_failed', 'no state directory');
     try { await this.client.exportConfig(this.zigbee.key); } catch (e) { throw fail('backup_failed', `export: ${e.code || e.message}`); }
-    const req = this._order({ ACTION: 'backup' });
+    const req = this._order({ ACTION: 'backup' }, job);
     const end = this.now() + WATCH_MS;
     for (;;) {
       const w = this._jobState();
@@ -337,12 +371,11 @@ class FirmwareUpdater {
     const dir = path.join(this.stateDir, BACKUP_DIR);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const at = new Date(this.now());
-    const id = `${at.toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}-${this.job.id.slice(0, 6)}`;
+    const id = `${at.toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}-${suffix}`;
     writeAtomic(path.join(dir, `deconz-${id}.tar.gz`), buf, 0o600);
-    this.job.backup = id;
-    this._save();
     this._pruneBackups();
     logger.info({ bytes: buf.length }, 'radio: zigbee network backed up');
+    return id;
   }
 
   /** Gespeicherte Sicherungen, neueste zuerst: [{ id, at, size }] */
@@ -400,12 +433,14 @@ class FirmwareUpdater {
 
   // ─── Schreiben (Wächter) ──────────────────────────────────────────────
   /** Einen Auftrag an den Wächter geben → Kennung. */
-  _order(fields) {
+  _order(fields, job = this.job) {
     const req = crypto.randomBytes(6).toString('hex');
     const lines = [`JOB=${req}`, ...Object.entries(fields).map(([k, v]) => `${k}=${v}`)];
     writeAtomic(path.join(this.ctlDir, 'fwjob.env'), lines.join('\n') + '\n');
-    this.job.req = req;
-    this._save();
+    if (job) {
+      job.req = req;
+      this._save();
+    }
     return req;
   }
 
