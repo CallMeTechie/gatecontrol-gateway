@@ -5,6 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
 
+# Läufe nacheinander: ein späterer Lauf muss den Bump des vorigen sehen (sonst
+# rechnen beide dieselbe Version aus). Ein wartender Lauf wird von einem neueren
+# ersetzt – dessen Release enthält dann beide Merges (Checkout von main, nicht
+# des auslösenden Commits).
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   packages: write
@@ -13,65 +21,114 @@ jobs:
   build-and-release:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.v.outputs.tag }}
+      tag: ${{ steps.state.outputs.tag }}
+      version: ${{ steps.state.outputs.version }}
       released: ${{ steps.release.outcome == 'success' }}
     steps:
+      # Push auf main: das aktuelle main (mit allen Tags), nicht der auslösende Commit.
+      # Tag-Push: genau dieser Tag.
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with:
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'main' }}
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with: { node-version: 24, registry-url: 'https://npm.pkg.github.com/', scope: '@callmetechie' }
 
+      # Was dieser Lauf tut (scripts/release-state.js, tests/release_state.test.js):
+      #   release  neue Version bumpen, pushen, bauen, taggen, veröffentlichen
+      #   adopt    package.json auf main nennt schon eine gebumpte, aber nie
+      #            veröffentlichte Version (Lauf hinter dem Bump-Push abgebrochen):
+      #            genau diese Version mit dem Stand von main veröffentlichen, ohne
+      #            neuen Bump – solange sie für die Commits seit dem letzten Release
+      #            reicht (feat → Minor), sonst release darüber hinaus
+      #   resume   „Re-run failed jobs“ nach einem Abbruch hinter dem Bump-Push: Image
+      #            und Release für die schon gebumpte Version nachholen (Checkout des
+      #            Bump-Commits bzw. des Tags), nicht erneut bumpen
+      #   skip     schon veröffentlicht
+      - name: Release-Zustand
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF" == refs/tags/v* ]]; then
+            # Tag von Hand gepusht: genau diese Version, ohne Bump. :latest nur, wenn
+            # main nicht schon weiter ist.
+            V="${REF_NAME#v}"
+            MAIN_V=$(git show origin/main:package.json | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).version')
+            LATEST=$(node -e 'const [a,b]=process.argv.slice(1).map(v=>v.split(".").map(Number));for(let i=0;i<3;i++){if(a[i]!==b[i]){console.log(a[i]>b[i]);process.exit(0)}}console.log(true)' "$V" "$MAIN_V")
+            MODE=resume
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$REF_NAME" --silent 2>/dev/null; then MODE=skip; fi
+            printf 'mode=%s\ntag=%s\nversion=%s\nsha=%s\nlatest=%s\n' \
+              "$MODE" "$REF_NAME" "$V" "$(git rev-parse HEAD)" "$LATEST" | tee -a "$GITHUB_OUTPUT"
+          else
+            node scripts/release-state.js
+          fi
+
+      - name: Checkout der fortgesetzten Version (resume)
+        if: steps.state.outputs.mode == 'resume'
+        env:
+          SHA: ${{ steps.state.outputs.sha }}
+        run: git checkout --detach "$SHA"
+
       - name: Install deps
+        if: steps.state.outputs.mode != 'skip'
         run: npm ci
         env: { NODE_AUTH_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
 
       - name: poppler-utils, tesseract, LibreOffice (Drucken & Scannen, tests/print_*.test.js – wie im Image)
+        if: steps.state.outputs.mode != 'skip'
         run: |
           pk="poppler-utils tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui"
           sudo apt-get install -y --no-install-recommends $pk || (sudo apt-get update && sudo apt-get install -y --no-install-recommends $pk)
       - name: Tests
+        if: steps.state.outputs.mode != 'skip'
         # Glob in einfachen Anführungszeichen: Node löst es selbst auf (Node 22/24 nehmen
         # kein Verzeichnis als Argument mehr, `tests/` → „Cannot find module“).
         run: node --test --test-force-exit 'tests/**/*.test.js'
 
-      - name: Determine version
-        id: v
+      # Erst den Commit pushen, ohne Tag: main kann sich seit dem Checkout bewegt haben
+      # (Merge direkt danach) – dann rebase und erneut. Der Tag kommt erst vor dem
+      # Release auf den gelandeten Commit (Schritt „Tag setzen“).
+      - name: Bump package.json (release)
+        id: bump
+        if: steps.state.outputs.mode == 'release'
         env:
-          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          VERSION: ${{ steps.state.outputs.version }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
-            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
-          else
-            # auto-bump on main push
-            CURRENT=$(node -p "require('./package.json').version")
-            IFS='.' read -r MAJ MIN PAT <<< "$CURRENT"
-            if echo "$HEAD_COMMIT_MSG" | head -1 | grep -qE '^feat'; then MIN=$((MIN+1)); PAT=0; else PAT=$((PAT+1)); fi
-            NEW="${MAJ}.${MIN}.${PAT}"
-            echo "tag=v$NEW" >> $GITHUB_OUTPUT
-            echo "version=$NEW" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Bump package.json (for main-push)
-        if: github.ref == 'refs/heads/main'
-        run: |
-          npm version --no-git-tag-version ${{ steps.v.outputs.version }}
+          set -euo pipefail
+          npm version --no-git-tag-version "$VERSION"
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git add package.json package-lock.json
-          git commit -m "chore: bump version to ${{ steps.v.outputs.version }}"
-          git tag ${{ steps.v.outputs.tag }}
-          git push origin main --follow-tags
+          git commit -m "chore: bump version to $VERSION"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "main hat sich bewegt (Versuch $attempt) – rebase und erneut"
+            git pull --rebase origin main
+          done
+          echo "::error::Bump auf $VERSION ließ sich nicht auf main pushen"
+          exit 1
 
       - name: Setup Docker Buildx
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/setup-buildx-action@v3
 
       - name: Setup QEMU (for multi-arch)
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/setup-qemu-action@v3
 
       - name: Login to GHCR
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -79,6 +136,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build multi-arch image
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -86,15 +144,18 @@ jobs:
           push: true
           build-args: |
             GH_PACKAGES_TOKEN=${{ secrets.GH_PACKAGES_TOKEN }}
+          # :latest nur, wenn keine neuere Version existiert (ein nachgeholtes älteres
+          # Release darf es nicht zurücksetzen); gilt auch für :office und :umwandeln
           tags: |
-            ghcr.io/callmetechie/gatecontrol-gateway:latest
-            ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.tag }}
-            ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.version }}
+            ${{ steps.state.outputs.latest == 'true' && 'ghcr.io/callmetechie/gatecontrol-gateway:latest' || '' }}
+            ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.state.outputs.tag }}
+            ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.state.outputs.version }}
 
       # Container-Gateway für CON10ER (docs/feature-con10er-integration.md, Abschnitt 7):
       # nur der Kern (GC_PROFILE=container), Stage container im Dockerfile – eigenes Image,
       # CON10ER pinnt es per Digest
       - name: Build multi-arch container-gateway image
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -104,13 +165,14 @@ jobs:
           build-args: |
             GH_PACKAGES_TOKEN=${{ secrets.GH_PACKAGES_TOKEN }}
           tags: |
-            ghcr.io/callmetechie/gatecontrol-gateway-container:latest
-            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.v.outputs.tag }}
-            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.v.outputs.version }}
+            ${{ steps.state.outputs.latest == 'true' && 'ghcr.io/callmetechie/gatecontrol-gateway-container:latest' || '' }}
+            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.state.outputs.tag }}
+            ghcr.io/callmetechie/gatecontrol-gateway-container:${{ steps.state.outputs.version }}
 
       # Dienst office („Office-Dateien drucken“, docs/print.md): nur LibreOffice ohne
       # Oberfläche, Stage office im Dockerfile – geladen nur von Gateways mit dieser Funktion
       - name: Build multi-arch office image
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -118,12 +180,13 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
           tags: |
-            ghcr.io/callmetechie/gatecontrol-gateway:office
-            ghcr.io/callmetechie/gatecontrol-gateway:office-${{ steps.v.outputs.version }}
+            ${{ steps.state.outputs.latest == 'true' && 'ghcr.io/callmetechie/gatecontrol-gateway:office' || '' }}
+            ghcr.io/callmetechie/gatecontrol-gateway:office-${{ steps.state.outputs.version }}
 
       # Dienst umwandeln („Videos umwandeln“, docs/transcode.md): Debian 13 + ffmpeg aus Debian (VAAPI, ARG UMW_FFMPEG),
       # Stage umwandeln im Dockerfile – nur amd64 (Intel-Grafik), geladen nur von Gateways mit dieser Funktion
       - name: Build umwandeln image (amd64)
+        if: steps.state.outputs.mode != 'skip'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -131,8 +194,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/callmetechie/gatecontrol-gateway:umwandeln
-            ghcr.io/callmetechie/gatecontrol-gateway:umwandeln-${{ steps.v.outputs.version }}
+            ${{ steps.state.outputs.latest == 'true' && 'ghcr.io/callmetechie/gatecontrol-gateway:umwandeln' || '' }}
+            ghcr.io/callmetechie/gatecontrol-gateway:umwandeln-${{ steps.state.outputs.version }}
 
       # Bundle FIRST, before the third-party SBOM/Trivy steps, so a flaky
       # external installer (e.g. Syft mirror serving HTML 404 like it did
@@ -140,6 +203,7 @@ jobs:
       # critical-path artifact for install-pve.sh; SBOM + sarif are
       # advisory.
       - name: Bundle release tarball (production deps)
+        if: steps.state.outputs.mode != 'skip'
         run: |
           npm prune --omit=dev
           # Write the tarball OUTSIDE the workspace tree so tar doesn't
@@ -162,20 +226,22 @@ jobs:
           ls -lh gateway-bundle.tar.gz
 
       - name: Trivy scan
+        if: steps.state.outputs.mode != 'skip'
         continue-on-error: true
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.tag }}
+          image-ref: ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.state.outputs.tag }}
           format: sarif
           output: trivy-results.sarif
           severity: CRITICAL
           exit-code: 0  # scan + report, don't fail pipeline (Alpine may have findings)
 
       - name: SBOM via Syft
+        if: steps.state.outputs.mode != 'skip'
         continue-on-error: true
         uses: anchore/sbom-action@v0
         with:
-          image: ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.v.outputs.tag }}
+          image: ghcr.io/callmetechie/gatecontrol-gateway:${{ steps.state.outputs.tag }}
           format: cyclonedx-json
           output-file: sbom.cdx.json
 
@@ -184,6 +250,7 @@ jobs:
       # latest/install-pve.sh). Erst nach dem Bundle kopiert, damit er nicht im
       # Tarball landet.
       - name: install-pve.sh als Release-Datei
+        if: steps.state.outputs.mode != 'skip'
         run: |
           set -euo pipefail
           bash -n scripts/install-pve.sh
@@ -194,6 +261,7 @@ jobs:
       # ihre (optionalen) Schritte sie erzeugt haben; Bundle und install-pve.sh
       # müssen da sein.
       - name: SHA-256-Dateien der Release-Dateien
+        if: steps.state.outputs.mode != 'skip'
         run: |
           set -euo pipefail
           test -f gateway-bundle.tar.gz
@@ -205,12 +273,41 @@ jobs:
             cat "$f.sha256"
           done
 
+      # Tag erst jetzt (Image und Release-Dateien sind gebaut) und nur auf einem Commit
+      # auf main: dem gelandeten Bump-Commit (release), main-HEAD (adopt) bzw. dem
+      # fortgesetzten Commit (resume). Ausdrücklich gepusht – früher legte `git tag`
+      # einen leichten Tag an, den `git push --follow-tags` nie mitnahm; der Tag
+      # entstand erst über die Release-API an main-HEAD zum Zeitpunkt des Releases.
+      - name: Tag setzen
+        if: steps.state.outputs.mode != 'skip'
+        env:
+          TAG: ${{ steps.state.outputs.tag }}
+          SHA: ${{ steps.bump.outputs.sha || steps.state.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$SHA"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            git fetch --quiet origin main
+            git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::$SHA liegt nicht auf main"; exit 1; }
+          fi
+          # leichter Tag: ls-remote liefert den Commit; annotierter: zusätzlich ^{} = Commit
+          REMOTE=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{c=$1} END{print c}')
+          if [ -z "$REMOTE" ]; then
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
+          elif [ "$REMOTE" = "$SHA" ]; then
+            echo "$TAG steht schon auf $SHA"
+          else
+            echo "::error::$TAG zeigt schon auf $REMOTE, nicht auf $SHA"; exit 1
+          fi
+
       - name: GitHub Release
         id: release
+        if: steps.state.outputs.mode != 'skip'
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         with:
-          tag_name: ${{ steps.v.outputs.tag }}
+          tag_name: ${{ steps.state.outputs.tag }}
+          make_latest: ${{ steps.state.outputs.latest }}
           generate_release_notes: true
           files: |
             sbom.cdx.json
@@ -225,6 +322,7 @@ jobs:
   smoke-multiarch:
     runs-on: ubuntu-latest
     needs: build-and-release
+    if: needs.build-and-release.outputs.released == 'true'
     strategy:
       matrix:
         platform: [linux/amd64, linux/arm64, linux/arm/v7]
@@ -237,11 +335,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Pull and run container
+        env:
+          IMAGE: ghcr.io/callmetechie/gatecontrol-gateway:${{ needs.build-and-release.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          docker pull --platform ${{ matrix.platform }} ghcr.io/callmetechie/gatecontrol-gateway:latest
+          docker pull --platform "$PLATFORM" "$IMAGE"
           # Override entrypoint — real entrypoint needs /config/gateway.env which we don't have
-          docker run --rm --platform ${{ matrix.platform }} --entrypoint node \
-            ghcr.io/callmetechie/gatecontrol-gateway:latest -e "console.log('ok')"
+          docker run --rm --platform "$PLATFORM" --entrypoint node "$IMAGE" -e "console.log('ok')"
 
   # Raspberry-Pi-Image (pi-gen, ~45-60 min auf nativem arm64-Runner) — nur wenn
   # wirklich ein Release entstanden ist. Läuft als eigener Job hier im Release-
