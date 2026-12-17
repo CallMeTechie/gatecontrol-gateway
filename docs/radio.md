@@ -18,7 +18,8 @@ und Sensor-Schlüssel zusätzlich `radio-stacks`, Sticks von Hand festlegen
 `radio-stick-assign`), Zustand in `telemetry.features.radio` (`stack`,
 `sticks[].use`, `sticks[].choice`, `missing`, `zigbee` (mit `firmwareUpdate`), `zigbee2mqtt`, `ble`, `thread`, `touchlink`).
 Touchlink und das Firmware-Update des Funkmoduls: Capabilities `radio-touchlink` und
-`radio-firmware` (Abschnitte unten).
+`radio-firmware`; Zigbee-Diagnose, Kanalwechsel und Netzwerkkarte: `radio-diag`,
+`radio-channel`, `radio-netmap` (Abschnitte unten).
 
 **Ein Stick bedient genau einen Funk.** Ohne Wahl von Hand (Standard
 „Automatisch“) bekommt zuerst Zigbee (der gewählte Dienst) einen Stick, dann
@@ -202,6 +203,164 @@ Version, die zigbee2mqtt meldet (`reason: not_deconz`).
   `/dev/ttyAMA0` erkannt hat und die Leitung `GPIO17` heißt. Ergebnis in
   `gateway-state/raspbee-reset.done`. `hardware.json` meldet `raspbee_reset: true`.
 * Auf echter Hardware prüfen: [radio-firmware-test.md](radio-firmware-test.md).
+
+## Zigbee-Diagnose
+
+Capabilities `radio-diag` (Note, Befunde, Geräte, Pi, WLAN, Zeitleiste), `radio-channel`
+(Kanalvorschlag, geführter Kanalwechsel – nur deCONZ) und `radio-netmap` (Netzwerkkarte –
+nur zigbee2mqtt). Gerechnet wird auf dem Gateway (`src/radio/diag/`); der Server zeigt es im
+Reiter „Funk“ und macht daraus die Mitteilungen „Zigbee-Funk“.
+
+**Was deCONZ nicht hergibt:** Signal je Gerät (LQI/RSSI), Nachbar-/Routingtabellen,
+Energy-Scan der Zigbee-Kanäle, Sendeleistung, Wiederholungen. Die Diagnose arbeitet darum
+mit dem, was die REST-Schnittstelle und der WebSocket liefern, und mit dem Pi selbst.
+
+### Was das Gateway sammelt
+
+* **Geräte** (alle 60 s aus `/lights` und `/sensors`, dazu in Echtzeit aus dem WebSocket):
+  je MAC erreichbar (`state.reachable` bzw. `config.reachable`), **Aussetzer** (Wechsel
+  erreichbar → nicht erreichbar; die erste Meldung nach dem Start zählt nicht), zuletzt
+  gesehen (`lastseen`, `state.lastupdated`, WebSocket), üblicher Meldeabstand (Median der
+  letzten 20 Abstände ≥ 30 s), Batterie, **Verlauf 7 Tage stündlich** (`history`: 168
+  Zeichen, älteste Stunde zuerst, `1` erreichbar, `0` in der Stunde mindestens einmal nicht
+  erreichbar, `-` keine Daten). Router = Lampen/Steckdosen (`lights`), Endgerät = Sensoren;
+  Batterie, wenn deCONZ eine meldet. Der Koordinator („Configuration tool“) steht als
+  `coordinator` in der Liste.
+* **WebSocket von deCONZ** (127.0.0.1, Port aus `/config` `websocketport`, Standard 8091 –
+  bleibt 8091, auch wenn „Für Amazon Alexa freigeben“ den Webserver auf Port 80 legt). Nur
+  lesen; verloren → neu verbinden (5 s bis 60 s). Nur solange deCONZ läuft.
+* **Zeitleiste** (Ringpuffer **nur im Arbeitsspeicher**, 48 h, höchstens **5000** Einträge):
+  `trigger` (Sensor-Auslöser: `buttonevent`, `presence`, `open`, `vibration`, `water`, `fire`,
+  `alarm`, …), `state` (Lampe: `on`, `bri`, `ct`, `colormode`), `reach` (erreichbar ja/nein),
+  `rule` (deCONZ-Regel ausgelöst: `lasttriggered` auf die Sekunde, Zähler `timestriggered`;
+  nach jedem Auslöser fragt das Gateway die Regeln nach 2 s ab) und `cmd` (Befehle, die das
+  Gateway selbst schickt – zigbee2mqtt „set“). Reine Messwerte (Temperatur, Strom …) kommen
+  nicht hinein, damit 5000 Einträge für 48 h reichen. Der Server holt sie nur beim Ansehen.
+* **deCONZ-Neustarts:** Zustandsdatei des Wächters (`/gc-radio/deconz.state` alle 5 s:
+  `exit`, Container weg und wieder da) und der WebSocket (getrennt und wieder verbunden).
+  Doppelte Meldungen derselben Sache innerhalb von 2 Min. zählen einmal; Neustarts, die das
+  Gateway selbst auslöst (Alexa-Port, `zigbee.env` geändert), zählen nicht. **Funkmodul
+  getrennt** (`/config` `rfconnected: false`) wird als `rf_lost` gemerkt.
+* **deCONZ neu verbinden:** Ist das Funkmodul länger als **2 Minuten** getrennt, startet das
+  Gateway deCONZ neu – neue Zeile `RESTART=<Unix-Sekunden>` in `/gc-radio/zigbee.env`; der
+  Wächter startet deCONZ bei jeder Änderung der Datei neu (kein neuer Wächter nötig; die
+  Zeile bleibt stehen, damit ein Neustart des Gateways deCONZ nicht erneut neu startet).
+  Höchstens **3-mal in 24 h**, nicht während Firmware-Update, Kanalwechsel oder Touchlink;
+  danach nur noch der Befund `rf_disconnected`. Ohne Wächter (Image startet deCONZ selbst):
+  nur melden.
+* **Pi** (nur lesen, keine zusätzlichen Container-Rechte):
+  * **USB 3:** `/sys/bus/usb/devices/<port>/speed` ≥ 5000, ohne Hubs → `host.usb3: [{ name }]`
+    (Produktname des Geräts); ohne USB im System `null`.
+  * **Unterspannung:** `get_throttled` der Pi-Firmware (`/sys/devices/platform/soc/soc:firmware/
+    get_throttled`, beim Pi 5 unter einem anderen `…firmware`-Knoten; Bit 0 = jetzt, Bit 16 =
+    seit dem Start), sonst hwmon `rpi_volt` (`in0_lcrit_alarm`). Gezählt wird jeder neue
+    Beginn (Abfrage alle 60 s, 7 Tage). Fehlt beides (andere Rechner, alte Kernel):
+    `host.undervoltage: null` = **nicht messbar**. Ob die Pfade im Container auf jedem Pi
+    sichtbar sind, ist am echten Gerät zu prüfen.
+  * **Eigenes WLAN:** läuft das Heimnetz des Gateways über WLAN (`host.wifiUsed`), Band und
+    Kanal der Verbindung (`iw dev <if> link` → `wifi.own`).
+  * **WLAN der Umgebung:** alle **6 h** und auf Knopfdruck (höchstens 1-mal pro Minute) mit
+    `iw dev <if> scan` (das Gateway hat NET_ADMIN schon); sucht NetworkManager gerade selbst
+    („busy“), nimmt es dessen letzte Liste (`scan dump`). Bevorzugt das eingebaute WLAN;
+    Schnittstellen im Monitor-Modus (Funk-Sensor `wlanwache`) fasst es nicht an,
+    abgeschaltete schaltet es nicht ein (`no_wifi`, `reason: interface_down`). Nur 2,4 GHz,
+    nur **Kanal, Breite (20/40) und Stärke** – Netznamen und Adressen stehen in der Ausgabe
+    von `iw`, werden aber sofort verworfen, nie gespeichert und nie gemeldet.
+* **Sicherung einmal pro Woche** (wie vor dem Firmware-Update: `POST /config/export`, Wächter
+  reicht sie durch, `/state/radio-backups/`, 0600) – wenn die neueste älter als 7 Tage ist;
+  zusammen mit den Sicherungen vor Firmware-Update und Kanalwechsel bleiben die **letzten 3**.
+  Schlägt sie fehl, neuer Versuch nach 6 h. Braucht den Wächter mit Aufträgen (`fw1`).
+* Was einen Neustart überstehen soll (Verlauf, Neustarts, Unterspannung, letzte WLAN-Messung
+  ohne Namen), liegt in `/state/radio-diag.json` (0600, ohne Gerätenamen), alle 15 Min.
+
+### Note und Befunde
+
+Alle **15 Minuten** und auf Knopfdruck (`refresh: true`). Note = 100 − 15 je `bad` − 4 je
+`warn` − 1 je `info` (mindestens 0); ab 80 gut, ab 50 mäßig, darunter schlecht. Befunde
+`{ id, code, severity, devices?, params?, since? }` (Text und Empfehlung macht der Server):
+
+| Code | Schwere | Wann | params |
+|---|---|---|---|
+| `router_nightly` | bad | Router an ≥ 4 der letzten 7 Tage zur selben Stunde nicht erreichbar (Wandschalter?); Router mit demselben Muster (Beginn ≤ 1 h auseinander) = ein Befund | `from`, `to` ('HH:MM', Ortszeit), `days` |
+| `device_gone` | bad (Router) / warn (Batterie) | Router: nicht erreichbar und > 1 h nicht gesehen; Batteriegerät: länger als 2× üblicher Meldeabstand, mindestens 25 h. Nicht für Router mit `router_nightly` | `power`, `hours` |
+| `flaps` | warn ≥ 3 / bad ≥ 6 | Aussetzer in 24 h | `count` |
+| `battery_flaps` | warn | Batterie ≤ 30 % und Aussetzer → zuerst Batterie tauschen | `battery`, `count` |
+| `battery_low` | warn | Batterie ≤ 20 % | `battery` |
+| `wifi_overlap` | warn | WLAN ≥ −70 dBm überdeckt den Zigbee-Kanal | `wifi`, `zigbee`, `best`, `signal` |
+| `usb3` | warn | USB-3-Gerät eingesteckt | `name` |
+| `undervoltage` | bad (jetzt) / warn | Unterspannung | `count`, `now` |
+| `restarts` | info 2 / warn ≥ 3 / bad ≥ 5 | deCONZ-Neustarts in 7 Tagen | `count` |
+| `rf_disconnected` | bad | Funkmodul gerade getrennt | `minutes` |
+| `pi_location` | warn | ≥ 3 Geräte (≥ 30 %) mit Aussetzern, aber keine Störquelle | `count` |
+| `channel_missing` | warn | Nachkontrolle nach dem Kanalwechsel: Geräte fehlen noch | `channel`, `count` |
+
+Räume kennt nur das Smart-Home-Plugin: „Raum ohne Router“ (`no_router_room`) und „Kette läuft
+am Server“ (`server_chain`) ergänzt der Server. `backup_restored` kann das Gateway nicht
+erkennen (deCONZ sagt nicht, wann eine Sicherung eingespielt wurde) → `host.backupRestored: null`.
+
+### Kanal
+
+Zigbee-Kanal z liegt bei 2405 + 5·(z − 11) MHz (2 MHz breit); ein WLAN mit 20 MHz belegt
+±11 MHz um 2407 + 5·Kanal, mit 40 MHz ±21 MHz um die verschobene Mitte. Voll überdeckt
+zählt 1, die Flanke (5 MHz daneben) 0,3, gewichtet mit der Stärke (−50 dBm = 1, −90 dBm = 0);
+Note je Kanal 0–100 (`why`: `free` | `wifi` | `wifi_strong`). Wählbar nur **11, 15, 20, 25**
+(nur diese nimmt deCONZ an). Der aktuelle Kanal bleibt der Vorschlag, solange kein anderer
+um ≥ 15 Punkte besser ist. Ohne WLAN-Messung kein Vorschlag (`best: null`). Andere Störer
+(Babyphone, Mikrowelle, Funk-Kameras) sieht die Kanal-Ansicht nicht.
+
+**Geführter Kanalwechsel** (nie automatisch; Stand in `/state/radio-channel.json`, 0600):
+`at: now` oder `night` (nächstes 03:00 Ortszeit des Gateways).
+1. `backup` – Sicherung (ohne Sicherung keine Änderung, `backup_failed`),
+2. `announce` – `PUT /config { zigbeechannel }`: deCONZ sagt den Wechsel den Routern an,
+3. `switch` – warten, bis deCONZ den neuen Kanal meldet (≤ 5 Min., sonst `not_switched`),
+4. `verify` – Funkmodul wieder verbunden (≤ 3 Min., sonst `rf_not_back`),
+5. `checking` – Nachkontrolle **24 h**: `followed` (seit dem Wechsel gesehen) / `missing`;
+   nach 30 Min. ein Zwischenstand `report30 { at, missing }`; sind nach 30 Min. alle da,
+   endet sie früher (`done`).
+Rückweg = derselbe Wechsel zurück (auch während der Nachkontrolle). Abgelehnt (409):
+`same`, `busy` (läuft schon / geplant / Sicherung / Touchlink), `firmware_update`,
+`not_running`, `not_deconz` (zigbee2mqtt: nur Empfehlung), `service_outdated` (Wächter ohne
+Aufträge). Während des Wechsels sagt das Gateway Firmware-Update und Touchlink ab. Neustart
+des Gateways vor der Ansage → `interrupted` (nichts verändert), danach prüft es weiter.
+Die **Hausalarm-Sperre prüft der Server**, bevor er den Auftrag schickt; ein für 03:00
+geplanter Wechsel prüft sie nicht noch einmal. Batteriegeräte bekommen die Ansage nicht und
+suchen den Kanal selbst – manche müssen neu gekoppelt werden.
+
+### zigbee2mqtt
+
+Signal je Gerät (`lqi` aus `linkquality`) und **Netzwerkkarte** auf Knopfdruck
+(`bridge/request/networkmap { type: raw, routes: true }`, Antwort bis 2 Min.; höchstens alle
+**10 Minuten**, sonst 409 `too_soon` mit `retryAfter`). Knoten `{ ieee, name, kind }`, Linien
+`{ source, target, lqi, relationship, depth }`; `devices[].parent` aus der Karte (Endgerät
+→ Router mit `relationship` 1). Kanalwechsel: nur Empfehlung.
+
+### Management-API (über den Tunnel, `X-Gateway-Token`)
+
+| Route | Antwort |
+|---|---|
+| `POST /api/radio/zigbee/diag { refresh? }` | 200 `{ diag: { at, stack, running, score, findings, devices, host, channel, wifi, wifiError, restarts, rules, channelJob } }` (ohne `refresh` der Stand ≤ 15 Min.), 503 ohne Zigbee |
+| `POST /api/radio/zigbee/diag/wifi { rescan? }` | 200 `{ wifi: { at, iface, source, own, perChannel: [{ ch, count, strongest }], networks: [{ ch, width, signal }] } }`, 409 `{ error: no_wifi, reason }` |
+| `POST /api/radio/zigbee/events { since?, ieee?, limit? }` | 200 `{ events: [{ t, kind, ieee?, rule?, value }] }` – `ieee` eine MAC/IEEE oder Liste (≤ 32), `limit` 1–2000 (Standard 500, die neuesten), `since` ISO oder ms |
+| `POST /api/radio/zigbee/channel/plan {}` | 200 `{ current, best, allowed, why, scores: [{ ch, score, why, wifi }] }` |
+| `POST /api/radio/zigbee/channel/change { channel, at? }` | 202 `{ job }`; 409 siehe oben; 400 bei anderem Kanal als 11/15/20/25 |
+| `POST /api/radio/zigbee/channel/status {}` | 200 `{ job: { id, state: scheduled\|running\|checking\|done\|failed, step: backup\|announce\|switch\|verify, at, from, to, backup, startedAt, switchedAt, finishedAt, followed, missing, report30, error } \| null }` |
+| `POST /api/radio/zigbee/channel/cancel {}` | 200 (nur geplant), sonst 409 `not_scheduled` |
+| `POST /api/radio/zigbee/netmap {}` / `…/netmap/result {}` | 202; 409 `too_soon` (`retryAfter` s), `not_z2m`, `not_running`, `busy` / `{ netmap: { state, at, nodes, links, error } }` |
+
+`diag.devices[]`: `{ mac, name, kind: router|end|coordinator, power: mains|battery, lastSeen,
+reachable, flaps24h, battery, lqi (nur zigbee2mqtt), parent (nur zigbee2mqtt), interval (s),
+history, state: ok|warn|bad, reasons[] }`. `diag.host`: `{ usb3, undervoltage: { now, count,
+source } | null, wifiUsed, bluetooth: off|passive, rfConnected, rfSince, firmware,
+firmwareCurrent, backupRestored: null, backups: [{ id, at }] }`. `diag.restarts`: `{ count7d,
+last, lastReason: exit|rf_lost|auto_reconnect, upSince }` (`count7d` ohne `rf_lost`; `upSince`
+seit dem letzten erkannten Neustart bzw. seit das Gateway deCONZ zuerst erreicht hat).
+`diag.rules`: `[{ id, name, lastTriggered, count, status }]`.
+Telemetrie: `features.radio.zigbee.diag = { score, findings, worst, at } | null`.
+
+**Auf echter Hardware prüfen** (in Tests nur mit Attrappen): Pfad für Unterspannung im
+Container (Pi 3/4/5), WLAN-Scan am Pi am Kabel (NetworkManager hält das WLAN an, aber
+„disconnected“?), Kanalwechsel mit RaspBee II/ConBee (wie lange `switch` dauert, welche
+Geräte folgen), `RESTART=` bei getrenntem Funkmodul, WebSocket-Ereignisse der echten Geräte.
 
 ## Für Amazon Alexa freigeben
 

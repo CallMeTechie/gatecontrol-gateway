@@ -42,6 +42,9 @@ const STATE_RE = /^(idle|wait|running|exit|flash) ([A-Za-z0-9-]{1,16}) ([0-9]{1,
 // deCONZ-Webserver: Standard 8090, mit „Für Amazon Alexa freigeben“ 80
 const WEB_PORT = 8090;
 const ALEXA_PORT = 80;
+// WebSocket von deCONZ (DECONZ_WS_PORT, bleibt auch mit Alexa 8091)
+const WS_PORT = 8091;
+const RESTART_RE = /^RESTART=([0-9]{1,12})$/m;
 
 function readText(file, max = 4096) {
   try {
@@ -128,6 +131,9 @@ class Zigbee {
     this.hold = false;           // Firmware-Update: Steuerdatei nicht anfassen (firmware.js)
     this.updating = false;       // Firmware-Update läuft: Zustand „updating“, kein Anlernen/Entsperren
     this.web80 = false;          // Alexa: deCONZ auf Port 80 (radio.js setzt es erst, wenn die Gateway-Seite Port 80 frei hat)
+    this.raw = null;             // letzte Abfrage { lights, sensors, at } für die Diagnose (diag/diag.js)
+    this.restartTag = null;      // RESTART= in zigbee.env (Neustart von deCONZ durch das Gateway, bleibt stehen)
+    this.controlAt = 0;          // wann das Gateway zigbee.env zuletzt geändert hat (deCONZ startet dann neu)
     this.key = this._loadKey();
     // Neustart des Gateways: deCONZ läuft vielleicht schon auf Port 80 – nicht zwischendurch auf 8090 zurück
     this.web80 = this.webPort() === ALEXA_PORT;
@@ -176,11 +182,30 @@ class Zigbee {
     try {
       if (!dev) { fs.rmSync(file, { force: true }); return; }
       // WEB_PORT nur mit Alexa: ohne Alexa bleibt die Datei wie bisher (kein Neustart von deCONZ beim Update)
-      const text = `DEVICE=${dev.tty}\nDEV=${dev.dev}\nBAUD=${dev.baud || 0}\n${this.web80 ? `WEB_PORT=${ALEXA_PORT}\n` : ''}`;
-      if (readText(file) === text) return;
+      const old = readText(file);
+      // RESTART= aus der Datei übernehmen: sonst startete jedes Schreiben (z. B. nach dem Neustart des Gateways) deCONZ neu
+      if (this.restartTag === null) { const m = RESTART_RE.exec(old || ''); this.restartTag = m ? m[1] : ''; }
+      const text = `DEVICE=${dev.tty}\nDEV=${dev.dev}\nBAUD=${dev.baud || 0}\n${this.web80 ? `WEB_PORT=${ALEXA_PORT}\n` : ''}${this.restartTag ? `RESTART=${this.restartTag}\n` : ''}`;
+      if (old === text) return;
       writeAtomic(file, text);
+      this.controlAt = this.now();
       logger.info({ device: dev.tty, model: dev.model, port: this.web80 ? ALEXA_PORT : WEB_PORT }, 'radio: deCONZ switched on');
     } catch (e) { logger.warn({ err: e.message }, 'radio: zigbee.env not written'); }
+  }
+
+  /**
+   * deCONZ neu starten (Diagnose: Funkmodul länger getrennt). Eine neue Zeile RESTART= ändert
+   * zigbee.env – der Wächter startet deCONZ dann neu (wie bei jeder Änderung der Datei).
+   * → true, wenn der Auftrag geschrieben ist (nur mit Wächter).
+   */
+  restart() {
+    if (this.hold || this.service() !== 'managed') return false;
+    const dev = this.want() ? this.device() : null;
+    if (!dev) return false;
+    this.restartTag = String(Math.floor(this.now() / 1000));
+    this._writeControl(dev);
+    logger.warn('radio: deCONZ restarted by the gateway');
+    return true;
   }
 
   _writeWish() {
@@ -317,6 +342,7 @@ class Zigbee {
       }
       this.keyState = 'ok';
       const [cfg, sensors] = await Promise.all([this.client.config(this.key), this.client.sensors(this.key)]);
+      this.raw = { lights, sensors, at: this.now() };
       this.info = {
         channel: Number.isInteger(cfg.zigbeechannel) && cfg.zigbeechannel >= 11 && cfg.zigbeechannel <= 26 ? cfg.zigbeechannel : null,
         firmware: typeof cfg.fwversion === 'string' && /^0x[0-9a-f]{1,8}$/i.test(cfg.fwversion) && !/^0x0+$/i.test(cfg.fwversion) ? cfg.fwversion.toLowerCase() : null,
@@ -324,6 +350,7 @@ class Zigbee {
         rfconnected: cfg.rfconnected === false ? false : true,
         permitjoin: Number.isInteger(cfg.permitjoin) ? cfg.permitjoin : 0,
         panid: Number.isInteger(cfg.panid) && cfg.panid >= 0 && cfg.panid <= 0xffff ? cfg.panid : null,
+        wsPort: Number.isInteger(cfg.websocketport) && cfg.websocketport > 0 && cfg.websocketport <= 65535 ? cfg.websocketport : WS_PORT,
       };
       if (this.info.permitjoin > 0) this.pairUntil = Math.max(this.pairUntil, this.now() + this.info.permitjoin * 1000);
       const devs = devicesOf(lights, sensors);
@@ -425,4 +452,4 @@ class Zigbee {
   }
 }
 
-module.exports = { Zigbee, devicesOf, reachableCount, macOf, START_FLAG, WANT_FILE, KEY_FILE, WEB_PORT, ALEXA_PORT };
+module.exports = { Zigbee, devicesOf, reachableCount, macOf, START_FLAG, WANT_FILE, KEY_FILE, WEB_PORT, ALEXA_PORT, WS_PORT };

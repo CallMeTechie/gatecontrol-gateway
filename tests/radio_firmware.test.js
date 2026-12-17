@@ -197,6 +197,27 @@ describe('radio firmware: update job', () => {
     assert.equal(JSON.parse(fs.readFileSync(path.join(state, JOB_FILE), 'utf8')).state, 'done');
   });
 
+  it('snapshot (Zigbee diagnosis: weekly, before a channel change): same folder, last 3 kept, no firmware job, busy during an update', async () => {
+    const fw = await setup();
+    const ids = [];
+    for (let i = 0; i < 4; i++) { clock += 1000; ids.push(await fw.snapshot()); }
+    assert.equal(st.exports, 4);
+    assert.deepEqual(fw.backups().map((b) => b.id), ids.slice(1).reverse());
+    assert.equal(fw.job, null, 'no firmware job created');
+    assert.equal(fs.existsSync(path.join(ctl, 'fwjob.env')), false);
+    st.exportFails = true;
+    await assert.rejects(fw.snapshot(), { code: 'backup_failed' });
+    st.exportFails = false;
+    fs.writeFileSync(path.join(ctl, 'deconz.caps'), 'flasher\n');
+    assert.equal(fw.backupReason(), 'service_outdated');
+    await assert.rejects(fw.snapshot(), { code: 'service_outdated' });
+    fs.writeFileSync(path.join(ctl, 'deconz.caps'), w.caps + '\n');
+    w.target = '0x26790700';
+    assert.equal(await fw.start({ version: '0x26790700' }), 'accepted');
+    await assert.rejects(fw.snapshot(), { code: 'busy' });
+    assert.equal(await fw.running, 'done');
+  });
+
   it('checksum mismatch: nothing is handed to the watcher', async () => {
     const fw = await setup({ download: async (u, dest) => { fs.writeFileSync(dest, 'evil'); return { status: 200, bytes: 4, sha256: 'ab'.repeat(32) }; } });
     assert.equal(await fw.start({ version: '0x26790700' }), 'accepted');

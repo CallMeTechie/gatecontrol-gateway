@@ -24,6 +24,10 @@
 // (attachPort80 → setup/controller.js), dann schreibt zigbee.js WEB_PORT=80 in
 // zigbee.env und der Wächter startet deCONZ neu. Aus: zuerst deCONZ zurück auf
 // 8090, die Seite nimmt sich Port 80 wieder, sobald er frei ist.
+//
+// Zigbee-Diagnose (diag/diag.js, Capabilities radio-diag, radio-channel, radio-netmap): Note,
+// Befunde, Verlauf je Gerät, Zeitleiste, Pi-Prüfungen, Kanalvorschlag und geführter Kanalwechsel.
+// Während eines Kanalwechsels sagt das Gateway Firmware-Update und Touchlink ab (busy).
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -40,6 +44,7 @@ const { createDeconzClient } = require('./deconz');
 const { WEB_PORT, ALEXA_PORT } = require('./zigbee');
 const { Touchlink } = require('./touchlink');
 const { FirmwareUpdater } = require('./firmware');
+const { RadioDiag } = require('./diag/diag');
 const { loop } = require('../features/status');
 const logger = require('../logger');
 
@@ -77,6 +82,20 @@ function lanInterface() {
 }
 
 const usable = (s) => !!(s && s.tty && s.dev);
+
+/** Läuft das Heimnetz des Gateways über WLAN? (für die Diagnose: „WLAN des Pi benutzt“) */
+function defaultLanWifi() {
+  const { lanWifi } = require('../discovery/lanInterfaces');
+  const { defaultGatewayIp } = require('../health/telemetry');
+  return lanWifi(defaultGatewayIp());
+}
+
+/** „0x0015…“ oder „00:15:…“ → „00:15:…“ (Zeitleiste) oder null. */
+function macOfAny(v) {
+  const s = String(v || '').toLowerCase();
+  if (/^0x[0-9a-f]{16}$/.test(s)) return s.slice(2).match(/../g).join(':');
+  return /^([0-9a-f]{2}:){7}[0-9a-f]{2}$/.test(s) ? s : null;
+}
 
 /**
  * Welcher Stick welchen Funk bedient (ein Stick – ein Dienst).
@@ -169,7 +188,7 @@ function stickNote(s, use, { a, stack, zigbeeOn, threadOn }) {
 
 class RadioService {
   constructor({ reporter = null, stateDir = null, ctlDir = '/gc-radio', sysRoot = '/sys', devRoot = '/dev', procRoot = '/proc', client = null, now = Date.now, ble = null,
-    z2m = null, thread = null, keys = null, serverUrl = null, apiToken = null, getInfra = lanInterface, firmware = null, touchlink = null, sleep }) {
+    z2m = null, thread = null, keys = null, serverUrl = null, apiToken = null, getInfra = lanInterface, firmware = null, touchlink = null, sleep, diag = null, lanWifi = defaultLanWifi }) {
     Object.assign(this, { stateDir, sysRoot, devRoot, now, getInfra });
     this.cfg = normalizeRadio(undefined);
     this.hostProfile = null;
@@ -187,9 +206,11 @@ class RadioService {
     for (const x of [this.z2m, this.thread]) if (!x.askHost) x.askHost = askHost;
     this.client = client;
     this.firmware = firmware || new FirmwareUpdater({ zigbee: this.zigbee, client, stateDir, ctlDir, now, ...(sleep ? { sleep } : {}),
-      hostProfile: () => this.hostProfile, busy: () => this.touchlink.state !== 'idle' });
+      hostProfile: () => this.hostProfile, busy: () => this.touchlink.state !== 'idle' || !!(this.diag && this.diag.channel.busy()) });
     this.touchlink = touchlink || new Touchlink({ stack: () => this.cfg.stack, zigbee: this.zigbee, z2m: this.z2m, client, now, ...(sleep ? { sleep } : {}),
-      locked: () => this.firmware.active(), kick: () => this._kick() });
+      locked: () => this.firmware.active() || !!(this.diag && this.diag.channel.busy()), kick: () => this._kick() });
+    this.diag = diag || new RadioDiag({ zigbee: this.zigbee, z2m: this.z2m, client, firmware: this.firmware, touchlink: this.touchlink, stateDir, sysRoot, now, ...(sleep ? { sleep } : {}),
+      stack: () => this.cfg.stack, ble: () => this.cfg.ble, lanWifi });
     this.resumed = false;
     this.keys = keys || new BleKeyStore({ serverUrl, apiToken, stateDir });
     this.ble = ble || new BleScanner({ reporter, now, keys: this.keys });
@@ -324,6 +345,7 @@ class RadioService {
   async _tick() {
     if (!this.firmware.running) await this.zigbee.tick();   // während des Updates fragt firmware.js selbst
     await this.thread.tick();
+    if (this.started) await this.diag.afterPoll();
     if (this._z2m()) return;
     // nach dem Start: ein unterbrochenes Firmware-Update fortsetzen (einmal, sobald der Zustand bekannt ist)
     if (!this.resumed) { this.resumed = true; this.firmware.resume(); }
@@ -344,6 +366,7 @@ class RadioService {
       this.detectLoop.start(DETECT_MS);
       this.zigbeeLoop.start(2_000);
       this.contactsLoop.start(CONTACTS_MS);
+      this.diag.start();
     }
   }
 
@@ -351,6 +374,7 @@ class RadioService {
     this.detectLoop.stop();
     this.zigbeeLoop.stop();
     this.contactsLoop.stop();
+    this.diag.stop();
     this.ble.stop();
     this.z2m.stop();
     this.started = false;
@@ -430,7 +454,11 @@ class RadioService {
   }
   async requestSet(body) {
     if (!this._z2m()) return 'not_running';
-    try { return await this.z2m.set(body && body.ieee, body && body.set); } catch (e) { logger.debug({ err: e.message }, 'radio: zigbee command failed'); return 'failed'; }
+    try {
+      const r = await this.z2m.set(body && body.ieee, body && body.set);
+      if (r === 'accepted' && body && typeof body.ieee === 'string') this.diag.noteCommand(macOfAny(body.ieee), body.set);
+      return r;
+    } catch (e) { logger.debug({ err: e.message }, 'radio: zigbee command failed'); return 'failed'; }
   }
 
   /** Thread: Netz anlegen / beitreten / Datensatz. */
@@ -473,13 +501,36 @@ class RadioService {
         .slice(0, 8),
       // von Hand festgelegte Sticks, die gerade nicht eingesteckt sind
       missing: this.cfg.sticks.filter((e) => e.use !== 'none' && !this.found.sticks.some((s) => s.id === e.id)).slice(0, 8).map((e) => ({ id: e.id, use: e.use })),
-      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack, firmwareUpdate: this._firmwareTelemetry(), alexa: this._alexaTelemetry() },
+      zigbee: { ...this.zigbee.telemetry(), stack: this.cfg.stack, firmwareUpdate: this._firmwareTelemetry(), alexa: this._alexaTelemetry(), diag: this.diag.telemetry() },
       touchlink: this.touchlink.telemetry(),
       zigbee2mqtt: this._z2m() ? this.z2m.telemetry() : null,
       ble: { ...this.ble.telemetry(), keys: this.keys.size },
       thread: { sticks: thread.length, models: thread.map((s) => s.model).slice(0, 4), otbr: this.cfg.thread, ...this.thread.telemetry() },
     };
   }
+
+  // ─── Zigbee-Diagnose (diag/diag.js) ───────────────────────────────────
+  /** Zigbee an (deCONZ gewünscht oder zigbee2mqtt)? Sonst gibt es nichts zu diagnostizieren. */
+  _zigbeeWanted() { return this._z2m() ? this.z2m.wanted : this.zigbee.want(); }
+  async diagnose(body) {
+    if (!this._zigbeeWanted()) return null;
+    return this.diag.diag({ refresh: !!(body && body.refresh === true) });
+  }
+  async diagWifi(body) {
+    if (!this._zigbeeWanted()) return { error: 'disabled' };
+    const r = await this.diag.scanWifi(!!(body && body.rescan === true));
+    return r || { error: 'no_wifi', reason: 'not_measured' };
+  }
+  diagEvents(q) { return this._zigbeeWanted() ? this.diag.eventsQuery(q) : null; }
+  channelPlan() { return this._zigbeeWanted() ? this.diag.channelPlan() : null; }
+  async requestChannelChange(body) {
+    if (!this._zigbeeWanted()) return { outcome: 'not_running' };
+    try { return await this.diag.channelChange(body); } catch (e) { logger.warn({ err: e.message }, 'radio: channel change not started'); return { outcome: 'failed' }; }
+  }
+  channelStatus() { return this.diag.channelStatus(); }
+  requestChannelCancel() { return this.diag.channelCancel(); }
+  requestNetmap() { return this._zigbeeWanted() ? this.diag.netmap() : { outcome: 'not_running' }; }
+  netmapResult() { return this.diag.netmapResult(); }
 
   /** Frischer Zustand für den Reiter „Funk“ (inkl. der Sensor- und Geräteliste). */
   async status() {
