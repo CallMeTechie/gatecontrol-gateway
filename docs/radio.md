@@ -221,9 +221,12 @@ mit dem, was die REST-Schnittstelle und der WebSocket liefern, und mit dem Pi se
   je MAC erreichbar (`state.reachable` bzw. `config.reachable`), **Aussetzer** (Wechsel
   erreichbar → nicht erreichbar; die erste Meldung nach dem Start zählt nicht), zuletzt
   gesehen (`lastseen`, `state.lastupdated`, WebSocket), üblicher Meldeabstand (Median der
-  letzten 20 Abstände ≥ 30 s), Batterie, **Verlauf 7 Tage stündlich** (`history`: 168
-  Zeichen, älteste Stunde zuerst, `1` erreichbar, `0` in der Stunde mindestens einmal nicht
-  erreichbar, `-` keine Daten). Router = Lampen/Steckdosen (`lights`), Endgerät = Sensoren;
+  letzten 20 Abstände ≥ 30 s), Batterie, **Ausfälle** als Zeitspannen (von der ersten Meldung
+  „nicht erreichbar“ bis „erreichbar“): **weg** ist ein Gerät erst ab **10 Minuten am Stück**,
+  kürzere Ausfälle zählen als kurze Aussetzer (`short24h`: abgeschlossene Ausfälle unter
+  10 Min. in 24 h), **Verlauf 7 Tage stündlich** (`history`: 168 Zeichen, älteste Stunde
+  zuerst, `1` erreichbar, `0` in der Stunde weg – ein Ausfall von mindestens 10 Min. am
+  Stück berührt sie –, `-` keine Daten). Router = Lampen/Steckdosen (`lights`), Endgerät = Sensoren;
   Batterie, wenn deCONZ eine meldet. Der Koordinator („Configuration tool“) steht als
   `coordinator` in der Liste.
 * **WebSocket von deCONZ** (127.0.0.1, Port aus `/config` `websocketport`, Standard 8091 –
@@ -259,7 +262,9 @@ mit dem, was die REST-Schnittstelle und der WebSocket liefern, und mit dem Pi se
     sichtbar sind, ist am echten Gerät zu prüfen.
   * **Eigenes WLAN:** läuft das Heimnetz des Gateways über WLAN (`host.wifiUsed`), Band und
     Kanal der Verbindung (`iw dev <if> link` → `wifi.own`).
-  * **WLAN der Umgebung:** alle **6 h** und auf Knopfdruck (höchstens 1-mal pro Minute) mit
+  * **WLAN der Umgebung:** etwa alle **6 h** – je Lauf mit **±60 Min. Zufallsversatz**
+    (`wifiNext` in `/state/radio-diag.json`), damit der Scan, der das 2,4-GHz-Band am
+    Funkmodul kurz stört, nicht jeden Tag zur selben Uhrzeit läuft – und auf Knopfdruck (höchstens 1-mal pro Minute) mit
     `iw dev <if> scan` (das Gateway hat NET_ADMIN schon); sucht NetworkManager gerade selbst
     („busy“), nimmt es dessen letzte Liste (`scan dump`). Bevorzugt das eingebaute WLAN;
     Schnittstellen im Monitor-Modus (Funk-Sensor `wlanwache`) fasst es nicht an,
@@ -270,8 +275,16 @@ mit dem, was die REST-Schnittstelle und der WebSocket liefern, und mit dem Pi se
   reicht sie durch, `/state/radio-backups/`, 0600) – wenn die neueste älter als 7 Tage ist;
   zusammen mit den Sicherungen vor Firmware-Update und Kanalwechsel bleiben die **letzten 3**.
   Schlägt sie fehl, neuer Versuch nach 6 h. Braucht den Wächter mit Aufträgen (`fw1`).
-* Was einen Neustart überstehen soll (Verlauf, Neustarts, Unterspannung, letzte WLAN-Messung
-  ohne Namen), liegt in `/state/radio-diag.json` (0600, ohne Gerätenamen), alle 15 Min.
+* **Eigene Ereignisse des Gateways zählen nicht:** WLAN-Scan, Sicherung (wöchentlich und vor
+  dem Kanalwechsel), deCONZ-Neustart (auch der gewollte, z. B. Alexa-Port) und die Zeit, in der
+  das Funkmodul getrennt ist (`rf_lost` bis zur Wiederverbindung) – jeweils von Beginn bis
+  Ende **±2 Min.** Ein Ausfall, der darin beginnt, ist kein Aussetzer (`flaps24h`, `short24h`)
+  und macht im Verlauf keine `0`; die Befunde rechnen ohne ihn. Die Zeitleiste zeigt ihn
+  trotzdem (`reach`).
+* Was einen Neustart überstehen soll (Verlauf, Ausfälle, eigene Ereignisse, Neustarts,
+  Unterspannung, letzte WLAN-Messung ohne Namen, nächster WLAN-Scan), liegt in
+  `/state/radio-diag.json` (0600, ohne Gerätenamen), alle 15 Min. Ein Zustand einer älteren
+  Fassung ohne Ausfälle wird aus Aussetzern und Rückkehr zusammengesetzt.
 
 ### Note und Befunde
 
@@ -281,9 +294,10 @@ Alle **15 Minuten** und auf Knopfdruck (`refresh: true`). Note = 100 − 15 je `
 
 | Code | Schwere | Wann | params |
 |---|---|---|---|
-| `router_nightly` | bad | Router an ≥ 4 der letzten 7 Tage zur selben Stunde nicht erreichbar (Wandschalter?); Router mit demselben Muster (Beginn ≤ 1 h auseinander) = ein Befund | `from`, `to` ('HH:MM', Ortszeit), `days` |
+| `router_nightly` | bad | Router an ≥ 4 der letzten 7 Tage zur selben Stunde weg (≥ 10 Min. am Stück) und die Ausfälle dauern **im Mittel ≥ 30 Min.** (Wandschalter?); Router mit demselben Muster (Beginn ≤ 1 h auseinander) = ein Befund | `from`, `to` ('HH:MM', Ortszeit: mittlerer Beginn und mittleres Ende), `days`, `minutes` (mittlere Dauer) |
+| `router_flaky_daily` | warn | Router mit Ausfällen, die an ≥ 4 der letzten 7 Tage zur selben Stunde beginnen, aber kürzer sind (im Mittel < 30 Min., auch kurze Aussetzer unter 10 Min.): kurze Aussetzer täglich um …, eher schwache Funkverbindung; gruppiert wie `router_nightly` | `from`, `to`, `days`, `minutes` |
 | `device_gone` | bad (Router) / warn (Batterie) | Router: nicht erreichbar und > 1 h nicht gesehen; Batteriegerät: länger als 2× üblicher Meldeabstand, mindestens 25 h. Nicht für Router mit `router_nightly` | `power`, `hours` |
-| `flaps` | warn ≥ 3 / bad ≥ 6 | Aussetzer in 24 h | `count` |
+| `flaps` | warn ≥ 3 / bad ≥ 6 | Aussetzer in 24 h (ohne eigene Ereignisse des Gateways) | `count` |
 | `battery_flaps` | warn | Batterie ≤ 30 % und Aussetzer → zuerst Batterie tauschen | `battery`, `count` |
 | `battery_low` | warn | Batterie ≤ 20 % | `battery` |
 | `wifi_overlap` | warn | WLAN ≥ −70 dBm überdeckt den Zigbee-Kanal | `wifi`, `zigbee`, `best`, `signal` |
@@ -295,7 +309,9 @@ Alle **15 Minuten** und auf Knopfdruck (`refresh: true`). Note = 100 − 15 je `
 | `channel_missing` | warn | Nachkontrolle nach dem Kanalwechsel: Geräte fehlen noch | `channel`, `count` |
 
 Räume kennt nur das Smart-Home-Plugin: „Raum ohne Router“ (`no_router_room`) und „Kette läuft
-am Server“ (`server_chain`) ergänzt der Server. `backup_restored` kann das Gateway nicht
+am Server“ (`server_chain`) ergänzt der Server. Ebenso prüft der Server bei `router_nightly`, ob
+andere Router im selben Raum in denselben Stunden erreichbar waren (`history`) – dann eher eine
+schwache Funkverbindung als ein Wandschalter. `backup_restored` kann das Gateway nicht
 erkennen (deCONZ sagt nicht, wann eine Sicherung eingespielt wurde) → `host.backupRestored: null`.
 
 ### Kanal

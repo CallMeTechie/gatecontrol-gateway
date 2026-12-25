@@ -9,7 +9,10 @@
 //   * Regeln von deCONZ: letzte Auslösung und Zähler
 //   * deCONZ-Neustarts und Trennungen des Funkmoduls; neu verbinden, wenn das Funkmodul länger
 //     als 2 Min. getrennt ist (höchstens 3-mal in 24 h, danach nur noch der Befund)
-//   * Pi: USB 3, Unterspannung, eigenes WLAN, WLAN der Umgebung alle 6 h (host.js)
+//   * Pi: USB 3, Unterspannung, eigenes WLAN, WLAN der Umgebung etwa alle 6 h (host.js; je Lauf ±60 Min.
+//     Zufallsversatz, damit der Scan kein Tagesmuster erzeugt)
+//   * eigene Ereignisse (WLAN-Scan, Sicherung, deCONZ-Neustart, Funkmodul getrennt) ±2 Min.: Ausfälle, die
+//     darin beginnen, zählen nicht als Aussetzer
 //   * Note und Befunde alle 15 Min. (score.js), Kanalvorschlag (channel.js), geführter
 //     Kanalwechsel (channelJob.js), Sicherung einmal pro Woche (firmware.js, die letzten 3)
 //   * zigbee2mqtt: Netzwerkkarte auf Knopfdruck (höchstens alle 10 Min.)
@@ -38,6 +41,9 @@ const DAY = 24 * HOUR;
 const EVAL_MS = 15 * MIN;
 const SAVE_MS = 15 * MIN;
 const WIFI_MS = 6 * HOUR;
+const WIFI_JITTER_MS = HOUR;       // je Lauf ± so viel, damit der Scan nicht jeden Tag zur selben Uhrzeit läuft
+const OWN_MARGIN_MS = 2 * MIN;     // eigene Ereignisse ± so viel
+const MAX_OWN = 500;
 const WIFI_MIN_GAP_MS = MIN;
 const WATCH_MS = 5_000;
 const RF_RECONNECT_MS = 2 * MIN;
@@ -65,8 +71,8 @@ const parseSeen = (v) => {
 
 class RadioDiag {
   constructor({ zigbee, z2m, client, firmware, touchlink, stack = () => 'deconz', ble = () => false, stateDir = null, sysRoot = '/sys', now = Date.now, sleep,
-    scanWifi = host.scanWifi, wsConnect = null, lanWifi = null }) {
-    Object.assign(this, { zigbee, z2m, client, firmware, touchlink, stack, ble, stateDir, sysRoot, now, scanWifiFn: scanWifi, lanWifi });
+    scanWifi = host.scanWifi, wsConnect = null, lanWifi = null, random = Math.random }) {
+    Object.assign(this, { zigbee, z2m, client, firmware, touchlink, stack, ble, stateDir, sysRoot, now, scanWifiFn: scanWifi, lanWifi, random });
     this.events = new EventRing({ now });
     this.tracker = new DeviceTracker({ now });
     this.devs = new Map();             // mac → { mac, name, kind, power, lowbattery }
@@ -85,7 +91,10 @@ class RadioDiag {
     this.watch = { state: null, alive: null, down: false };
     this.wifi = null;                  // letzte Messung (ohne Namen/Adressen)
     this.wifiTried = 0;
+    this.wifiNext = 0;                 // nächster WLAN-Scan (ms), mit Zufallsversatz
     this.wifiRunning = null;
+    this.own = [];                     // [Beginn, Ende] (ms): eigene Ereignisse des Gateways, 7 Tage
+    this.rfLostAt = null;
     this.last = null;                  // letzte Auswertung
     this.lastEval = 0;
     this.lastSave = 0;
@@ -99,7 +108,7 @@ class RadioDiag {
     this.netmapAt = 0;
     this.channel = new ChannelJob({
       zigbee, client, stateDir, now, ...(sleep ? { sleep } : {}),
-      backup: () => this.firmware.snapshot(),
+      backup: () => this._ownWhile(() => this.firmware.snapshot()),
       locked: () => this._channelLock(),
       lastSeen: (mac) => this.tracker.lastSeen(mac),
     });
@@ -139,7 +148,7 @@ class RadioDiag {
       this._sampleUndervoltage();
       this.channel.tick();
       this._weeklyBackup();
-      if (this.now() - this.wifiTried >= WIFI_MS && this._zigbeeOn()) this.scanWifi().catch(() => {});
+      if (this.now() >= this._wifiDue() && this._zigbeeOn()) this.scanWifi().catch(() => {});
       if (this.now() - this.lastEval >= EVAL_MS && this._zigbeeOn()) this.evaluate();
       if (this.now() - this.lastSave >= SAVE_MS) this._save();
     } catch (e) { logger.warn({ err: e.message }, 'radio: zigbee diagnosis tick failed'); }
@@ -273,7 +282,7 @@ class RadioDiag {
     if (this.wsEverUp && this.wsDownAt !== null) {
       // WebSocket war weg und ist wieder da: deCONZ ist neu gestartet (am selben Rechner reißt sonst nichts ab)
       if (this.now() - (this.zigbee.controlAt || 0) > CONTROL_QUIET_MS) this._restart('exit');
-      else this.upSince = new Date(this.now()).toISOString();
+      else { this.upSince = new Date(this.now()).toISOString(); this._ownEvent(this.wsDownAt, this.now()); }
     }
     if (!this.wsEverUp && !this.upSince) this.upSince = new Date(this.now()).toISOString();
     this.wsEverUp = true;
@@ -283,6 +292,7 @@ class RadioDiag {
   /** Neustart von deCONZ merken (doppelte Meldungen derselben Sache innerhalb von 2 Min. zählen einmal). */
   _restart(reason) {
     const now = this.now();
+    this._ownEvent(now);
     const last = this.restarts[this.restarts.length - 1];
     if (last && now - Date.parse(last.at) < RESTART_DEDUP_MS && reason === 'exit') return;
     this.restarts.push({ at: new Date(now).toISOString(), reason });
@@ -343,6 +353,7 @@ class RadioDiag {
     if (info.rfconnected === false) {
       if (this.rfDownSince === null) {
         this.rfDownSince = now;
+        if (this.rfLostAt === null) this.rfLostAt = now;
         this.rfSince = new Date(now).toISOString();
         this._restart('rf_lost');
       }
@@ -361,11 +372,35 @@ class RadioDiag {
       }
       return;
     }
+    if (this.rfLostAt !== null) { this._ownEvent(this.rfLostAt, now); this.rfLostAt = null; }
     if (this.rfDownSince !== null || this.rfSince === null) {
       this.rfDownSince = null;
       this.rfSince = new Date(now).toISOString();
       this.reconnectLimitLogged = false;
     }
+  }
+
+  // ─── eigene Ereignisse des Gateways ───────────────────────────────────
+  /** Eigenes Ereignis von `start` bis `end` (ms) merken: Ausfälle, die darin ±2 Min. beginnen, zählen nicht. */
+  _ownEvent(start, end = start) {
+    if (!Number.isFinite(start)) return;
+    const now = this.now();
+    this.own.push([start, Number.isFinite(end) && end >= start ? end : start]);
+    this.own = this.own.filter((o) => now - o[1] < 7 * DAY).slice(-MAX_OWN);
+  }
+
+  /** Beginnt um `ms` gerade ein eigenes Ereignis des Gateways (WLAN-Scan, Sicherung, deCONZ-Neustart, Funkmodul getrennt)? */
+  _isOwn(ms) {
+    if (this.rfLostAt !== null && ms >= this.rfLostAt - OWN_MARGIN_MS) return true;
+    if (this.wifiRunning && this.wifiStarted && ms >= this.wifiStarted - OWN_MARGIN_MS) return true;
+    if (this.backupRunning && this.backupStarted && ms >= this.backupStarted - OWN_MARGIN_MS) return true;
+    return this.own.some((o) => ms >= o[0] - OWN_MARGIN_MS && ms <= o[1] + OWN_MARGIN_MS);
+  }
+
+  /** Eine Arbeit (Promise) als eigenes Ereignis merken, von ihrem Beginn bis zu ihrem Ende. */
+  async _ownWhile(fn) {
+    const start = this.now();
+    try { return await fn(); } finally { this._ownEvent(start, this.now()); }
   }
 
   // ─── Pi ───────────────────────────────────────────────────────────────
@@ -400,15 +435,31 @@ class RadioDiag {
     };
   }
 
-  /** WLAN der Umgebung messen (alle 6 h, auf Knopfdruck höchstens 1-mal pro Minute). → wifi oder { error } */
+  /** Wann der nächste WLAN-Scan fällig ist (ms): etwa 6 h nach dem letzten, je Lauf ±60 Min. Zufallsversatz. */
+  _wifiDue() {
+    if (!this.wifiTried) return 0;
+    if (!this.wifiNext) this._planWifi();
+    return this.wifiNext;
+  }
+
+  _planWifi() {
+    const r = Number(this.random());
+    const jitter = Number.isFinite(r) ? Math.round((Math.min(Math.max(r, 0), 1) * 2 - 1) * WIFI_JITTER_MS) : 0;
+    this.wifiNext = this.wifiTried + WIFI_MS + jitter;
+  }
+
+  /** WLAN der Umgebung messen (etwa alle 6 h, auf Knopfdruck höchstens 1-mal pro Minute). → wifi oder { error } */
   async scanWifi(force = false) {
     if (this.wifiRunning) return this.wifiRunning;
-    if (!force && this.wifi && this.now() - this.wifiTried < WIFI_MS) return this._wifiOut();
+    if (!force && this.wifi && this.now() < this._wifiDue()) return this._wifiOut();
     if (force && this.now() - this.wifiTried < WIFI_MIN_GAP_MS) return this.wifi ? this._wifiOut() : { error: 'no_wifi', reason: 'too_soon' };
     this.wifiTried = this.now();
+    this._planWifi();
+    this.wifiStarted = this.now();
     this.wifiRunning = (async () => {
       let r;
-      try { r = await this.scanWifiFn({ sysRoot: this.sysRoot, now: this.now }); } catch { r = { error: 'no_wifi', reason: 'scan_failed' }; }
+      // der Scan stört das 2,4-GHz-Band am Funkmodul: Ausfälle in dieser Zeit (±2 Min.) zählen nicht
+      try { r = await this._ownWhile(() => this.scanWifiFn({ sysRoot: this.sysRoot, now: this.now })); } catch { r = { error: 'no_wifi', reason: 'scan_failed' }; }
       if (r && !r.error) {
         const nets = (r.raw || r.networks || []).map((n) => ({ ch: n.ch, width: n.width, signal: n.signal, ...(n.sec ? { sec: n.sec } : {}) }));
         this.wifi = { at: r.at, iface: r.iface, source: r.source || null, own: r.own || null, perChannel: r.perChannel || [], networks: nets };
@@ -435,7 +486,8 @@ class RadioDiag {
     if (this.now() - this.lastBackupTry < BACKUP_RETRY_MS) return;
     this.lastBackupTry = this.now();
     this.backupRunning = true;
-    this.firmware.snapshot().then(() => logger.info('radio: weekly zigbee backup done'),
+    this.backupStarted = this.now();
+    this._ownWhile(() => this.firmware.snapshot()).then(() => logger.info('radio: weekly zigbee backup done'),
       (e) => logger.warn({ code: e.code }, 'radio: weekly zigbee backup failed')).finally(() => { this.backupRunning = false; });
   }
 
@@ -500,14 +552,17 @@ class RadioDiag {
   _deviceRows() {
     const rows = [];
     const deconz = this._deconz();
+    // Ausfälle, die mit einem eigenen Ereignis des Gateways beginnen, zählen nicht
+    const ignore = (ms) => this._isOwn(ms);
     for (const d of this.devs.values()) {
       const t = this.tracker;
       rows.push({
         mac: d.mac, name: d.name, kind: d.kind, power: d.power,
         lastSeen: t.lastSeen(d.mac), reachable: d.kind === 'coordinator' ? true : t.reachable(d.mac),
-        flaps24h: t.flaps(d.mac), battery: d.battery !== null && d.battery !== undefined ? d.battery : t.batteryOf(d.mac),
+        flaps24h: t.flaps(d.mac, DAY, ignore), short24h: t.shortDrops(d.mac, DAY, ignore),
+        battery: d.battery !== null && d.battery !== undefined ? d.battery : t.batteryOf(d.mac),
         lqi: deconz ? null : (d.lqi ?? null), parent: deconz ? null : this._parentOf(d.mac),
-        interval: t.interval(d.mac), history: t.history(d.mac), downs: t.downs(d.mac), ups: t.ups(d.mac),
+        interval: t.interval(d.mac), history: t.history(d.mac, ignore), outages: t.outages(d.mac, ignore),
       });
     }
     return rows;
@@ -536,7 +591,7 @@ class RadioDiag {
       running,
       score: r.score,
       findings: r.findings,
-      devices: rows.map(({ downs, ups, lastSeen, ...d }) => { // eslint-disable-line no-unused-vars
+      devices: rows.map(({ outages, lastSeen, ...d }) => { // eslint-disable-line no-unused-vars
         const s = r.devices.get(d.mac) || { state: d.reachable === false ? 'warn' : 'ok', reasons: d.reachable === false ? ['unreachable'] : [] };
         return { ...d, lastSeen: lastSeen ? new Date(lastSeen).toISOString() : null, state: s.state, reasons: s.reasons };
       }),
@@ -573,7 +628,8 @@ class RadioDiag {
     this.lastSave = this.now();
     const j = {
       v: 1, tracker: this.tracker.toJSON(), restarts: this.restarts, reconnects: this.reconnects, uv: this.uv,
-      upSince: this.upSince, wifi: this.wifi, wifiTried: this.wifiTried, lastBackupTry: this.lastBackupTry, netmapAt: this.netmapAt,
+      upSince: this.upSince, wifi: this.wifi, wifiTried: this.wifiTried, wifiNext: this.wifiNext, lastBackupTry: this.lastBackupTry, netmapAt: this.netmapAt,
+      own: this.own, rfLostAt: this.rfLostAt,
     };
     try {
       const file = path.join(this.stateDir, STATE_FILE);
@@ -609,6 +665,9 @@ class RadioDiag {
       };
     }
     if (Number.isFinite(j.wifiTried)) this.wifiTried = j.wifiTried;
+    if (Number.isFinite(j.wifiNext)) this.wifiNext = j.wifiNext;
+    this.own = Array.isArray(j.own) ? j.own.filter((o) => Array.isArray(o) && o.length === 2 && Number.isFinite(o[0]) && Number.isFinite(o[1]) && o[1] >= o[0]).slice(-MAX_OWN).map((o) => [o[0], o[1]]) : [];
+    if (Number.isFinite(j.rfLostAt)) this.rfLostAt = j.rfLostAt;
     if (Number.isFinite(j.lastBackupTry)) this.lastBackupTry = j.lastBackupTry;
     if (Number.isFinite(j.netmapAt)) this.netmapAt = j.netmapAt;
   }
@@ -635,4 +694,4 @@ function parseNetmap(v) {
   return { nodes, links };
 }
 
-module.exports = { RadioDiag, parseNetmap, parseSeen, STATE_FILE, RF_RECONNECT_MS, RECONNECT_MAX, NETMAP_EVERY_MS, WIFI_MS, EVAL_MS };
+module.exports = { RadioDiag, parseNetmap, parseSeen, STATE_FILE, RF_RECONNECT_MS, RECONNECT_MAX, NETMAP_EVERY_MS, WIFI_MS, WIFI_JITTER_MS, OWN_MARGIN_MS, EVAL_MS };

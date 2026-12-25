@@ -3,8 +3,9 @@
 // Note 0–100 und Befunde der Zigbee-Diagnose (docs/radio.md „Zigbee-Diagnose“ › „Befunde“).
 // Reine Funktion: bekommt den gesammelten Stand, gibt Befunde (mit Code, Schwere, Geräten und
 // Zahlen für den Text) und je Gerät Zustand + Gründe zurück. Texte und Empfehlungen macht der
-// Server aus dem Code. Räume kennt nur das Smart-Home-Plugin: „Raum ohne Router“ und
-// „Kette läuft am Server“ ergänzt der Server.
+// Server aus dem Code. Räume kennt nur das Smart-Home-Plugin: „Raum ohne Router“,
+// „Kette läuft am Server“ und den Vergleich mit anderen Routern im selben Raum (Wandschalter
+// oder schwache Funkverbindung?) macht der Server.
 //
 // Note = 100 − 15 je Befund „bad“ − 4 je „warn“ − 1 je „info“ (mindestens 0);
 // ab 80 gut, ab 50 mäßig, darunter schlecht.
@@ -19,6 +20,8 @@ const FLAPS_BAD = 6;
 const BATTERY_LOW = 20;
 const BATTERY_WITH_FLAPS = 30;
 const NIGHTLY_DAYS = 4;            // an so vielen der letzten 7 Tage zur selben Stunde weg
+const NIGHTLY_MIN = 30;            // „Wandschalter?“ erst, wenn die Ausfälle im Mittel so viele Minuten dauern
+const LONG_MS = 10 * 60_000;       // ab so lange am Stück gilt ein Gerät als weg (tracker.js)
 const RESTARTS_INFO = 2;
 const RESTARTS_WARN = 3;
 const RESTARTS_BAD = 5;
@@ -39,11 +42,35 @@ function circularMinute(list) {
   return Math.round((a / (2 * Math.PI)) * 1440) % 1440;
 }
 
+/** Längste zusammenhängende Strecke von Stunden (über Mitternacht hinweg), die an ≥ 4 Tagen betroffen sind. */
+function longestRun(perHod) {
+  const hit = perHod.map((x) => x.size >= NIGHTLY_DAYS);
+  const nHit = hit.filter(Boolean).length;
+  if (!nHit || nHit > 20) return null;
+  let start = -1; let len = 0;
+  for (let s = 0; s < 24; s++) {
+    if (!hit[s] || hit[(s + 23) % 24]) continue;
+    let l = 0;
+    while (l < 24 && hit[(s + l) % 24]) l++;
+    if (l > len) { len = l; start = s; }
+  }
+  if (start < 0) return null;
+  let days = 0;
+  for (let k = 0; k < len; k++) days = Math.max(days, perHod[(start + k) % 24].size);
+  return { start, len, days: Math.min(days, 7) };
+}
+
+const dayKey = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
+
 /**
- * Ist ein Router jeden Tag zur selben Zeit weg? history: 168 Zeichen (älteste Stunde zuerst),
- * endHour = Stundenindex der letzten Stelle. → { from, to, days } oder null.
+ * Ist ein Router jeden Tag zur selben Zeit nicht erreichbar? history: 168 Zeichen (älteste Stunde zuerst, '0' = mindestens
+ * 10 Min. am Stück weg), endHour = Stundenindex der letzten Stelle, outages: die gezählten Ausfälle [{ start, end, ms, open }]
+ * (ohne eigene Ereignisse des Gateways, auch kurze).
+ * → { kind: 'nightly' | 'flaky', from, to, days, minutes } oder null:
+ *   nightly – an ≥ 4 Tagen zur selben Stunde weg, im Mittel ≥ 30 Min. (Wandschalter?),
+ *   flaky   – zur selben Stunde wiederkehrende, aber kürzere Aussetzer (schwache Funkverbindung?).
  */
-function nightly({ history, endHour, downs = [], ups = [] }) {
+function daily({ history, endHour, outages = [] }) {
   if (typeof history !== 'string' || history.length !== 168) return null;
   const perHod = Array.from({ length: 24 }, () => new Set());
   const daysWithData = new Set();
@@ -52,38 +79,46 @@ function nightly({ history, endHour, downs = [], ups = [] }) {
     const c = history[i];
     if (c === '-') continue;
     const start = (endHour - 167 + i) * HOUR;
-    const d = new Date(start);
-    const day = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    const day = dayKey(start);
     daysWithData.add(day);
-    if (c === '0') perHod[d.getHours()].add(day);
+    if (c === '0') perHod[new Date(start).getHours()].add(day);
     else upHours++;
   }
   if (daysWithData.size < NIGHTLY_DAYS || upHours < 24) return null;
-  const hit = perHod.map((s) => s.size >= NIGHTLY_DAYS);
-  const nHit = hit.filter(Boolean).length;
-  if (!nHit || nHit > 20) return null;
-  // längste zusammenhängende Strecke (über Mitternacht hinweg)
-  let bestStart = -1; let bestLen = 0;
-  for (let s = 0; s < 24; s++) {
-    if (!hit[s] || hit[(s + 23) % 24]) continue;
-    let len = 0;
-    while (len < 24 && hit[(s + len) % 24]) len++;
-    if (len > bestLen) { bestLen = len; bestStart = s; }
+  const list = (Array.isArray(outages) ? outages : []).filter((o) => o && Number.isFinite(o.start) && Number.isFinite(o.end) && o.end >= o.start);
+  const inRun = (run) => (ms) => ((new Date(ms).getHours() - run.start + 24) % 24) < run.len;
+  const pattern = (kind, run, sel) => {
+    const closed = sel.filter((o) => !o.open);
+    const from = circularMinute(sel.map((o) => minuteOfDay(o.start)));
+    const to = circularMinute(closed.map((o) => minuteOfDay(o.end)));
+    const minutes = closed.length ? closed.reduce((a, o) => a + o.ms, 0) / closed.length / 60_000 : null;
+    return {
+      kind,
+      from: hhmm(from === null ? run.start * 60 : from),
+      to: hhmm(to === null ? ((run.start + run.len) % 24) * 60 : to),
+      days: run.days,
+      minutes: minutes === null ? null : Math.max(1, Math.round(minutes)),
+    };
+  };
+  // 1. weg (≥ 10 Min. am Stück) zur selben Stunde – und im Mittel lange genug für einen Wandschalter
+  const long = longestRun(perHod);
+  if (long) {
+    const sel = list.filter((o) => o.ms >= LONG_MS && inRun(long)(o.start));
+    const p = pattern('nightly', long, sel);
+    if (sel.length && (p.minutes === null || p.minutes >= NIGHTLY_MIN)) return p;
   }
-  if (bestStart < 0) return null;
-  const inRun = (ms) => { const h = new Date(ms).getHours(); return ((h - bestStart + 24) % 24) < bestLen; };
-  const nearEnd = (ms) => { const h = new Date(ms).getHours(); return ((h - bestStart + 24) % 24) <= bestLen; };
-  const from = circularMinute(downs.filter(inRun).map(minuteOfDay));
-  const to = circularMinute(ups.filter(nearEnd).map(minuteOfDay));
-  let days = 0;
-  for (let k = 0; k < bestLen; k++) days = Math.max(days, perHod[(bestStart + k) % 24].size);
-  return { from: hhmm(from === null ? bestStart * 60 : from), to: hhmm(to === null ? ((bestStart + bestLen) % 24) * 60 : to), days: Math.min(days, 7) };
+  // 2. kürzere Ausfälle (auch unter 10 Min.), die an ≥ 4 Tagen zur selben Stunde beginnen
+  const perHodAll = Array.from({ length: 24 }, () => new Set());
+  for (const o of list) perHodAll[new Date(o.start).getHours()].add(dayKey(o.start));
+  const run = longestRun(perHodAll);
+  if (!run) return null;
+  return pattern('flaky', run, list.filter((o) => inRun(run)(o.start)));
 }
 
 /**
  * Befunde und Note.
  * input: { now, devices: [{ mac, name, kind, power, lastSeen (ms|null), reachable, flaps24h, battery, interval (s|null),
- *          history, downs, ups }], usb3: [{ name, port }]|null, undervoltage: { now, count }|null,
+ *          history, outages: [{ start, end, ms, open }] }], usb3: [{ name, port }]|null, undervoltage: { now, count }|null,
  *          channel: { current, best }, networks: [{ ch, width, signal }]|null, restarts7d, rf: { connected, downMinutes },
  *          job: { state, to, missing: [mac] }|null }
  * → { score, word, worst, findings: [...], devices: Map mac → { state, reasons } }
@@ -102,20 +137,25 @@ function evaluate(input) {
   const add = (f) => { findings.push(f); for (const m of f.devices || []) mark(m, f.severity, f.code); };
 
   const devices = (input.devices || []).filter((d) => d && d.kind !== 'coordinator');
-  // 1. Router täglich zur selben Zeit weg (Wandschalter?)
-  // Router mit demselben Muster (Beginn höchstens 1 h auseinander) sind ein Befund – meist hängen sie am selben Wandschalter
+  // 1. Router täglich zur selben Zeit weg: lange (im Mittel ≥ 30 Min.) → Wandschalter? (bad); kürzer → kurze Aussetzer
+  // täglich um … (schwache Funkverbindung?, warn). Router mit demselben Muster (Beginn höchstens 1 h auseinander) sind
+  // ein Befund – meist hängen sie am selben Wandschalter bzw. am selben schwachen Weg.
   const nightlyMacs = new Set();
-  const groups = [];
+  const groups = { nightly: [], flaky: [] };
   const toMin = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
   for (const d of devices) {
     if (d.kind !== 'router') continue;
-    const n = nightly({ history: d.history, endHour, downs: d.downs || [], ups: d.ups || [] });
+    const n = daily({ history: d.history, endHour, outages: d.outages || [] });
     if (!n) continue;
-    nightlyMacs.add(d.mac);
-    const g = groups.find((x) => { const diff = Math.abs(toMin(x.params.from) - toMin(n.from)); return Math.min(diff, 1440 - diff) <= 60; });
-    if (g) { g.devices.push(d.mac); g.params.days = Math.max(g.params.days, n.days); } else groups.push({ devices: [d.mac], params: n });
+    if (n.kind === 'nightly') nightlyMacs.add(d.mac);
+    const { kind, ...params } = n;
+    if (params.minutes === null) delete params.minutes;
+    const list = groups[kind];
+    const g = list.find((x) => { const diff = Math.abs(toMin(x.params.from) - toMin(params.from)); return Math.min(diff, 1440 - diff) <= 60; });
+    if (g) { g.devices.push(d.mac); g.params.days = Math.max(g.params.days, params.days); } else list.push({ devices: [d.mac], params });
   }
-  for (const g of groups) add({ id: `router_nightly:${g.devices[0]}`, code: 'router_nightly', severity: 'bad', devices: g.devices, params: g.params });
+  for (const g of groups.nightly) add({ id: `router_nightly:${g.devices[0]}`, code: 'router_nightly', severity: 'bad', devices: g.devices, params: g.params });
+  for (const g of groups.flaky) add({ id: `router_flaky_daily:${g.devices[0]}`, code: 'router_flaky_daily', severity: 'warn', devices: g.devices, params: g.params });
   // 2. Gerät nicht mehr gesehen
   const gone = new Set();
   for (const d of devices) {
@@ -174,4 +214,4 @@ function evaluate(input) {
   return { score, word: score >= 80 ? 'good' : (score >= 50 ? 'fair' : 'poor'), worst, findings, devices: perDev };
 }
 
-module.exports = { evaluate, nightly, circularMinute, WEIGHT, FLAPS_WARN, FLAPS_BAD, ROUTER_GONE_MS, BATTERY_GONE_MIN_MS };
+module.exports = { evaluate, daily, circularMinute, WEIGHT, FLAPS_WARN, FLAPS_BAD, ROUTER_GONE_MS, BATTERY_GONE_MIN_MS, NIGHTLY_MIN };
