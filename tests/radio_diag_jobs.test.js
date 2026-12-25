@@ -15,7 +15,7 @@ const path = require('node:path');
 const http = require('node:http');
 
 const { ChannelJob, nextNight, JOB_FILE } = require('../src/radio/diag/channelJob');
-const { RadioDiag, parseNetmap, RF_RECONNECT_MS } = require('../src/radio/diag/diag');
+const { RadioDiag, parseNetmap, RF_RECONNECT_MS, WIFI_MS, WIFI_JITTER_MS } = require('../src/radio/diag/diag');
 const { Zigbee } = require('../src/radio/zigbee');
 const { createDeconzClient } = require('../src/radio/deconz');
 const { createApiServer } = require('../src/api/server');
@@ -207,7 +207,7 @@ describe('radio diag: guided channel change', () => {
 
 // ─── RadioDiag ───────────────────────────────────────────────────────────
 
-function diagWith({ c, zigbee = {}, firmware = {}, client = {}, stateDir = null, sysRoot = null, scanWifi, stack = 'deconz', z2m = null }) {
+function diagWith({ c, zigbee = {}, firmware = {}, client = {}, stateDir = null, sysRoot = null, scanWifi, stack = 'deconz', z2m = null, random = () => 0.5 }) {
   const z = {
     reachable: true, key: 'KEY1ABCDEFGH', info: { channel: 15, rfconnected: true, wsPort: 8091, firmware: '0x26780700' }, devices: new Map(), raw: null,
     restarts: 0, controlAt: 0,
@@ -219,7 +219,7 @@ function diagWith({ c, zigbee = {}, firmware = {}, client = {}, stateDir = null,
   const d = new RadioDiag({
     zigbee: z, z2m, client: { rules: async () => ({}), ...client }, firmware: fw, touchlink: { state: 'idle' }, stack: () => stack, stateDir,
     sysRoot: sysRoot || tmp('gc-sys-'), now: c.now, sleep: c.sleep, scanWifi: scanWifi || (async () => ({ error: 'no_wifi', reason: 'no_interface' })),
-    wsConnect: () => { throw new Error('no socket in tests'); },
+    wsConnect: () => { throw new Error('no socket in tests'); }, random,
   });
   return { d, z, fw };
 }
@@ -391,6 +391,95 @@ describe('radio diag: deCONZ reconnect, restarts, events', () => {
     c.t += 6 * HOUR;
     await d.afterPoll();
     assert.equal(scans, 3);
+  });
+
+  it('WLAN: each run ±60 min random offset (no daily pattern), the next time survives a gateway restart', async () => {
+    const c = clock();
+    const dir = tmp('gc-diag-');
+    const times = [];
+    const scanWifi = async () => { times.push(c.t); return { error: 'no_wifi', reason: 'scan_failed' }; };
+    const rnd = [0, 1, 0.25, 0.75];
+    let i = 0;
+    const { d } = diagWith({ c, scanWifi, stateDir: dir, random: () => rnd[i++ % rnd.length] });
+    for (let k = 0; k < 30 * 60; k++) { await d.afterPoll(); await d.wifiRunning; c.t += MIN; }
+    const gaps = times.slice(1).map((t, k) => (t - times[k]) / MIN);
+    // 6 h − 60 Min., 6 h + 60 Min., 6 h − 30 Min., 6 h + 30 Min. (auf die Abfrage jede Minute gerundet)
+    assert.deepEqual(gaps.slice(0, 4), [300, 420, 330, 390]);
+    assert.ok(new Set(times.map((t) => new Date(t).getUTCHours())).size > 2, 'not always at the same hours');
+    for (const g of gaps) assert.ok(g >= (WIFI_MS - WIFI_JITTER_MS) / MIN && g <= (WIFI_MS + WIFI_JITTER_MS) / MIN, String(g));
+    const due = d.wifiNext;
+    d.stop();
+    const { d: d2 } = diagWith({ c, stateDir: dir, random: () => 0 });
+    assert.equal(d2.wifiNext, due);
+  });
+
+  it('own events: drop-outs that start during a Wi-Fi scan, a backup or a deCONZ restart (±2 min) are no drop-outs', async () => {
+    const c = clock();
+    const raw = { lights: { 2: { type: 'Extended color light', uniqueid: `${mac(1)}-0b`, name: 'Lampe', state: { reachable: true } } }, sensors: {} };
+    let release;
+    const scanWifi = () => new Promise((r) => { release = () => r({ error: 'no_wifi', reason: 'scan_failed' }); });
+    const { d } = diagWith({ c, scanWifi, zigbee: { raw } });
+    await d.afterPoll();                         // Scan beginnt
+    c.t += MIN;
+    raw.lights[2].state.reachable = false;        // Lampe fällt während des Scans aus
+    await d.afterPoll();
+    c.t += 15 * MIN;
+    release();
+    await d.wifiRunning;
+    raw.lights[2].state.reachable = true;
+    await d.afterPoll();
+    let row = d.evaluate().devices.find((x) => x.mac === mac(1));
+    assert.equal(row.flaps24h, 0, 'the scan does not count');
+    assert.equal(row.history.slice(-1), '1');
+    assert.equal(d.tracker.flaps(mac(1)), 1, 'the tracker still knows it');
+    // 3 Min. nach dem Ende des Scans: zählt wieder
+    c.t += 3 * MIN;
+    raw.lights[2].state.reachable = false;
+    await d.afterPoll();
+    c.t += MIN;
+    raw.lights[2].state.reachable = true;
+    await d.afterPoll();
+    row = d.evaluate().devices.find((x) => x.mac === mac(1));
+    assert.deepEqual([row.flaps24h, row.short24h], [1, 1]);
+    // deCONZ-Neustart (Wächter): ein Ausfall 1 Min. danach zählt nicht
+    c.t += HOUR;
+    d._restart('exit');
+    c.t += MIN;
+    raw.lights[2].state.reachable = false;
+    await d.afterPoll();
+    c.t += MIN;
+    raw.lights[2].state.reachable = true;
+    await d.afterPoll();
+    assert.equal(d.evaluate().devices.find((x) => x.mac === mac(1)).flaps24h, 1);
+    assert.equal(d.evaluate().devices[0].outages, undefined, 'outages stay on the gateway');
+    // Funkmodul getrennt: Ausfälle bis zur Wiederverbindung zählen nicht
+    c.t += HOUR;
+    d.zigbee.info.rfconnected = false;
+    await d.afterPoll();
+    c.t += 30 * 1000;
+    raw.lights[2].state.reachable = false;
+    await d.afterPoll();
+    c.t += 20 * MIN;
+    d.zigbee.info.rfconnected = true;
+    raw.lights[2].state.reachable = true;
+    await d.afterPoll();
+    assert.equal(d.evaluate().devices.find((x) => x.mac === mac(1)).flaps24h, 1);
+    d.stop();
+  });
+
+  it('own events: the weekly backup', async () => {
+    const c = clock();
+    let done;
+    const { d } = diagWith({ c, firmware: { backups: () => [], snapshot: () => new Promise((r) => { done = r; }) } });
+    await d.afterPoll();
+    assert.equal(d._isOwn(c.t + MIN), true, 'while it runs');
+    c.t += 5 * MIN;
+    done('id');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(d.backupRunning, false);
+    assert.equal(d._isOwn(c.t + MIN), true, '±2 min after the end');
+    assert.equal(d._isOwn(c.t + 3 * MIN), false);
+    assert.equal(d._isOwn(c.t - 8 * MIN), false, 'not before');
   });
 });
 
