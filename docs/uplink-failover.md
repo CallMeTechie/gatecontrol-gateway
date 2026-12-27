@@ -51,7 +51,7 @@ Broadcast-Adresse) → aus, `telemetry.uplink.problem = 'bad_address'`.
 | Regel `from <address> lookup 7302` (Priorität 7302) – Testläufe | eingeschaltet |
 | Regeln `to <Server-Adresse>` und `to <WireGuard-Endpunkt>` `lookup 7302` (7301) | nur im Notbetrieb |
 | Regel `from <LAN-Adresse> to <Server> lookup main` (7300) – Festnetz-Prüfung | nur im Notbetrieb |
-| `wg set gatecontrol0 listen-port <gleicher Port>` – wireguard-go vergisst die gemerkte Absenderadresse (der Kernel-Treiber übergeht den gleichen Port, offen). Ohne IPv6 im Kernel meldet wireguard-go Port 0: dann `listen-port 0`, der Port wechselt dabei | bei jedem Wechsel |
+| WireGuard neu binden (`wg set gatecontrol0 listen-port 0 …`, siehe unten) | bei jedem Wechsel genau einmal, dazu bei neuer Config oder Neustart im Notbetrieb |
 | Zähler-Ketten `GC_UPLINK_IN`/`GC_UPLINK_OUT` (iptables, filter) | eingeschaltet, wenn iptables geht |
 
 Tabelle und Prioritäten: `GC_UPLINK_TABLE` (Standard 7302),
@@ -59,6 +59,17 @@ Tabelle und Prioritäten: `GC_UPLINK_TABLE` (Standard 7302),
 die Default-Route bleiben unberührt. Die zweite Adresse zählt **nicht** als LAN
 (`discovery/lanInterfaces.excludeAddresses`): kein Scan, nicht in `lan_ip` /
 `lan_subnets`.
+
+**Neu binden:** WireGuard merkt sich die Absenderadresse des letzten Pakets, der
+Kernel-Treiber wie wireguard-go, und bliebe sonst auf dem alten Weg. Ein
+`wg set` je Wechsel erledigt drei Dinge: neuer freier Port (den gleichen
+übergeht der Kernel-Treiber, und Pakete an die alte Adresse gälten dort noch),
+Endpunkt wie bisher (vergisst die Absenderadresse), Keepalive aus und wieder an
+(schickt sofort ein Paket, damit der Server den neuen Weg kennt). Schlüssel und
+Sitzung bleiben, der Tunnel wird nicht neu gestartet. Der **lokale UDP-Port
+wechselt dabei**; die Konfiguration des Gateways setzt keinen festen, und keine
+Regel des Gateways hängt an ihm. Ein von Hand mit `wg set` gesetzter Port geht
+beim ersten Wechsel verloren (wie bei jedem Neustart).
 
 Im Notbetrieb liefert `dns.lookup` für den Namen des Servers die vorher
 gemerkten Adressen (der Namensdienst des Heimrouters fällt oft mit aus).

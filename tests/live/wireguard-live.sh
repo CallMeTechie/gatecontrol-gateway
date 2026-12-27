@@ -162,17 +162,21 @@ is "getStatus(): Handshake frisch, PSK gesetzt, Keepalive 25" gw node -e '
 eq "MTU" "$(mtu)" 1420
 is "großer Ping (1392 + 28 = 1420 Bytes)" gw ping -c 2 -W 2 -s 1392 10.99.0.1
 
-echo "== Neu binden (gleicher Port)"
-port=$(gw wg show "$IF" listen-port)
-if [ "$port" = 0 ] && ! gw test -e /proc/net/if_inet6; then
-  # Kernel ganz ohne IPv6: wireguard-go meldet Port 0, obwohl es lauscht (conn/bind_std.go, auch in 0.0.20250522)
-  echo "  Hinweis: Kernel ohne IPv6, wireguard-go meldet Port 0"
-  is "wg set listen-port 0" gw wg set "$IF" listen-port 0
-else
-  if [ "${port:-0}" -gt 0 ]; then ok "Port $port"; else bad "kein Port gemeldet"; fi
-  is "wg set listen-port $port" gw wg set "$IF" listen-port "$port"
-  eq "Port unverändert" "$(gw wg show "$IF" listen-port)" "$port"
-fi
+echo "== Neu binden (Code des Gateways)"
+# alles, was gleich bleiben muss: Schlüssel, PSK, Endpunkt, erlaubte Adressen, Keepalive
+keep() { gw wg showconf "$IF" | grep -v '^ListenPort'; }
+port=$(gw wg show "$IF" listen-port); before=$(keep)
+is "_rebindWg" gw node -e '
+  const { execFile } = require("node:child_process"); const { UplinkManager } = require("/app/src/uplink/uplink");
+  let sets = 0;
+  const exec = (b, a) => new Promise((r) => execFile(b, a, (e, so, se) => { if (a[0] === "set") { sets += 1; if (e) { console.error(se); process.exit(1); } } r({ ok: !e, stdout: so, stderr: se }); }));
+  const m = new UplinkManager({ config: {}, io: { exec } });
+  m._rebindWg().then(() => process.exit(sets === 1 ? 0 : 1));'
+after=$(gw wg show "$IF" listen-port)
+# Kernel ganz ohne IPv6: wireguard-go meldet immer Port 0, obwohl es lauscht (conn/bind_std.go)
+if [ "$after" = 0 ] && ! gw test -e /proc/net/if_inet6; then echo "  Hinweis: Kernel ohne IPv6, wireguard-go meldet Port 0"
+elif [ "$after" != "$port" ]; then ok "neuer Port ($port → $after)"; else bad "Port unverändert ($port)"; fi
+if [ "$(keep)" = "$before" ]; then ok "sonst unverändert"; else bad "Einstellungen des Tunnels geändert"; fi
 is "Ping nach dem Neubinden" gw ping -c 3 -W 2 10.99.0.1
 
 echo "== Schlüsselwechsel"

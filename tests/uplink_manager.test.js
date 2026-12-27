@@ -22,7 +22,7 @@ const SERVER_IP = '203.0.113.10';
 const ENDPOINT_IP = '203.0.113.11';
 const MB = 1024 * 1024;
 
-function fakeIo({ ruleFails = null, wgPort = '51820\n', wgSetFails = null } = {}) {
+function fakeIo({ ruleFails = null, wgKeepalive = '25', wgDumpFails = null, wgSetFails = null } = {}) {
   const calls = [];
   const st = { addrs: new Set(), rules: [], counters: { in: 0, out: 0 }, chains: new Set(), jumps: 0 };
   const ok = (stdout = '') => ({ ok: true, stdout, stderr: '', code: 0 });
@@ -32,7 +32,7 @@ function fakeIo({ ruleFails = null, wgPort = '51820\n', wgSetFails = null } = {}
     calls.push(line);
     if (bin === 'wg') {
       if (args[0] === 'set') return wgSetFails ? bad(wgSetFails) : ok();
-      if (args[2] === 'listen-port') return wgPort === null ? bad('Unable to access interface: No such device') : ok(wgPort);
+      if (args[2] === 'dump') return wgDumpFails ? bad(wgDumpFails) : ok(`PRIV\tPUB\t40404\toff\nPUBKEY=\tPSK\t${ENDPOINT_IP}:51820\t10.8.0.0/24\t0\t1000\t2000\t${wgKeepalive}\n`);
       if (args[2] === 'endpoints') return ok(`PUBKEY=\t${ENDPOINT_IP}:51820\n`);
       if (args[2] === 'transfer') return ok('PUBKEY=\t1000\t2000\n');
       return ok();
@@ -67,9 +67,13 @@ function fakeIo({ ruleFails = null, wgPort = '51820\n', wgSetFails = null } = {}
   return { exec, calls, st };
 }
 
-function setup({ ruleFails = null, wgPort, wgSetFails, stateDir = null, cfg = {} } = {}) {
+// Neuer Port, Absenderadresse vergessen, sofort ein Keepalive (uplink.js _rebindWg)
+const REBIND = `wg set gatecontrol0 listen-port 0 peer PUBKEY= endpoint ${ENDPOINT_IP}:51820 persistent-keepalive 0 peer PUBKEY= persistent-keepalive 25`;
+const wgSets = (x) => x.io.calls.filter((c) => c.startsWith('wg set'));
+
+function setup({ ruleFails = null, wgKeepalive, wgDumpFails, wgSetFails, stateDir = null, cfg = {} } = {}) {
   let t = new Date(2026, 11, 10, 12, 0, 0).getTime();
-  const io = fakeIo({ ruleFails, wgPort, wgSetFails });
+  const io = fakeIo({ ruleFails, wgKeepalive, wgDumpFails, wgSetFails });
   const posts = [];
   const net = { primary: true, backup: true, homeRouter: true, routerPing: true, https: true };
   const excluded = [];
@@ -169,8 +173,9 @@ describe('uplink manager: Einrichten, Umschalten, Zurückschalten', () => {
     assert.ok(to.some((r) => r.includes(`to ${ENDPOINT_IP}/32`)));
     // Prüfung des Festnetz-Wegs bleibt auf dem Festnetz
     assert.ok(x.io.st.rules.some((r) => r.prio === N.PRIO_LAN && r.text.includes(`from ${LAN_IP}/32 to ${SERVER_IP}/32 lookup main`)));
-    // WireGuard vergisst seine Absenderadresse
-    assert.ok(x.io.calls.includes('wg set gatecontrol0 listen-port 51820'));
+    // WireGuard vergisst seine Absenderadresse – erst, wenn die Regeln stehen
+    assert.deepEqual(wgSets(x), [REBIND]);
+    assert.ok(x.io.calls.indexOf(REBIND) > x.io.calls.findLastIndex((c) => c.includes('rule add')));
     assert.equal(pin.metered(), true);
     const ev = x.events().find((e) => e.kind === 'failover');
     assert.equal(ev.cause, 'router');
@@ -179,20 +184,29 @@ describe('uplink manager: Einrichten, Umschalten, Zurückschalten', () => {
     assert.ok(!JSON.stringify(x.events()).includes('192.0.2.'));
   });
 
-  it('wireguard-go ohne IPv6 meldet Port 0: trotzdem neu binden, je Wechsel genau einmal', async () => {
-    const x = setup({ wgPort: '0\n' });
-    const sets = () => x.io.calls.filter((c) => c.startsWith('wg set'));
+  it('WireGuard neu binden: je Wechsel genau einmal, nie auf den gleichen Port (den übergeht der Kernel-Treiber)', async () => {
+    const x = setup();
     await x.mgr.apply(x.raw);
     x.net.primary = false;
     await x.tick(6);
-    assert.deepEqual(sets(), ['wg set gatecontrol0 listen-port 0']);
+    assert.deepEqual(wgSets(x), [REBIND]);
     x.net.primary = true;
     await x.tick(STABLE_MS / 10_000 + 5);
     assert.equal(x.mgr.telemetry().active, 'lan');
-    assert.deepEqual(sets(), ['wg set gatecontrol0 listen-port 0', 'wg set gatecontrol0 listen-port 0']);
+    assert.deepEqual(wgSets(x), [REBIND, REBIND]);
+    assert.ok(x.io.calls.lastIndexOf(REBIND) > x.io.calls.findLastIndex((c) => c.includes(`rule del priority ${N.PRIO_TO}`)));
   });
 
-  it('Neubinden scheitert oder Port unbekannt: Meldung im Protokoll, umgeschaltet wird trotzdem', async (t) => {
+  it('ohne Keepalive bleibt er aus; Peers nicht lesbar: wenigstens ein neuer Port', async () => {
+    const x = setup({ wgKeepalive: 'off' });
+    await x.mgr._rebindWg();
+    assert.deepEqual(wgSets(x), [`wg set gatecontrol0 listen-port 0 peer PUBKEY= endpoint ${ENDPOINT_IP}:51820`]);
+    const y = setup({ wgDumpFails: 'Unable to access interface' });
+    await y.mgr._rebindWg();
+    assert.deepEqual(wgSets(y), ['wg set gatecontrol0 listen-port 0']);
+  });
+
+  it('Neubinden scheitert: Meldung im Protokoll, umgeschaltet wird trotzdem', async (t) => {
     const warn = t.mock.method(logger, 'warn', () => {});
     const logged = (text) => warn.mock.calls.filter((c) => String(c.arguments[1]).includes(text));
     const x = setup({ wgSetFails: 'Unable to modify interface: Address in use' });
@@ -202,17 +216,9 @@ describe('uplink manager: Einrichten, Umschalten, Zurückschalten', () => {
     assert.equal(x.mgr.telemetry().active, 'backup');
     assert.equal(logged('rebind failed').length, 1);
     assert.match(logged('rebind failed')[0].arguments[0].err, /Address in use/);
-
-    for (const wgPort of ['', 'off\n', '70000\n', null]) {
-      const y = setup({ wgPort });
-      warn.mock.resetCalls();
-      await y.mgr._rebindWg();
-      assert.equal(logged('not rebound').length, 1);
-      assert.ok(!y.io.calls.some((c) => c.startsWith('wg set')));
-    }
   });
 
-  // Darauf verlässt sich _rebindWg bei Port 0 (danach gilt ein neuer, zufälliger Port)
+  // Darauf verlässt sich _rebindWg (danach gilt ein neuer, zufälliger Port)
   it('die WireGuard-Konfiguration des Gateways setzt keinen festen Port', () => {
     const { buildWgConfFile } = require('../src/core/wireguard');
     assert.doesNotMatch(buildWgConfFile({ wg: { privateKey: 'x', address: '10.8.0.2/24', serverPublicKey: 'y', endpoint: `${ENDPOINT_IP}:51820` } }), /ListenPort/i);
