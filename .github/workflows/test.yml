@@ -361,7 +361,8 @@ jobs:
   wireguard:
     # WireGuard aus dem Image (Dockerfile: wg-build = wireguard-go, Alpine = wireguard-tools): zwei
     # Container bauen mit dem Code des Gateways einen echten Tunnel auf – Fassungen, Handshake, Ping,
-    # MTU (auch über eine Leitung mit 1492), Neubinden beim Uplink-Wechsel, Schlüsselwechsel, Abbau.
+    # MTU (auch über eine Leitung mit 1492), Schlüsselwechsel, Abbau und die Notleitung (umschalten und
+    # zurückschalten, auch ohne IPv6).
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
