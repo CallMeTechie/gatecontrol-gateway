@@ -23,6 +23,7 @@ const crypto = require('node:crypto');
 const logger = require('../logger');
 const { loop } = require('../features/status');
 const { readJson, writeJson } = require('../features/persist');
+const { parseWgShowDump } = require('../core/wireguard');
 const { normalizeUplink } = require('./config');
 const N = require('./net');
 const { UplinkMachine } = require('./machine');
@@ -323,24 +324,31 @@ class UplinkManager {
   }
 
   /**
-   * WireGuard merkt sich die Absenderadresse des letzten Pakets („sticky source“). Neu binden
-   * (gleicher Port) lässt wireguard-go sie vergessen – danach wählt der Kernel den Weg nach den
-   * neuen Regeln. Offen: Der Kernel-Treiber übergeht den gleichen Port (set_port in
-   * drivers/net/wireguard/netlink.c) und behält die Adresse.
+   * WireGuard merkt sich die Absenderadresse des letzten Pakets („sticky source“), der Kernel-Treiber wie
+   * wireguard-go. Damit bliebe der Tunnel auf dem alten Weg. Ein Befehl, in dieser Reihenfolge ausgeführt:
    *
-   * Port 0: Ohne IPv6 im Kernel meldet wireguard-go immer 0, obwohl es lauscht (conn/bind_std.go,
-   * Open). `listen-port 0` bindet dann auf einen neuen, vom Kernel gewählten Port. Ein fester Port
-   * geht dabei nicht verloren: unsere Konfiguration setzt keinen (core/wireguard.js buildWgConfFile).
+   *  1. `listen-port 0`: neuer, freier Port. Den gleichen Port übergeht der Kernel-Treiber (set_port in
+   *     drivers/net/wireguard/netlink.c). Außerdem verfallen so Pakete, die noch zur alten Adresse
+   *     unterwegs sind; am gleichen Port setzten sie die alte Adresse sofort wieder ein.
+   *  2. `endpoint` wie bisher: vergisst die Absenderadresse noch einmal, falls bis zum Schließen des
+   *     alten Sockets ein Paket ankam.
+   *  3. Keepalive aus und wie bisher an: schickt sofort ein Paket, damit der Server den neuen Weg kennt
+   *     (sonst erst mit dem nächsten Verkehr oder Keepalive, bis zu 25 s).
+   *
+   * Schlüssel und Sitzung bleiben. Ein fester Port geht nicht verloren: unsere Konfiguration setzt
+   * keinen (core/wireguard.js buildWgConfFile).
    */
   async _rebindWg() {
-    const r = await this._exec('wg', ['show', WG_INTERFACE, 'listen-port']);
-    const out = String(r.stdout || '').trim();
-    if (!r.ok || !/^\d{1,5}$/.test(out) || Number(out) > 65535) {
-      logger.warn({ err: String(r.stderr || '').trim().slice(0, 200), port: out.slice(0, 20) }, 'uplink: WireGuard port unknown — tunnel not rebound');
-      return;
+    const args = ['set', WG_INTERFACE, 'listen-port', '0'];
+    const d = await this._exec('wg', ['show', WG_INTERFACE, 'dump']);
+    const peers = d.ok ? parseWgShowDump(String(d.stdout || '')).peers : [];
+    for (const p of peers) {
+      if (!p.endpoint || p.endpoint === '(none)') continue;
+      args.push('peer', p.publicKey, 'endpoint', p.endpoint);
+      if (p.persistentKeepalive) args.push('persistent-keepalive', '0', 'peer', p.publicKey, 'persistent-keepalive', String(p.persistentKeepalive));
     }
-    const s = await this._exec('wg', ['set', WG_INTERFACE, 'listen-port', out]);
-    if (!s.ok) logger.warn({ err: String(s.stderr || '').trim().slice(0, 200), port: Number(out) }, 'uplink: WireGuard rebind failed');
+    const s = await this._exec('wg', args);
+    if (!s.ok) logger.warn({ err: String(s.stderr || '').trim().slice(0, 200) }, 'uplink: WireGuard rebind failed');
   }
 
   async _wgBytes() {
