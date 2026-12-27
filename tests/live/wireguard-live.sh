@@ -6,14 +6,24 @@
 #  2. hochfahren mit PSK → Handshake, Ping, getStatus()
 #  3. MTU = kleinste MTU auf dem Weg zum Endpunkt − 80 (1500 → 1420; Leitung mit 1492, z. B. PPPoE → 1412),
 #     große Pakete kommen durch
-#  4. Uplink-Wechsel (src/uplink/uplink.js _rebindWg): `wg set … listen-port`, der Tunnel hält
+#  4. neu binden: `wg set … listen-port`, der Tunnel hält
 #  5. Schlüsselwechsel (Rekey): herunterfahren, neue Schlüssel und neuer PSK, wieder hoch
 #  6. herunterfahren: Schnittstelle und wireguard-go sind weg
+#  7. Notleitung mit dem Code des Gateways (src/uplink/uplink.js): umschalten und zurückschalten, der Tunnel
+#     geht sofort über den neuen Weg – einmal mit, einmal ohne IPv6 (wireguard-go meldet dann Port 0).
+#     Beides wie auf Kerneln vor 5.12 ohne UDP_GRO: nur dort merkt sich wireguard-go die Absenderadresse
+#     (mit UDP_GRO geht sie in splitCoalescedMessages verloren, Stand b3bc704). Nachgestellt per seccomp.
+#     Nur mit wireguard-go: der Kernel-Treiber übergeht `listen-port <gleicher Port>` (set_port in
+#     drivers/net/wireguard/netlink.c), dort wirkt das Neubinden nicht – offen.
+#
+# Kennt der Kernel WireGuard, nimmt wg-quick ihn statt wireguard-go. WG_IMPL=wireguard-go verlangt
+# wireguard-go (Modul vorher entladen und sperren, s. test.yml), sonst schlägt der Test fehl.
 #
 # Aufruf: IMAGE=<Image des Gateways oder Container-Gateways> tests/live/wireguard-live.sh
 # Räumt alles wieder ab (Präfix gcwgl-).
 set -u
 IMAGE="${IMAGE:-gatecontrol-gateway-container:local}"
+WG_IMPL="${WG_IMPL:-}"
 MIN_TOOLS="${MIN_TOOLS:-1.0.20260223}"
 P=gcwgl
 IF=gatecontrol0
@@ -28,17 +38,25 @@ cleanup() {
   docker rm -f "$P-hub" "$P-gw" >/dev/null 2>&1
   docker network rm "$P-net" >/dev/null 2>&1
 }
-trap cleanup EXIT
+SEC=$(mktemp -d)
+trap 'cleanup; rm -rf "$SEC"' EXIT
+# UDP_GRO (Ebene 17, Option 104) → ENOPROTOOPT (92) wie auf älteren Kerneln
+GRO='{"names":["setsockopt","getsockopt"],"action":"SCMP_ACT_ERRNO","errnoRet":92,"args":[{"index":1,"value":17,"op":"SCMP_CMP_EQ"},{"index":2,"value":104,"op":"SCMP_CMP_EQ"}]}'
+# socket(AF_INET6 = 10) → EAFNOSUPPORT (97) wie mit ipv6.disable=1
+V6='{"names":["socket"],"action":"SCMP_ACT_ERRNO","errnoRet":97,"args":[{"index":0,"value":10,"op":"SCMP_CMP_EQ"}]}'
+echo "{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"syscalls\":[$GRO]}" >"$SEC/alt.json"
+echo "{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"syscalls\":[$GRO,$V6]}" >"$SEC/alt-ohne-ipv6.json"
 
 hub() { docker exec "$P-hub" "$@"; }
 gw()  { docker exec "$P-gw" "$@"; }
 
-start() { # MTU der Leitung
+start() { # MTU der Leitung, dann weitere Optionen für docker run
+  local mtu=$1; shift
   cleanup
-  docker network create -o "com.docker.network.driver.mtu=$1" "$P-net" >/dev/null || exit 1
+  docker network create -o "com.docker.network.driver.mtu=$mtu" "$P-net" >/dev/null || exit 1
   for n in hub gw; do
     docker run -d --name "$P-$n" --network "$P-net" --user 0:0 --read-only --tmpfs /run --tmpfs /etc/wireguard --tmpfs /tmp \
-      --security-opt no-new-privileges --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun \
+      --security-opt no-new-privileges --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun "$@" \
       -e GC_WG_CONFIG_DIR=/run/wireguard -e WG_QUICK_USERSPACE_IMPLEMENTATION=wireguard-go \
       --entrypoint /sbin/tini "$IMAGE" -- sleep 3600 >/dev/null || exit 1
   done
@@ -60,6 +78,53 @@ gw_up() { # neue Schlüssel, Peer am Hub eintragen, Tunnel mit dem Code des Gate
         .then(() => process.exit(0), (err) => { console.error(err); process.exit(1); });'
 }
 gw_down() { gw node -e 'require("/app/src/core/wireguard").bringDown().then(() => process.exit(0))'; }
+# Absenderadresse, unter der der Hub das Gateway gerade kennt
+seen() { hub wg show "$IF" endpoints | sed -n 's/.*\t\([0-9.]*\):[0-9]*$/\1/p'; }
+wait_for() { # Datei im Gateway, höchstens 60 s
+  local n=60; until gw test -e "$1"; do n=$((n - 1)); [ "$n" -gt 0 ] || return 1; sleep 1; done
+}
+# Festnetz = Adresse des Docker-Netzes, Ersatzrouter = zweite Adresse des Hubs, eigene zweite Adresse
+# setzt das Gateway selbst. Echte Regeln, echte Prüfungen (Port zu = erreichbar), nur die Uhr läuft vor.
+uplink_switch() {
+  local lan_ip
+  lan_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$P-net\").IPAddress}}" "$P-gw")
+  is "Ping über das Festnetz" gw ping -c 3 -W 2 10.99.0.1
+  eq "Hub sieht das Festnetz" "$(seen)" "$lan_ip"
+  # der Hub antwortet immer von seiner eigenen Adresse, nicht von der des Ersatzrouters
+  hub ip addr add 192.0.2.1/32 dev eth0
+  hub ip route add 192.0.2.250/32 dev eth0 src "$HUB_IP"
+  # Festnetz weg: Antworten an die Adresse im Festnetz gehen an eine MAC, die es nicht gibt (eine Sperre
+  # per Route oder Regel umgeht der Kernel, wenn wireguard-go die Schnittstelle vorgibt)
+  hub ip neigh replace "$lan_ip" lladdr 02:00:00:00:00:01 nud permanent dev eth0
+  docker exec -d -e T_LAN="$lan_ip" -e T_HUB="$HUB_IP" "$P-gw" sh -c 'exec node -e "$0" >/tmp/uplink.log 2>&1' '
+      const fs = require("node:fs"); const { execFile } = require("node:child_process");
+      const { UplinkManager } = require("/app/src/uplink/uplink");
+      let t = Date.now();
+      const m = new UplinkManager({
+        config: { serverUrl: `https://${process.env.T_HUB}`, wg: {} }, now: () => t, rand: () => 1,
+        io: { exec: (b, a) => new Promise((r) => execFile(b, a, (e, so, se) => r({ ok: !e, stdout: so, stderr: se, code: e && e.code }))) },
+        reporter: { post: async () => ({ ok: true, status: 200 }) }, resolve: async () => [],
+        lan: () => ({ iface: "eth0", lanIp: process.env.T_LAN }) });
+      const until = async (state) => { for (let i = 0; i < 40 && m.machine.state !== state; i++) { t += 10000; await m.tick(); } };
+      (async () => {
+        await m.apply({ enabled: true, router: "192.0.2.1", address: "192.0.2.250", prefix: 24, testIntervalMin: 1440, limitMb: 0, test: 0 });
+        m.loop.stop();
+        await until("failover"); fs.writeFileSync("/tmp/failover", "");
+        while (!fs.existsSync("/tmp/landline")) await new Promise((r) => setTimeout(r, 200));
+        await until("standby"); fs.writeFileSync("/tmp/standby", "");
+        process.exit(0);
+      })();'
+  is "Festnetz weg: umgeschaltet" wait_for /tmp/failover
+  # ohne Neubinden käme der Tunnel erst nach etwa 15 s zurück (wireguard-go gibt die alte Adresse dann selbst auf)
+  is "Tunnel sofort über die Ersatzleitung" gw ping -c 4 -W 2 10.99.0.1
+  eq "Hub sieht die Ersatzleitung" "$(seen)" 192.0.2.250
+  hub ip neigh del "$lan_ip" dev eth0
+  gw touch /tmp/landline
+  is "Festnetz wieder da: zurückgeschaltet" wait_for /tmp/standby
+  is "Tunnel nach dem Zurückschalten" gw ping -c 4 -W 2 10.99.0.1
+  # ohne Neubinden bliebe er hier dauerhaft auf der Ersatzleitung: sie geht ja
+  eq "Hub sieht wieder das Festnetz" "$(seen)" "$lan_ip"
+}
 mtu() { gw cat "/sys/class/net/$IF/mtu"; }
 
 echo "== Leitung mit MTU 1500"
@@ -69,6 +134,8 @@ if [ "$(printf '%s\n%s\n' "$MIN_TOOLS" "$tools" | sort -V | head -n1)" = "$MIN_T
 goversion=$(gw wireguard-go --version | head -n1)
 if [[ "$goversion" =~ ^wireguard-go\ v[0-9]+\.[0-9]+\.[0-9]+ ]]; then ok "$goversion"; else bad "wireguard-go ohne Version: '$goversion'"; fi
 gw_up
+if gw ip -d link show "$IF" | grep -q '^ *wireguard '; then impl=kernel; else impl=wireguard-go; fi
+if [ -n "$WG_IMPL" ]; then eq "Umsetzung" "$impl" "$WG_IMPL"; else echo "  Umsetzung: $impl"; fi
 is "Ping durch den Tunnel" gw ping -c 3 -W 2 10.99.0.1
 is "getStatus(): Handshake frisch, PSK gesetzt, Keepalive 25" gw node -e '
   require("/app/src/core/wireguard").getStatus().then((s) => {
@@ -78,12 +145,12 @@ is "getStatus(): Handshake frisch, PSK gesetzt, Keepalive 25" gw node -e '
 eq "MTU" "$(mtu)" 1420
 is "großer Ping (1392 + 28 = 1420 Bytes)" gw ping -c 2 -W 2 -s 1392 10.99.0.1
 
-echo "== Uplink-Wechsel: neu binden (gleicher Port)"
+echo "== Neu binden (gleicher Port)"
 port=$(gw wg show "$IF" listen-port)
 if [ "$port" = 0 ] && ! gw test -e /proc/net/if_inet6; then
   # Kernel ganz ohne IPv6: wireguard-go meldet Port 0, obwohl es lauscht (conn/bind_std.go, auch in 0.0.20250522)
-  echo "  Hinweis: Kernel ohne IPv6, wireguard-go meldet Port 0 – Neubinden mit festem Port"
-  is "wg set listen-port 45820" gw wg set "$IF" listen-port 45820
+  echo "  Hinweis: Kernel ohne IPv6, wireguard-go meldet Port 0"
+  is "wg set listen-port 0" gw wg set "$IF" listen-port 0
 else
   if [ "${port:-0}" -gt 0 ]; then ok "Port $port"; else bad "kein Port gemeldet"; fi
   is "wg set listen-port $port" gw wg set "$IF" listen-port "$port"
@@ -109,6 +176,21 @@ start 1492
 gw_up
 eq "MTU" "$(mtu)" 1412
 is "großer Ping (1384 + 28 = 1412 Bytes)" gw ping -c 2 -W 2 -s 1384 10.99.0.1
+
+if [ "$impl" = wireguard-go ]; then
+  echo "== Notleitung mit IPv6 (falls der Kernel es kann)"
+  start 1500 --security-opt "seccomp=$SEC/alt.json"
+  gw_up
+  uplink_switch
+
+  echo "== Notleitung ohne IPv6"
+  start 1500 --security-opt "seccomp=$SEC/alt-ohne-ipv6.json"
+  gw_up
+  eq "gemeldeter Port" "$(gw wg show "$IF" listen-port)" 0
+  uplink_switch
+else
+  echo "== Notleitung: nicht geprüft, nur mit wireguard-go (s. oben, Punkt 7)"
+fi
 
 echo "== Ergebnis: $pass OK, $fail FEHLT"
 [ "$fail" -eq 0 ]

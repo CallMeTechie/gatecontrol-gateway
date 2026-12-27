@@ -51,7 +51,7 @@ Broadcast-Adresse) → aus, `telemetry.uplink.problem = 'bad_address'`.
 | Regel `from <address> lookup 7302` (Priorität 7302) – Testläufe | eingeschaltet |
 | Regeln `to <Server-Adresse>` und `to <WireGuard-Endpunkt>` `lookup 7302` (7301) | nur im Notbetrieb |
 | Regel `from <LAN-Adresse> to <Server> lookup main` (7300) – Festnetz-Prüfung | nur im Notbetrieb |
-| `wg set gatecontrol0 listen-port <gleicher Port>` – WireGuard vergisst die gemerkte Absenderadresse | bei jedem Wechsel |
+| `wg set gatecontrol0 listen-port <gleicher Port>` – wireguard-go vergisst die gemerkte Absenderadresse (der Kernel-Treiber übergeht den gleichen Port, offen). Ohne IPv6 im Kernel meldet wireguard-go Port 0: dann `listen-port 0`, der Port wechselt dabei | bei jedem Wechsel |
 | Zähler-Ketten `GC_UPLINK_IN`/`GC_UPLINK_OUT` (iptables, filter) | eingeschaltet, wenn iptables geht |
 
 Tabelle und Prioritäten: `GC_UPLINK_TABLE` (Standard 7302),

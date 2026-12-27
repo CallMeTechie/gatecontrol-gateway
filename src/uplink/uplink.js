@@ -324,14 +324,23 @@ class UplinkManager {
 
   /**
    * WireGuard merkt sich die Absenderadresse des letzten Pakets („sticky source“). Neu binden
-   * (gleicher Port) lässt wireguard-go und den Kernel-Treiber sie vergessen – danach wählt der
-   * Kernel den Weg nach den neuen Regeln.
+   * (gleicher Port) lässt wireguard-go sie vergessen – danach wählt der Kernel den Weg nach den
+   * neuen Regeln. Offen: Der Kernel-Treiber übergeht den gleichen Port (set_port in
+   * drivers/net/wireguard/netlink.c) und behält die Adresse.
+   *
+   * Port 0: Ohne IPv6 im Kernel meldet wireguard-go immer 0, obwohl es lauscht (conn/bind_std.go,
+   * Open). `listen-port 0` bindet dann auf einen neuen, vom Kernel gewählten Port. Ein fester Port
+   * geht dabei nicht verloren: unsere Konfiguration setzt keinen (core/wireguard.js buildWgConfFile).
    */
   async _rebindWg() {
     const r = await this._exec('wg', ['show', WG_INTERFACE, 'listen-port']);
-    const port = r.ok ? Number(String(r.stdout || '').trim()) : 0;
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
-    await this._exec('wg', ['set', WG_INTERFACE, 'listen-port', String(port)]);
+    const out = String(r.stdout || '').trim();
+    if (!r.ok || !/^\d{1,5}$/.test(out) || Number(out) > 65535) {
+      logger.warn({ err: String(r.stderr || '').trim().slice(0, 200), port: out.slice(0, 20) }, 'uplink: WireGuard port unknown — tunnel not rebound');
+      return;
+    }
+    const s = await this._exec('wg', ['set', WG_INTERFACE, 'listen-port', out]);
+    if (!s.ok) logger.warn({ err: String(s.stderr || '').trim().slice(0, 200), port: Number(out) }, 'uplink: WireGuard rebind failed');
   }
 
   async _wgBytes() {

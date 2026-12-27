@@ -12,6 +12,7 @@ const { UplinkManager, REPORT_PATH, STATE_FILE } = require('../src/uplink/uplink
 const { STABLE_MS } = require('../src/uplink/machine');
 const N = require('../src/uplink/net');
 const pin = require('../src/uplink/pin');
+const logger = require('../src/logger');
 
 const ROUTER = '192.0.2.1';
 const OWN = '192.0.2.250';
@@ -21,7 +22,7 @@ const SERVER_IP = '203.0.113.10';
 const ENDPOINT_IP = '203.0.113.11';
 const MB = 1024 * 1024;
 
-function fakeIo({ ruleFails = null } = {}) {
+function fakeIo({ ruleFails = null, wgPort = '51820\n', wgSetFails = null } = {}) {
   const calls = [];
   const st = { addrs: new Set(), rules: [], counters: { in: 0, out: 0 }, chains: new Set(), jumps: 0 };
   const ok = (stdout = '') => ({ ok: true, stdout, stderr: '', code: 0 });
@@ -30,7 +31,8 @@ function fakeIo({ ruleFails = null } = {}) {
     const line = `${bin} ${args.join(' ')}`;
     calls.push(line);
     if (bin === 'wg') {
-      if (args[2] === 'listen-port') return ok('51820\n');
+      if (args[0] === 'set') return wgSetFails ? bad(wgSetFails) : ok();
+      if (args[2] === 'listen-port') return wgPort === null ? bad('Unable to access interface: No such device') : ok(wgPort);
       if (args[2] === 'endpoints') return ok(`PUBKEY=\t${ENDPOINT_IP}:51820\n`);
       if (args[2] === 'transfer') return ok('PUBKEY=\t1000\t2000\n');
       return ok();
@@ -65,9 +67,9 @@ function fakeIo({ ruleFails = null } = {}) {
   return { exec, calls, st };
 }
 
-function setup({ ruleFails = null, stateDir = null, cfg = {} } = {}) {
+function setup({ ruleFails = null, wgPort, wgSetFails, stateDir = null, cfg = {} } = {}) {
   let t = new Date(2026, 11, 10, 12, 0, 0).getTime();
-  const io = fakeIo({ ruleFails });
+  const io = fakeIo({ ruleFails, wgPort, wgSetFails });
   const posts = [];
   const net = { primary: true, backup: true, homeRouter: true, routerPing: true, https: true };
   const excluded = [];
@@ -175,6 +177,45 @@ describe('uplink manager: Einrichten, Umschalten, Zurückschalten', () => {
     assert.equal(x.posts[0].path, REPORT_PATH);
     // nie eine Adresse in den Ereignissen
     assert.ok(!JSON.stringify(x.events()).includes('192.0.2.'));
+  });
+
+  it('wireguard-go ohne IPv6 meldet Port 0: trotzdem neu binden, je Wechsel genau einmal', async () => {
+    const x = setup({ wgPort: '0\n' });
+    const sets = () => x.io.calls.filter((c) => c.startsWith('wg set'));
+    await x.mgr.apply(x.raw);
+    x.net.primary = false;
+    await x.tick(6);
+    assert.deepEqual(sets(), ['wg set gatecontrol0 listen-port 0']);
+    x.net.primary = true;
+    await x.tick(STABLE_MS / 10_000 + 5);
+    assert.equal(x.mgr.telemetry().active, 'lan');
+    assert.deepEqual(sets(), ['wg set gatecontrol0 listen-port 0', 'wg set gatecontrol0 listen-port 0']);
+  });
+
+  it('Neubinden scheitert oder Port unbekannt: Meldung im Protokoll, umgeschaltet wird trotzdem', async (t) => {
+    const warn = t.mock.method(logger, 'warn', () => {});
+    const logged = (text) => warn.mock.calls.filter((c) => String(c.arguments[1]).includes(text));
+    const x = setup({ wgSetFails: 'Unable to modify interface: Address in use' });
+    await x.mgr.apply(x.raw);
+    x.net.primary = false;
+    await x.tick(3);
+    assert.equal(x.mgr.telemetry().active, 'backup');
+    assert.equal(logged('rebind failed').length, 1);
+    assert.match(logged('rebind failed')[0].arguments[0].err, /Address in use/);
+
+    for (const wgPort of ['', 'off\n', '70000\n', null]) {
+      const y = setup({ wgPort });
+      warn.mock.resetCalls();
+      await y.mgr._rebindWg();
+      assert.equal(logged('not rebound').length, 1);
+      assert.ok(!y.io.calls.some((c) => c.startsWith('wg set')));
+    }
+  });
+
+  // Darauf verlässt sich _rebindWg bei Port 0 (danach gilt ein neuer, zufälliger Port)
+  it('die WireGuard-Konfiguration des Gateways setzt keinen festen Port', () => {
+    const { buildWgConfFile } = require('../src/core/wireguard');
+    assert.doesNotMatch(buildWgConfFile({ wg: { privateKey: 'x', address: '10.8.0.2/24', serverPublicKey: 'y', endpoint: `${ENDPOINT_IP}:51820` } }), /ListenPort/i);
   });
 
   it('Ursache isp, wenn der Heimrouter noch antwortet', async () => {
