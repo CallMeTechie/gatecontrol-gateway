@@ -374,6 +374,11 @@ jobs:
         run: |
           sudo modprobe tun || true
           IMAGE=gc-wireguard-test bash tests/live/wireguard-live.sh
+      - name: dasselbe mit wireguard-go (Kernel-Modul entladen und gesperrt), dazu die Notleitung
+        run: |
+          sudo modprobe -r wireguard || true
+          echo 'install wireguard /bin/false' | sudo tee /etc/modprobe.d/gc-kein-wireguard.conf
+          WG_IMPL=wireguard-go IMAGE=gc-wireguard-test bash tests/live/wireguard-live.sh
 
   node-base:
     # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei

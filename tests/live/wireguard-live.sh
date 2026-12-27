@@ -13,11 +13,17 @@
 #     geht sofort über den neuen Weg – einmal mit, einmal ohne IPv6 (wireguard-go meldet dann Port 0).
 #     Beides wie auf Kerneln vor 5.12 ohne UDP_GRO: nur dort merkt sich wireguard-go die Absenderadresse
 #     (mit UDP_GRO geht sie in splitCoalescedMessages verloren, Stand b3bc704). Nachgestellt per seccomp.
+#     Nur mit wireguard-go: der Kernel-Treiber übergeht `listen-port <gleicher Port>` (set_port in
+#     drivers/net/wireguard/netlink.c), dort wirkt das Neubinden nicht – offen.
+#
+# Kennt der Kernel WireGuard, nimmt wg-quick ihn statt wireguard-go. WG_IMPL=wireguard-go verlangt
+# wireguard-go (Modul vorher entladen und sperren, s. test.yml), sonst schlägt der Test fehl.
 #
 # Aufruf: IMAGE=<Image des Gateways oder Container-Gateways> tests/live/wireguard-live.sh
 # Räumt alles wieder ab (Präfix gcwgl-).
 set -u
 IMAGE="${IMAGE:-gatecontrol-gateway-container:local}"
+WG_IMPL="${WG_IMPL:-}"
 MIN_TOOLS="${MIN_TOOLS:-1.0.20260223}"
 P=gcwgl
 IF=gatecontrol0
@@ -128,6 +134,8 @@ if [ "$(printf '%s\n%s\n' "$MIN_TOOLS" "$tools" | sort -V | head -n1)" = "$MIN_T
 goversion=$(gw wireguard-go --version | head -n1)
 if [[ "$goversion" =~ ^wireguard-go\ v[0-9]+\.[0-9]+\.[0-9]+ ]]; then ok "$goversion"; else bad "wireguard-go ohne Version: '$goversion'"; fi
 gw_up
+if gw ip -d link show "$IF" | grep -q '^ *wireguard '; then impl=kernel; else impl=wireguard-go; fi
+if [ -n "$WG_IMPL" ]; then eq "Umsetzung" "$impl" "$WG_IMPL"; else echo "  Umsetzung: $impl"; fi
 is "Ping durch den Tunnel" gw ping -c 3 -W 2 10.99.0.1
 is "getStatus(): Handshake frisch, PSK gesetzt, Keepalive 25" gw node -e '
   require("/app/src/core/wireguard").getStatus().then((s) => {
@@ -169,16 +177,20 @@ gw_up
 eq "MTU" "$(mtu)" 1412
 is "großer Ping (1384 + 28 = 1412 Bytes)" gw ping -c 2 -W 2 -s 1384 10.99.0.1
 
-echo "== Notleitung"
-start 1500 --security-opt "seccomp=$SEC/alt.json"
-gw_up
-uplink_switch
+if [ "$impl" = wireguard-go ]; then
+  echo "== Notleitung mit IPv6 (falls der Kernel es kann)"
+  start 1500 --security-opt "seccomp=$SEC/alt.json"
+  gw_up
+  uplink_switch
 
-echo "== Notleitung ohne IPv6"
-start 1500 --security-opt "seccomp=$SEC/alt-ohne-ipv6.json"
-gw_up
-eq "wireguard-go meldet Port" "$(gw wg show "$IF" listen-port)" 0
-uplink_switch
+  echo "== Notleitung ohne IPv6"
+  start 1500 --security-opt "seccomp=$SEC/alt-ohne-ipv6.json"
+  gw_up
+  eq "gemeldeter Port" "$(gw wg show "$IF" listen-port)" 0
+  uplink_switch
+else
+  echo "== Notleitung: nicht geprüft, nur mit wireguard-go (s. oben, Punkt 7)"
+fi
 
 echo "== Ergebnis: $pass OK, $fail FEHLT"
 [ "$fail" -eq 0 ]
