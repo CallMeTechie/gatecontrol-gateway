@@ -305,7 +305,7 @@ function buildKea(cfg, { iface, leaseFile, ha = null }) {
         ],
         reservations,
       }],
-      // output_options (mit Unterstrich) verstehen Kea 2.4 (Debian/Ubuntu, nativ) und 2.6 (Image)
+      // output_options (mit Unterstrich) verstehen Kea 2.4 (Debian/Ubuntu, nativ) bis 3.0 (Image)
       loggers: [{ name: 'kea-dhcp4', output_options: [{ output: 'stdout' }], severity: 'INFO' }],
     },
   };

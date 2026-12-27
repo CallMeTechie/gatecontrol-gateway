@@ -125,7 +125,7 @@ DHCP-Client auf dem Rechner startet Kea nie (`guard_unavailable`).
   reserviert) `leaseKnownS`; T1/T2 rechnet Kea (50 % / 87,5 %)
 * Option 3 = Heimrouter, Option 6 = DNS-Filter dieses Gateways (`self`),
   Heimrouter (`router`) oder Liste – nie gemischt
-* Logger `output_options` (verstehen Kea 2.4 und 2.6), Ausgabe ins Protokoll
+* Logger `output_options` (verstehen Kea 2.4 bis 3.0), Ausgabe ins Protokoll
   des Containers
 
 ## Dienst `dhcp`: Zustände
@@ -209,7 +209,7 @@ in `/state/dhcp.json`. Leases höchstens jede Minute (bei Änderung), sonst alle
   Heimrouter, „an“ wartet, Start, Reservierung mit 3 Tagen, neues Gerät mit
   12 h, Router/DNS, Leases beim Server, fremder Server im Betrieb, Absturz mit
   Blockade, Neuladen, Rückfall. Lokal auch mit Kea 2.6 (Alpine, schreibgeschützt)
-  gelaufen.
+  und im Image mit Kea 3.0.3 (Alpine 3.24) gelaufen.
 
   ```sh
   sudo unshare -nm node tests/live/dhcp-live.js
@@ -383,6 +383,8 @@ läuft im Host-Netz, ein Port über 1024 braucht kein Recht. Im Image kommen die
 Pakete `kea-hook-ha` und `kea-hook-lease-cmds` dazu. Der Dienst `dhcp` folgt
 dem automatischen Update weiterhin nicht – **nach dem Update einmal
 `docker compose up -d dhcp`** auf jedem Partner (kurze Pause, Leases bleiben).
+Bis dahin läuft dort noch das Kea des alten Images; verschiedene Fassungen
+(2.6 und 3.0) gleichen sich miteinander ab.
 `pids_limit: 32` reicht (Kea mit Multi-Threading und Node ≈ 20 Threads,
 gemessen im Live-Test).
 
@@ -405,7 +407,9 @@ Der Selbsttest misst die Abweichung (Grenze 10 s).
   Steuerkanal ohne/mit fremdem Zertifikat abgelehnt und `config-get`
   abgelehnt, primary aus → standby übernimmt und vergibt, primary zurück →
   Abgleich, primary antwortet wieder. Lokal auch mit Kea 2.6.5 (Alpine)
-  gelaufen.
+  gelaufen, im Image mit 3.0.3 (Alpine 3.24) – und gemischt (primary, standby
+  oder primary und backup noch 2.6.5, der Rest 3.0.3) sowie mit einem Wechsel
+  2.6.5 → 3.0.3 und zurück auf derselben Lease-Datei.
 
   ```sh
   sudo unshare -nm node tests/live/dhcp-ha-live.js

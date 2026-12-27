@@ -358,6 +358,22 @@ jobs:
       - name: soffice --version
         run: docker run --rm --entrypoint soffice gc-office-test --version
 
+  wireguard:
+    # WireGuard aus dem Image (Dockerfile: wg-build = wireguard-go, Alpine = wireguard-tools): zwei
+    # Container bauen mit dem Code des Gateways einen echten Tunnel auf – Fassungen, Handshake, Ping,
+    # MTU (auch über eine Leitung mit 1492), Neubinden beim Uplink-Wechsel, Schlüsselwechsel, Abbau.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Container-Gateway bauen (amd64)
+        env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+        run: docker build --target container --build-arg GH_PACKAGES_TOKEN -t gc-wireguard-test .
+      - name: Tunnel zwischen zwei Containern
+        run: |
+          sudo modprobe tun || true
+          IMAGE=gc-wireguard-test bash tests/live/wireguard-live.sh
+
   node-base:
     # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei
     # Release-Plattformen: amd64/arm64 = Node 24, arm/v7 = Node 22 (kein node:24-alpine
