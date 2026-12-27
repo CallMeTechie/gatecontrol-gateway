@@ -141,7 +141,7 @@ Lokal bauen (mit Zugriff auf die private Paket-Registry):
 docker build --target container --build-arg GH_PACKAGES_TOKEN=… -t gatecontrol-gateway-container:local .
 ```
 
-Spike zu Docker-DNS und wireguard-go im Bridge-Netz: `IMAGE=gatecontrol-gateway-container:local tests/live/container-profile-spike.sh`.
+Spike zu Docker-DNS und wireguard-go im Bridge-Netz: `IMAGE=gatecontrol-gateway-container:local tests/live/container-profile-spike.sh`. Tunnel mit dem Code des Gateways (MTU, Schlüsselwechsel, Neubinden, CI-Job `wireguard`): `IMAGE=… tests/live/wireguard-live.sh`.
 
 ## Security Hardening
 

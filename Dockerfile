@@ -7,20 +7,34 @@ ARG NODE_VERSION=24
 # (automatisches BuildKit-ARG, NICHT global neu deklarieren – das leert es) in den
 # Stages node-base-* unten; CI prüft alle drei Plattformen (test.yml, node-base).
 ARG NODE_VERSION_ARMV7=22
-ARG ALPINE_VERSION=3.22
+# Alpine 3.24: wireguard-tools 1.0.20260223 (3.22 und 3.23 bleiben bei 1.0.20250521) und Kea 3.0
+# (docs/dhcp.md). Gilt für ALLE Alpine-Stages – keine Paketquellen verschiedener Fassungen mischen.
+ARG ALPINE_VERSION=3.24
 # Dienst umwandeln (docs/transcode.md): woher ffmpeg kommt – die EINE Stelle zum Umschalten.
 #   debian   = Debian 13 + ffmpeg und intel-media-va-driver-non-free aus Debian (ohne libfdk-aac) – Standard
 #   jellyfin = Debian 12 + offizielles Paket jellyfin-ffmpeg8 (gepinnt, siehe Stage umwandeln-jellyfin; enthält libfdk-aac)
 ARG UMW_FFMPEG=debian
 
-# --- Stage 1: build wireguard-go from source (pinned via WG_GO_REF) ---
-FROM golang:1.23-alpine${ALPINE_VERSION} AS wg-build
-ARG WG_GO_REF=0.0.20250522
+# --- Stage 1: build wireguard-go from source (pinned via WG_GO_COMMIT) ---
+# Voller Commit statt Tag: das letzte Tag 0.0.20250522 enthält drei Korrekturen von master nicht –
+# ecfc5a8 (tun: virtioNetHdr nach ungültiger Prüfsumme), 2631ce9 (noise: Antwort auf einen überholten
+# Handshake verwerfen), b3bc704 (uint16-Überlauf bei der Länge). Gibt es wieder ein Tag, dessen Commit eintragen.
+# WG_GO_VERSION (= `git describe --tags` des Commits) zeigt `wireguard-go --version`: der flache Abruf
+# kennt keine Tags, `make` würde dort eine leere Version eintragen – deshalb direkt `go build`.
+# Go: eine Fassung mit Sicherheitsupdates nehmen (nur die zwei neuesten Hauptversionen bekommen welche).
+FROM golang:1.27-alpine${ALPINE_VERSION} AS wg-build
+ARG WG_GO_COMMIT=b3bc704ef0ee21a36298601a9e1e5ff90377ac52
+ARG WG_GO_VERSION=0.0.20250522-3-gb3bc704
 # hadolint ignore=DL3018
-RUN apk add --no-cache git make
+RUN apk add --no-cache git
 WORKDIR /src
-RUN git clone --depth 1 --branch ${WG_GO_REF} https://git.zx2c4.com/wireguard-go . && \
-    make && cp wireguard-go /wireguard-go
+RUN git init -q . && \
+    git fetch -q --depth 1 https://git.zx2c4.com/wireguard-go "${WG_GO_COMMIT}" && \
+    git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${WG_GO_COMMIT}" && \
+    printf 'package main\n\nconst Version = "%s"\n' "${WG_GO_VERSION}" > version.go && \
+    CGO_ENABLED=0 go build -v -o /wireguard-go . && \
+    /wireguard-go --version
 
 # --- Node-Basis je Zielarchitektur (BuildKit baut nur die benötigte) ---
 FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node-base-amd64
