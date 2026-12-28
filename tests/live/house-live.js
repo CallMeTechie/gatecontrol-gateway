@@ -269,7 +269,9 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (_e) {
   try {
     for (const k of Object.keys(GW)) {
       console.error(`gw${k}:`, nsx(GW[k].ns, 'ip', ['-4', '-o', 'addr', 'show', 'dev', 'e0']).trim().replace(/\s+/g, ' '));
-      console.error(`gw${k} state:`, fs.readFileSync(path.join(GW[k].run, 'state'), 'utf8').trim());
+      try { console.error(`gw${k} state:`, fs.readFileSync(path.join(GW[k].run, 'state'), 'utf8').trim()); } catch (_e) { console.error(`gw${k}: keine Meldung von keepalived (notify.sh lief nicht)`); }
+      // lehnt keepalived die Skripte ab (enable_script_security)? Die Prüfung der Konfiguration sagt, warum
+      console.error(nsx(GW[k].ns, 'sh', ['-c', `keepalived -t -l -f ${GW[k].run}/keepalived.conf 2>&1; ls -ldL / /usr /bin /usr/bin /bin/sh ${GW[k].run}; ls -l /bin/sh; true`]));
     }
   } catch (_e) { /* Diagnose */ }
   try { for (const k of Object.keys(GW)) if (GW[k].proc) GW[k].proc.kill(); srv.kill(); } catch (_e) { /* weg */ }
