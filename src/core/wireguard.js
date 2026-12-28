@@ -2,11 +2,13 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const net = require('node:net');
 const path = require('node:path');
 const logger = require('./logger');
 
 const WG_INTERFACE = 'gatecontrol0';
 const CONFIG_DIR = process.env.GC_WG_CONFIG_DIR || '/etc/wireguard';
+const RESOLV_CONF = '/etc/resolv.conf';
 
 function parseWgShowDump(text, nowSec = Math.floor(Date.now() / 1000)) {
   const lines = text.trim().split('\n');
@@ -109,21 +111,78 @@ function runCommand(cmd, args, opts = {}) {
   });
 }
 
-async function writeConfAndBringUp(config) {
-  const confPath = path.join(CONFIG_DIR, `${WG_INTERFACE}.conf`);
-  const ini = buildWgConfFile(config);
-  // Container-Profil: GC_WG_CONFIG_DIR liegt im tmpfs /run und fehlt beim Start
-  await fs.mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  await fs.writeFile(confPath, ini, { mode: 0o600 });
-  logger.info({ interface: WG_INTERFACE, path: confPath }, 'Wrote WireGuard config, bringing up');
-  await runCommand('wg-quick', ['up', confPath]);
+/** Kann resolvconf die resolv.conf überhaupt schreiben? (fehlt sie, legt es sie an) */
+async function resolvConfWritable(file = RESOLV_CONF) {
+  try { await fs.access(file, fs.constants.W_OK); return true; }
+  catch (err) { return err.code === 'ENOENT'; }
 }
 
-async function bringDown() {
-  const confPath = path.join(CONFIG_DIR, `${WG_INTERFACE}.conf`);
-  try { await runCommand('wg-quick', ['down', confPath]); } catch (e) {
+// Inhalt der resolv.conf, bevor applyDns() sie übernommen hat; bringDown() legt ihn zurück
+let savedResolvConf = null;
+
+/**
+ * WG_DNS selbst eintragen, wenn wg-quick es nicht konnte: openresolv ab 3.17 überschreibt eine fremde
+ * resolv.conf (hier: die von Docker) nur mit `-u`. Erst nach dem Hochfahren, denn den Endpunkt löst noch
+ * der bisherige Namensserver auf. Ohne Shell-Einsetzen: die Werte gehen als Argument hinein.
+ */
+async function applyDns(dns, exec, resolvConf) {
+  const before = await fs.readFile(resolvConf, 'utf8').catch(() => null);
+  const lines = String(dns).split(',').map((v) => v.trim()).filter(Boolean)
+    .map((v) => (net.isIP(v) ? `nameserver ${v}` : `search ${v}`)).join('\n');
+  savedResolvConf = before;
+  await exec('sh', ['-c', 'printf "%s\\n" "$1" | resolvconf -a "$2" -m 0 -x || resolvconf -u', 'sh', lines, WG_INTERFACE]);
+}
+
+/**
+ * Konfiguration schreiben und den Tunnel hochfahren. Der Namensserver (WG_DNS, steht in jeder
+ * gateway.env des Servers) darf den Tunnel nie verhindern: scheitert `resolvconf`, bricht wg-quick
+ * ab und baut die Schnittstelle wieder ab.
+ *  - resolv.conf schreibgeschützt (read_only in allen Compose-Dateien): DNS weglassen, es bleibt der DNS
+ *    des Hosts. So war es dort immer; openresolv bis 3.14 meldete nur trotzdem Erfolg, ab 3.17
+ *    (Alpine 3.24) endet es mit Exit 1 „signature mismatch“.
+ *  - beschreibbar: wie bisher über wg-quick, sonst hochfahren und den DNS selbst eintragen (applyDns).
+ */
+async function writeConfAndBringUp(config, { exec = runCommand, dir = CONFIG_DIR, resolvConf = RESOLV_CONF } = {}) {
+  const confPath = path.join(dir, `${WG_INTERFACE}.conf`);
+  const withoutDns = { ...config, wg: { ...config.wg, dns: null } };
+  const up = async (cfg) => {
+    await fs.writeFile(confPath, buildWgConfFile(cfg), { mode: 0o600 });
+    logger.info({ interface: WG_INTERFACE, path: confPath }, 'Wrote WireGuard config, bringing up');
+    await exec('wg-quick', ['up', confPath]);
+  };
+  savedResolvConf = null;
+  // Container-Profil: GC_WG_CONFIG_DIR liegt im tmpfs /run und fehlt beim Start
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!config.wg.dns || !(await resolvConfWritable(resolvConf))) return up(withoutDns);
+  try {
+    return await up(config);
+  } catch (err) {
+    if (!/resolvconf/.test(err.message)) throw err;
+    logger.info('wg-quick could not set WG_DNS — bringing the tunnel up without it');
+  }
+  await up(withoutDns);
+  try { await applyDns(config.wg.dns, exec, resolvConf); } catch (err) {
+    logger.warn({ err: err.message.slice(-300) }, 'WG_DNS could not be set — the DNS of the host stays');
+    await restoreDns(exec, resolvConf);
+  }
+}
+
+async function restoreDns(exec, resolvConf) {
+  if (savedResolvConf === null) return;
+  const before = savedResolvConf;
+  savedResolvConf = null;
+  try { await exec('resolvconf', ['-d', WG_INTERFACE, '-f']); } catch { /* gleich zurückgeschrieben */ }
+  try { await fs.writeFile(resolvConf, before); } catch (err) {
+    logger.warn({ err: err.message }, 'resolv.conf not restored');
+  }
+}
+
+async function bringDown({ exec = runCommand, dir = CONFIG_DIR, resolvConf = RESOLV_CONF } = {}) {
+  const confPath = path.join(dir, `${WG_INTERFACE}.conf`);
+  try { await exec('wg-quick', ['down', confPath]); } catch (e) {
     logger.warn({ err: e.message }, 'wg-quick down failed (may already be down)');
   }
+  await restoreDns(exec, resolvConf);
 }
 
 async function getStatus() {

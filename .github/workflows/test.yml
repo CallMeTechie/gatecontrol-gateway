@@ -381,6 +381,23 @@ jobs:
           echo 'install wireguard /bin/false' | sudo tee /etc/modprobe.d/gc-kein-wireguard.conf
           WG_IMPL=wireguard-go IMAGE=gc-wireguard-test bash tests/live/wireguard-live.sh
 
+  home-start:
+    # Home-Image so starten wie auf dem Raspberry Pi: Compose-Datei des Pi-Images, gateway.env wie vom
+    # Server (mit WG_DNS), echter Tunnel, Server mit vielen eingeschalteten Funktionen; dazu Neustart,
+    # Update mit deploy/update.sh und der Betrieb ohne read_only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Home-Gateway bauen (amd64)
+        env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+        run: docker build --build-arg GH_PACKAGES_TOKEN -t gc-home-test .
+      - name: Start, Update, Neustart und Beenden
+        run: |
+          sudo modprobe tun || true
+          sudo modprobe wireguard || true
+          IMAGE=gc-home-test bash tests/live/home-start.sh
+
   node-base:
     # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei
     # Release-Plattformen: amd64/arm64 = Node 24, arm/v7 = Node 22 (kein node:24-alpine
