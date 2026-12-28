@@ -1,6 +1,7 @@
 'use strict';
 const { buildKeepalivedConf } = require('./keepalivedConfig');
 const { buildRedirectRuleArgs } = require('./redirect');
+const { SH } = require('../platform/shell');
 const logger = require('../logger');
 
 const RUN_DIR = '/run/keepalived';
@@ -52,8 +53,7 @@ class NearManager {
       unicastPeers: (Array.isArray(r.near_peers) && r.near_peers.length) ? r.near_peers : this.peerLanIps,
     }));
     const conf = buildKeepalivedConf({
-      // über /bin/sh: /run ist in Docker mit noexec eingehängt, direkt aufgerufen lief es nie (Prüfung galt als bestanden)
-      iface: this.iface, healthCheckCmd: `/bin/sh ${RUN_DIR}/health.sh`, instances,
+      iface: this.iface, healthCheckCmd: `${SH} ${RUN_DIR}/health.sh`, instances,
     });
     return { instances, conf, healthScript };
   }

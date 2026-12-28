@@ -160,7 +160,11 @@ describe('NearManager: Umleitung, Beenden, Tunnelprüfung', () => {
 
   it('Prüfskript über /bin/sh (noexec auf /run), Handshake zählt nur, wenn der Server nie auf Ping antwortete', () => {
     const p = mk().m.plan([R]);
-    assert.match(p.conf, /script "\/bin\/sh \/run\/keepalived\/health\.sh"/);
+    const { SH, shellPath } = require('../src/platform/shell');
+    assert.ok(p.conf.includes(`script "${SH} /run/keepalived/health.sh"`));
+    // keepalived lehnt Pfade mit einem verlinkten Ordner ab: Debian/Ubuntu (/bin → /usr/bin) und Alpine
+    assert.equal(shellPath(() => '/usr/bin'), '/usr/bin/sh');
+    assert.equal(shellPath((d) => d), '/bin/sh');
     assert.match(p.healthScript, /\[ -e "\$seen" \] && exit 1\nlast=\$\(wg show gatecontrol0 latest-handshakes/);
   });
 });

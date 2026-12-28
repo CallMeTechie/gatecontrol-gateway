@@ -5,6 +5,7 @@
 // Adressen nur aus RFC 5737.
 
 const { describe, it } = require('node:test');
+const { SH } = require('../src/platform/shell');
 const assert = require('node:assert/strict');
 const { normalizeHouse } = require('../src/house/config');
 const N = require('../src/house/net');
@@ -113,7 +114,7 @@ describe('keepalived', () => {
   it('eine Instanz: BACKUP, nopreempt, advert_int 1, Unicast mit Quellprüfung, Kennwort, Prüf- und Meldeskript', () => {
     for (const want of ['vrrp_instance GC_HOUSE {', 'state BACKUP', 'interface eth0', 'virtual_router_id 42', 'priority 150', 'advert_int 1', 'nopreempt',
       'unicast_src_ip 198.51.100.20', '        198.51.100.21', 'check_unicast_src', 'auth_type PASS', 'auth_pass Abc12345',
-      '198.51.100.10/24 dev eth0', 'script "/bin/sh /run/gc-house/check.sh"', 'notify "/bin/sh /run/gc-house/notify.sh"', 'enable_script_security']) {
+      '198.51.100.10/24 dev eth0', `script "${SH} /run/gc-house/check.sh"`, `notify "${SH} /run/gc-house/notify.sh"`, 'enable_script_security']) {
       assert.ok(conf.includes(want), want);
     }
   });
@@ -258,7 +259,7 @@ describe('Lastverteilung: keepalived mit zwei Instanzen', () => {
     const b = inst(c, 'GC_HOUSE_B');
     assert.ok(a.includes('virtual_router_id 42') && a.includes('198.51.100.10/24 dev eth0'));
     assert.ok(b.includes('virtual_router_id 43') && b.includes('198.51.100.11/24 dev eth0'));
-    for (const x of [a, b]) for (const want of ['state BACKUP', 'gc_house_ready', 'notify "/bin/sh /run/gc-house/notify.sh"', 'check_unicast_src', 'auth_pass Abc12345']) assert.ok(x.includes(want), want);
+    for (const x of [a, b]) for (const want of ['state BACKUP', 'gc_house_ready', `notify "${SH} /run/gc-house/notify.sh"`, 'check_unicast_src', 'auth_pass Abc12345']) assert.ok(x.includes(want), want);
   });
   it('gekreuzte Prioritäten: Gateway 1 bevorzugt A, Gateway 2 bevorzugt B', () => {
     const g1 = two(150, 100);

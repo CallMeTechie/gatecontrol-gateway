@@ -14,6 +14,7 @@
 //   nat      GC_HOUSE_NAT (aus POSTROUTING): MASQUERADE der Geräte, nur im Notbetrieb
 
 const { parseIpv4, assertIpv4, networkOf } = require('../uplink/net');
+const { SH } = require('../platform/shell');
 
 const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,15}$/;
 const AUTH_RE = /^[A-Za-z0-9]{8}$/;
@@ -186,9 +187,6 @@ function conntrackArgs(device) {
  *   preemptDelay 1…1000 → preempt_delay: es holt „seine“ Adresse (höhere Priorität) nach so vielen Sekunden zurück –
  *                         bei der Lastverteilung stellt sich so die normale Verteilung A/B wieder ein (Schritt 6)
  */
-// Skripte über /bin/sh: Docker hängt /run (tmpfs der Compose-Dateien) mit noexec ein. Direkt aufgerufen liefen sie nie,
-// und keepalived wertet ein Prüfskript, das sich nicht starten lässt, als bestanden.
-const SH = '/bin/sh';
 function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth, runDir, b = null, preemptDelay = 0 }) {
   assertIface(iface);
   assertPrefix(prefix);
