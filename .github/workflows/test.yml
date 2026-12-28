@@ -396,7 +396,7 @@ jobs:
         run: |
           sudo modprobe tun || true
           sudo modprobe wireguard || true
-          IMAGE=gc-home-test bash tests/live/home-start.sh
+          sudo IMAGE=gc-home-test bash tests/live/home-start.sh
 
   node-base:
     # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei

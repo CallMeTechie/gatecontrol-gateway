@@ -9,9 +9,12 @@
 #  3. Update mit deploy/update.sh aus einer lokalen Registry, danach wieder Neustart
 #  4. ohne read_only (eigene Compose-Datei): WG_DNS wirkt, beim Beenden kommt die alte resolv.conf zurück
 #
-# Aufruf: IMAGE=<Home-Image> [OLD_IMAGE=<Fassung vor dem Update>] tests/live/home-start.sh
+# Aufruf als root: IMAGE=<Home-Image> [OLD_IMAGE=<Fassung vor dem Update>] tests/live/home-start.sh
+# Auf dem Pi gehört alles root und update.sh läuft als root. Dateien eines anderen Benutzers kann das Gateway
+# nicht lesen (cap_drop ALL, ohne DAC_OVERRIDE) – es zeigt dann nur seine Einrichtungsseite und gilt als gesund.
 # Räumt alles wieder ab (Präfix gchome).
 set -u
+[ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen (sudo)" >&2; exit 2; }
 IMAGE="${IMAGE:-gatecontrol-gateway:local}"
 P=gchome
 LAN=192.168.77
@@ -40,15 +43,18 @@ hub() { docker exec "$P-hub" "$@"; }
 pi()  { docker exec "$P-pi" "$@"; }
 dc()  { docker compose -f "$DIR/docker-compose.yml" "$@"; }
 gwc() { dc ps -a -q gateway | head -1; }
-# healthy <Container>: gesund werden, ohne abzustürzen (höchstens 150 s)
+# Protokoll ohne Schlüssel und Tokens
+logs() { docker logs --tail "$2" "$1" 2>&1 | sed -E -e 's#[A-Za-z0-9+/]{42,43}=#***#g' -e 's#(gc_gw_)?[a-f0-9]{64}#***#g' | cut -c1-1500; }
+# healthy <Container>: gesund werden, ohne abzustürzen (höchstens 150 s) – und gekoppelt: die Verwaltungs-API
+# lauscht nur an der Tunnel-Adresse. Im Einrichtungsmodus wäre der Healthcheck auch grün.
 healthy() {
   local s i
   for ((i = 0; i < 50; i++)); do
     s="$(docker inspect -f '{{.State.Health.Status}} {{.RestartCount}}' "$1")"
-    case "$s" in "healthy 0") return 0 ;; *" 0") ;; *) break ;; esac
+    case "$s" in "healthy 0") docker exec "$1" wget -qO- -T 5 http://10.8.0.5:9876/api/health >/dev/null 2>&1 && return 0; s="$s, nicht gekoppelt"; break ;; *" 0") ;; *) break ;; esac
     sleep 3
   done
-  echo "  Zustand: $s"; docker logs --tail 15 "$1" 2>&1 | cut -c1-1500
+  echo "  Zustand: $s"; logs "$1" 25
   return 1
 }
 check() { if healthy "$2"; then ok "$1"; else bad "$1"; fi; }
@@ -106,6 +112,7 @@ echo "== Start ($old)"
 dc up -d gateway edge >/dev/null 2>&1 || bad "compose up"
 check "gesund" "$(gwc)"
 is "Handshake" handshake 0
+if pi sh -c 'ip -d link show gatecontrol0' | grep -q '^ *wireguard '; then echo "  WireGuard: Kernel"; else echo "  WireGuard: wireguard-go"; fi
 is "Verwaltungs-API durch den Tunnel" hub wget -qO- http://10.8.0.5:9876/api/health
 
 echo "== Update auf $IMAGE (deploy/update.sh)"
@@ -162,5 +169,6 @@ if $(test -r "$resolv" || echo sudo) grep -q 'Docker Engine' "$resolv"; then ok 
 docker start "$P-rw" >/dev/null
 check "zweiter Start gesund" "$P-rw"
 
+if [ "$fail" -gt 0 ]; then echo "== Protokoll des Gateways"; logs "$(gwc)" 60; echo "== ohne read_only"; logs "$P-rw" 40; fi
 echo "== Ergebnis: $pass OK, $fail FEHLT"
 [ "$fail" -eq 0 ]
