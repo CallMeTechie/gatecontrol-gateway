@@ -23,6 +23,7 @@
 const logger = require('../logger');
 const { readJson, writeJson } = require('../features/persist');
 const { runGuarded } = require('./guard');
+const { iptablesState } = require('./iptables');
 const P = require('./probes');
 const realSys = require('./sys');
 const uplinkPlatform = require('../uplink/platform');
@@ -66,12 +67,13 @@ class PlatformCheck {
    * oui(mac) → Hersteller | null
    * ownDhcp() → true, solange der eigene Kea läuft (DHCP-Rolle); runtime 'native'|'container'|null
    * onAddress(result) → das Ergebnis der Probe „feste Adresse“ an die DHCP-Rolle weitergeben
+   * iptables() → welche Fassung der Kernel kann (iptables.js)
    * haInfo() → Ausfallschutz der DHCP-Rolle (Rolle, läuft, Herzschlag); clockProbe() → { date } einer Zeitquelle
    */
   constructor({ io, uplink = null, lan = () => null, homeRouter = () => null, stateDir = null, sys = realSys, oui = null,
     now = Date.now, skip = parseSkip(process.env.GC_SELFTEST_SKIP), timeoutMs = PROBE_TIMEOUT_MS, rand = Math.random, informWaitMs = undefined,
-    ownDhcp = () => false, runtime = null, onAddress = null, addressRecheckMs = undefined, haInfo = () => null, clockProbe = null, hooksDir = undefined }) {
-    Object.assign(this, { io, uplink, lan, homeRouter, stateDir, sys, oui, now, skip, timeoutMs, rand, informWaitMs, ownDhcp, runtime, onAddress, addressRecheckMs, haInfo, clockProbe, hooksDir });
+    ownDhcp = () => false, runtime = null, onAddress = null, addressRecheckMs = undefined, haInfo = () => null, clockProbe = null, hooksDir = undefined, iptables = iptablesState }) {
+    Object.assign(this, { io, uplink, lan, homeRouter, stateDir, sys, oui, now, skip, timeoutMs, rand, informWaitMs, ownDhcp, runtime, onAddress, addressRecheckMs, haInfo, clockProbe, hooksDir, iptables });
     this.results = {};
     this.run = { at: null, durationMs: null, trigger: null, running: false };
     this.current = null;
@@ -145,7 +147,7 @@ class PlatformCheck {
       if (uplinkToo && this.uplink) {
         try { await this.uplink.runSelfTest(); } catch (err) { logger.warn({ err: err.message }, 'platform check: backup line self-test failed'); }
       }
-      const env = { sys: this.sys, lan, homeRouter, oui: this.oui, rand: this.rand, ownDhcp: this.ownDhcp, runtime: this.runtime, addressRecheckMs: this.addressRecheckMs, haInfo: this.haInfo, clockProbe: this.clockProbe, ...(this.hooksDir ? { hooksDir: this.hooksDir } : {}), ...(this.informWaitMs ? { waitMs: this.informWaitMs } : {}) };
+      const env = { iptables: this.iptables(), sys: this.sys, lan, homeRouter, oui: this.oui, rand: this.rand, ownDhcp: this.ownDhcp, runtime: this.runtime, addressRecheckMs: this.addressRecheckMs, haInfo: this.haInfo, clockProbe: this.clockProbe, ...(this.hooksDir ? { hooksDir: this.hooksDir } : {}), ...(this.informWaitMs ? { waitMs: this.informWaitMs } : {}) };
       for (const name of ORDER) {
         if (this.ac.signal.aborted) { this.results[name] = clean({ ok: null, reason: 'aborted' }); continue; }
         if (this.skip.has(name)) { this.results[name] = clean({ ok: null, reason: 'skipped' }); continue; }

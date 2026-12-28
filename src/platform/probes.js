@@ -143,7 +143,7 @@ async function forwardPolicyDrop(ctx, sys, iptBackend) {
   return !!(n.ok && /policy drop/i.test(n.stdout || ''));
 }
 
-async function routing(ctx, { sys }) {
+async function routing(ctx, { sys, iptables = null }) {
   const hints = [];
   const out = (o) => ({ backend: null, forward, policy: false, hints, ...o });
   // 1. ip_forward – nur lesen; ob er sich setzen ließe, ohne ihn zu setzen
@@ -158,6 +158,11 @@ async function routing(ctx, { sys }) {
   if (!route.ok && !/File exists/i.test(route.stderr || '')) return out({ ok: false, reason: classifyIp(route.stderr), detail: short(route.stderr) });
   // 3. NAT: MASQUERADE mit dem iptables des Gateways (nur in einer schon vorhandenen nat-Tabelle),
   //    sonst in einer eigenen nft-Prüftabelle
+  //    Kann der Kernel keines der beiden iptables des Images, hilft auch eine nft-Prüftabelle nicht: Haus-Failover,
+  //    Freigaben und das Limit der Notleitung brauchen iptables (iptables.js).
+  if (iptables && iptables.managed && iptables.ok === false) {
+    return out({ ok: false, reason: iptables.table === 'nat' ? 'no_nat' : 'no_iptables', policy: true, detail: short(iptables.error) });
+  }
   const nat = await natIptables(ctx, sys);
   let backend = nat.ok ? nat.backend : null;
   if (!backend && (await natNft(ctx)).ok) backend = 'nft';

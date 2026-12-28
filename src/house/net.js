@@ -186,6 +186,9 @@ function conntrackArgs(device) {
  *   preemptDelay 1…1000 → preempt_delay: es holt „seine“ Adresse (höhere Priorität) nach so vielen Sekunden zurück –
  *                         bei der Lastverteilung stellt sich so die normale Verteilung A/B wieder ein (Schritt 6)
  */
+// Skripte über /bin/sh: Docker hängt /run (tmpfs der Compose-Dateien) mit noexec ein. Direkt aufgerufen liefen sie nie,
+// und keepalived wertet ein Prüfskript, das sich nicht starten lässt, als bestanden.
+const SH = '/bin/sh';
 function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth, runDir, b = null, preemptDelay = 0 }) {
   assertIface(iface);
   assertPrefix(prefix);
@@ -223,7 +226,7 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
       '    track_script {',
       '        gc_house_ready',
       '    }',
-      `    notify "${runDir}/notify.sh"`,
+      `    notify "${SH} ${runDir}/notify.sh"`,
       '}',
       '',
     ];
@@ -239,7 +242,7 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
     '}',
     '',
     'vrrp_script gc_house_ready {',
-    `    script "${runDir}/check.sh"`,
+    `    script "${SH} ${runDir}/check.sh"`,
     '    interval 2',
     '    timeout 2',
     '    fall 2',

@@ -66,8 +66,10 @@ handshake() {
 }
 iface() { pi test -e /sys/class/net/gatecontrol0; }
 
-# iptables im Image ist die legacy-Fassung; ihre Module kann nur der Host laden (im Container fehlt modprobe)
-modprobe -a ip_tables iptable_filter iptable_nat iptable_mangle >/dev/null 2>&1
+# Module für iptables-legacy kann nur der Host laden. NO_LEGACY=1: ohne sie, wie auf dem Raspberry Pi ab Kernel 6.18
+if [ "${NO_LEGACY:-}" = 1 ]; then
+  if grep -q '^iptable_' /proc/modules; then echo "NO_LEGACY=1, aber die Module sind geladen" >&2; exit 2; fi
+else modprobe -a ip_tables iptable_filter iptable_nat iptable_mangle >/dev/null 2>&1; fi
 
 echo "== Aufbau"
 docker network create --subnet "$LAN.0/24" "$P-lan" >/dev/null || exit 1
@@ -109,6 +111,8 @@ sed -E -e "s#ghcr\.io/callmetechie/gatecontrol-gateway:latest#$REF:latest#" -e "
   -e "s#network_mode: host.*#network_mode: \"container:$P-pi\"#" \
   "$ROOT/rpi/rootfs/opt/gatecontrol-gateway/docker-compose.yml" >"$DIR/docker-compose.yml"
 
+# legacy <iptables-Argumente>: die legacy-Fassung direkt, egal welche das Gateway gewählt hat
+legacy() { docker exec "$(gwc)" /usr/local/bin/xtables-legacy-multi iptables -w "$@"; }
 old="${OLD_IMAGE:-$IMAGE}"
 docker tag "$old" "$REF:latest" && docker push -q "$REF:latest" >/dev/null || exit 1
 
@@ -118,6 +122,19 @@ check "gesund" "$(gwc)"
 is "Handshake" handshake 0
 if pi sh -c 'ip -d link show gatecontrol0' | grep -q '^ *wireguard '; then echo "  WireGuard: Kernel"; else echo "  WireGuard: wireguard-go"; fi
 is "Verwaltungs-API durch den Tunnel" hub wget -qO- http://10.8.0.5:9876/api/health
+
+rest=0
+if legacy -t nat -S >/dev/null 2>&1; then
+  # Reste einer Version, die noch legacy benutzt hat (1.67.6): eigene Ketten und die Umleitung der Freigabe – und eine
+  # fremde Regel, die bleiben muss
+  rest=1
+  legacy -N GC_HOUSE_FWD 2>/dev/null; legacy -I FORWARD 1 -j GC_HOUSE_FWD; legacy -A GC_HOUSE_FWD -s "$LAN.98/32" -j ACCEPT
+  legacy -t nat -A PREROUTING -d "$LAN.250" -p tcp --dport 445 -j REDIRECT --to-ports 14450
+  legacy -A INPUT -s 192.0.2.99/32 -j DROP
+  # Docker des Hosts arbeitet mit nf_tables und sperrt dort FORWARD: das Gateway muss dorthin wechseln
+  docker run --rm --user 0:0 --cap-add NET_ADMIN --network "container:$P-pi" --entrypoint /usr/sbin/xtables-nft-multi "$IMAGE" iptables -P FORWARD DROP \
+    || bad "FORWARD DROP (nf_tables)"
+fi
 
 if [ -z "${OLD_IMAGE:-}" ]; then
   echo "== Update auf eine Fassung, die beim Start abstürzt"
@@ -153,6 +170,13 @@ echo "== Programme mit echter Konfiguration"
 gw() { docker exec "$(gwc)" "$@"; }
 sleep "${SETTLE:-45}"
 is "Heimnetz: DNS-Filter sperrt" sh -c "docker exec $P-hub nslookup -type=a blocked.example.com $LAN.20 2>&1 | grep -q 'Address: 0.0.0.0'"
+fassung="$(gw iptables -V)"; echo "  $fassung"
+[ "${NO_LEGACY:-}" != 1 ] || is "ohne Module: iptables über nf_tables" grep -q nf_tables <<<"$fassung"
+if [ "$rest" = 1 ]; then
+  is "wechselt zu nf_tables" grep -q nf_tables <<<"$fassung"
+  is "Reste in der legacy-Fassung weg" not sh -c "docker exec $(gwc) /usr/local/bin/xtables-legacy-multi iptables-save | grep -E 'GC_|dport 445'"
+  is "fremde legacy-Regel bleibt" legacy -C INPUT -s 192.0.2.99/32 -j DROP
+fi
 is "keepalived läuft" gw pidof keepalived
 is "keepalived: Router-Adresse des Haus-Failovers liegt an" sh -c "docker exec $P-pi ip addr show dev eth0 | grep -q '$LAN.240/'"
 is "keepalived: Adresse der Freigabe liegt an" sh -c "docker exec $P-pi ip addr show dev eth0 | grep -q '$LAN.250/'"
