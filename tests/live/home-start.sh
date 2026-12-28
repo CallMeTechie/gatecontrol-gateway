@@ -65,6 +65,9 @@ handshake() {
 }
 iface() { pi test -e /sys/class/net/gatecontrol0; }
 
+# iptables im Image ist die legacy-Fassung; ihre Module kann nur der Host laden (im Container fehlt modprobe)
+modprobe -a ip_tables iptable_filter iptable_nat iptable_mangle >/dev/null 2>&1
+
 echo "== Aufbau"
 docker network create --subnet "$LAN.0/24" "$P-lan" >/dev/null || exit 1
 docker run -d --name "$P-reg" -p "$REG:5000" registry:2 >/dev/null || exit 1
@@ -147,8 +150,8 @@ is "Kea startet und vergibt Adressen" sh -c "for i in \$(seq 60); do docker comp
 if [ -n "${KEEP_OUT:-}" ]; then hub cat /run/hb.json >"$KEEP_OUT.hb.json"; docker logs "$(gwc)" >"$KEEP_OUT.log" 2>&1; dc logs edge dhcp >"$KEEP_OUT.side.log" 2>&1; fi
 
 echo "== Neustart und Beenden"
+before=$(date +%s); sleep 1
 docker restart -t 15 "$(gwc)" >/dev/null
-before=$(date +%s)
 check "nach dem Neustart gesund" "$(gwc)"
 is "neuer Handshake" handshake "$before"
 docker stop -t 15 "$(gwc)" >/dev/null

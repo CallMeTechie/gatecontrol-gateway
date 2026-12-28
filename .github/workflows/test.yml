@@ -392,6 +392,15 @@ jobs:
       - name: Home-Gateway bauen (amd64)
         env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
         run: docker build --build-arg GH_PACKAGES_TOKEN -t gc-home-test .
+      - name: Vergleich iptables-legacy 1.67.1 und neu, ohne und mit Modulen (einmalig)
+        env: { TOKEN: '${{ secrets.GITHUB_TOKEN }}' }
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u x --password-stdin || true
+          t() { for i in ghcr.io/callmetechie/gatecontrol-gateway:1.67.1 gc-home-test; do echo "== $1 $i"; docker run --rm --cap-add NET_ADMIN --entrypoint sh "$i" -c 'for x in filter nat; do iptables -t $x -S 2>&1 | head -n 2; done' || true; done; }
+          lsmod | grep -E '^ip_?table' || echo 'keine ip_tables-Module geladen'
+          t ohne-Module
+          sudo modprobe -a ip_tables iptable_filter iptable_nat
+          t mit-Modulen
       - name: Start, Update, Neustart und Beenden
         run: |
           sudo modprobe tun || true
