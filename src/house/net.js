@@ -14,6 +14,7 @@
 //   nat      GC_HOUSE_NAT (aus POSTROUTING): MASQUERADE der Geräte, nur im Notbetrieb
 
 const { parseIpv4, assertIpv4, networkOf } = require('../uplink/net');
+const { SH } = require('../platform/shell');
 
 const IFACE_RE = /^[A-Za-z0-9_.:@-]{1,15}$/;
 const AUTH_RE = /^[A-Za-z0-9]{8}$/;
@@ -223,7 +224,7 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
       '    track_script {',
       '        gc_house_ready',
       '    }',
-      `    notify "${runDir}/notify.sh"`,
+      `    notify "${SH} ${runDir}/notify.sh"`,
       '}',
       '',
     ];
@@ -239,7 +240,7 @@ function keepalivedConf({ iface, lanIp, vip, prefix, vrid, priority, peers, auth
     '}',
     '',
     'vrrp_script gc_house_ready {',
-    `    script "${runDir}/check.sh"`,
+    `    script "${SH} ${runDir}/check.sh"`,
     '    interval 2',
     '    timeout 2',
     '    fall 2',

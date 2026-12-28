@@ -234,9 +234,10 @@ FROM node-base
 # Gateways“) – Kea lädt sie nur, wenn der Server dem Gateway eine Rolle im Ausfallschutz gibt.
 # conntrack-tools (≈ 0,3 MB): Haus-Failover (docs/house-failover.md) – beim Wechsel Heimrouter ↔ LTE vergisst das
 # Gateway die Verbindungen der ausgewählten Geräte (`conntrack -D -s <Gerät>`), damit keine alte NAT-Zuordnung hängt.
+# iptables (≈ 1,9 MB): die Fassung über nf_tables; neue Kernel (Raspberry Pi OS ab 6.18) haben kein x_tables mehr.
 # hadolint ignore=DL3018
 RUN apk add --no-cache wireguard-tools iproute2 libcap tini keepalived iputils nftables poppler-utils font-liberation iw \
-      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 kea-hook-ha kea-hook-lease-cmds conntrack-tools && \
+      tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng kea-dhcp4 kea-hook-ha kea-hook-lease-cmds conntrack-tools iptables && \
     addgroup -S gateway && adduser -S -G gateway -H -s /sbin/nologin gateway && \
     mkdir -p /config /var/log/gateway && \
     chown -R gateway:gateway /var/log/gateway
@@ -263,14 +264,14 @@ COPY --chown=gateway:gateway package.json /app/package.json
 # Host-Teile des Raspberry-Pi-Images (gatecontrol-host-update liest sie nur aus dem Image, nie aus dem laufenden Container)
 COPY --from=rpi-host-bundle /out /opt/rpi-host-bundle
 
-# legacy iptables (statisch) — DSM-Kernel spricht nur x_tables, nicht nft.
+# iptables in zwei Fassungen: legacy (statisch, x_tables) für Synology DSM und alte Kernel, nf_tables (Paket iptables)
+# für neue. Der Aufruf `iptables` geht über native/gc-iptables.sh an die, die das Gateway beim Start gewählt hat
+# (src/platform/iptables.js).
 COPY --from=ipt-legacy /opt/ipt/sbin/xtables-legacy-multi /usr/local/bin/xtables-legacy-multi
-RUN ln -sf /usr/local/bin/xtables-legacy-multi /usr/local/bin/iptables \
- && ln -sf /usr/local/bin/xtables-legacy-multi /usr/local/bin/iptables-save \
- && ln -sf /usr/local/bin/xtables-legacy-multi /usr/local/bin/iptables-restore \
- && ln -sf /usr/local/bin/xtables-legacy-multi /usr/local/bin/ip6tables \
- && ln -sf /usr/local/bin/xtables-legacy-multi /usr/local/bin/ip6tables-restore \
- && iptables --version && ip6tables --version
+COPY --chmod=0755 native/gc-iptables.sh /usr/local/bin/gc-iptables
+RUN for n in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do ln -sf gc-iptables "/usr/local/bin/$n" || exit 1; done \
+ && iptables --version && ip6tables --version \
+ && GC_IPTABLES_BACKEND=nft iptables --version && GC_IPTABLES_BACKEND=nft ip6tables --version
 # nftables (apk) ist das bevorzugte Backend der Edge-Netzgrenze (docs/edge.md);
 # wo der Kernel kein nf_tables spricht (Synology DSM), greift legacy-iptables
 # mit Owner-Match (-m owner --uid-owner 61001, statisch eingebaut).

@@ -396,7 +396,37 @@ jobs:
         run: |
           sudo modprobe tun || true
           sudo modprobe wireguard || true
+          # erst ohne die Module für iptables-legacy (wie Raspberry Pi OS ab Kernel 6.18), dann mit ihnen und mit
+          # Resten einer Version, die legacy benutzt hat
+          sudo NO_LEGACY=1 IMAGE=gc-home-test bash tests/live/home-start.sh
           sudo IMAGE=gc-home-test bash tests/live/home-start.sh
+
+  home-pair:
+    # Zwei Home-Gateways im selben Heimnetz (Haus-Failover, Freigabe): zwei Raspberry Pi (iptables über nf_tables)
+    # und Raspberry Pi neben Synology (legacy). Übernahme, Rückkehr, Absturz, Netzausfall, Tunnel weg. Dazu
+    # house-live.js mit den Programmen des Images, auch der Weg über LTE.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Home-Gateway bauen (amd64)
+        env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+        run: docker build --build-arg GH_PACKAGES_TOKEN -t gc-home-test .
+      - name: zwei Raspberry Pi (nf_tables, Module für legacy nicht geladen)
+        run: |
+          sudo modprobe tun || true
+          sudo modprobe wireguard || true
+          sudo IMAGE=gc-home-test IPT1=nft IPT2=nft bash tests/live/home-pair.sh
+      - name: Raspberry Pi und Synology (nf_tables und legacy)
+        run: sudo IMAGE=gc-home-test IPT1=nft IPT2=legacy bash tests/live/home-pair.sh
+      - name: Weg über LTE mit den Programmen des Images
+        run: |
+          for c in "nft nft" "nft legacy" "legacy nft"; do
+            set -- $c
+            docker run --rm --init --privileged --user 0:0 --network none -e "GC_LIVE_BACKEND_1=$1" -e "GC_LIVE_BACKEND_2=$2" \
+              -v "$PWD:/w:ro" --tmpfs /tmp --entrypoint sh gc-home-test -c \
+              'mkdir /tmp/r && cp -r /w/src /w/tests /w/package.json /tmp/r/ && ln -s /app/node_modules /tmp/r/node_modules && cd /tmp/r && unshare -nm node tests/live/house-live.js'
+          done
 
   node-base:
     # Node-Basis des Gateway-Images (Dockerfile, target node-base) für alle drei

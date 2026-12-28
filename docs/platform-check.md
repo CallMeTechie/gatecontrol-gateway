@@ -114,6 +114,30 @@ Prüfadresse `192.0.2.252/32`.
 * Keine Änderung an compose-Datei, Pi-Image, nativem Installer. Fehlt ein Recht
   (`NET_RAW`, `NET_BIND_SERVICE`, `NET_ADMIN`), ist das der Grund.
 
+
+## iptables: nf_tables oder legacy
+
+Notleitung (Datenlimit, Zähler), Haus-Failover und die Umleitung der Freigaben (Port 445) setzen ihre Regeln mit
+`iptables`. Davon gibt es zwei Fassungen: *legacy* (x_tables) und die über *nf_tables*. Synology DSM und alte Kernel
+können nur legacy, Raspberry Pi OS ab Kernel 6.18 und andere neue Kernel nur noch nf_tables. Das Image enthält beide.
+
+Das Gateway wählt einmal beim Start (`src/platform/iptables.js`), bevor es Regeln setzt:
+
+1. Welche Fassung nutzt der Host (Docker, Firewall)? Diese zuerst, denn ein ACCEPT in der einen hebt eine Policy
+   DROP in der anderen nicht auf. Ohne Regeln des Hosts zuerst legacy.
+2. Probe mit echten Regeln (DROP, ICMP, Zähler, MASQUERADE, REDIRECT) in der eigenen Kette `GC_PROBE_IPT` in `filter`
+   und `nat`. Keine Kette springt sie an, sie wird sofort gelöscht. Scheitert die Probe, die andere Fassung.
+3. In der anderen Fassung entfernt es nur eigene Ketten (`GC_HOUSE_…`, `GC_UPLINK_…`, `GC_EDGE`, `GC_PROBE_…`) und die
+   Sprünge dorthin. Fremde Regeln bleiben.
+
+Die Wahl steht im Protokoll (`iptables: backend chosen`) und in `/run/gc-iptables`. `/usr/local/bin/iptables` reicht
+jeden Aufruf an die gewählte Fassung weiter, auch `docker exec … iptables -V`. `GC_IPTABLES=nft` oder `legacy` unter
+`environment` in der Compose-Datei erzwingt eine. Leere Tabellen `filter` und `nat` können nach der Probe bestehen
+bleiben. Kernel-Module lädt der Container nicht selbst; für nf_tables holt der Kernel sie bei Bedarf.
+
+Geht keine der beiden, meldet `routing` `ok: false` mit `no_nat` bzw. `no_iptables`, und das Haus-Failover bleibt aus.
+Nativ installiert (Proxmox-LXC) gilt das `iptables` der Distribution.
+
 ## Abschalten
 
 `GC_SELFTEST_SKIP` (Umgebung, z. B. `gateway.env`): `routing`, `vip`, `dhcp`,

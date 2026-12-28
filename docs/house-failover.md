@@ -78,7 +78,7 @@ keepalived von Scan-Egress (`/run/keepalived`). Getrennte PID-Dateien
 (über die PID-Datei, früher `pkill keepalived`).
 
 ```
-vrrp_script gc_house_ready { script "/run/gc-house/check.sh"; interval 2; fall 2; rise 2 }
+vrrp_script gc_house_ready { script "/bin/sh /run/gc-house/check.sh"; interval 2; fall 2; rise 2 }
 vrrp_instance GC_HOUSE {
     state BACKUP              # alle starten als BACKUP …
     nopreempt                 # … und ein zurückkehrendes Gateway nimmt die Adresse nicht zurück
@@ -88,10 +88,12 @@ vrrp_instance GC_HOUSE {
     authentication { auth_type PASS; auth_pass <8 Zeichen> }
     virtual_ipaddress { <vip>/<prefix> dev <LAN> }
     track_script { gc_house_ready }
-    notify "/run/gc-house/notify.sh"
+    notify "/bin/sh /run/gc-house/notify.sh"
 }
 ```
 
+* **Skripte über die Shell** (`src/platform/shell.js`): Docker hängt `/run` mit `noexec` ein, direkt
+  aufgerufen liefen sie nie. Auf Debian und Ubuntu ist es `/usr/bin/sh`.
 * **Prüfskript** `check.sh`: das Gateway schreibt alle 5 s `ok` nach
   `/run/gc-house/ready`. Fehlt es, steht `fail` drin (Fehler beim Wegwechsel)
   oder ist es älter als 30 s (Gateway-Prozess hängt), geht die Instanz in

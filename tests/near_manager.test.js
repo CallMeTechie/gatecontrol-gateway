@@ -119,3 +119,52 @@ describe('NearManager.apply', () => {
     assert.ok(pkill, 'expected the own keepalived (pid file) to be stopped');
   });
 });
+
+describe('NearManager: Umleitung, Beenden, Tunnelprüfung', () => {
+  const mk = (over = {}) => {
+    const calls = [];
+    const dropped = [];
+    const io = { writeFile: async () => {}, chmod: async () => {}, mkdir: async () => {}, exec: async (bin, args) => { calls.push([bin, ...args].join(' ')); return (over[bin] && over[bin](args)) || { ok: true, stdout: '' }; } };
+    return { calls, dropped, m: new NearManager({ io, iface: 'eth0', selfLanIp: '192.168.2.150', hubTunnelIp: '10.8.0.1', dropFromOther: async (t, a) => { dropped.push([t, ...a].join(' ')); } }) };
+  };
+  const R = { id: 7, vip_ip: '192.168.2.250', vip_prefix: 24, lan_listen_port: 14450, near_peers: ['192.168.2.151'] };
+
+  it('Umleitung lässt sich nicht setzen: gemeldet in getStatus; geht sie später, wieder gut', async () => {
+    let broken = true;
+    const { m } = mk({ iptables: (a) => ({ ok: !a.includes('-C') && !broken, stdout: '', stderr: "can't initialize iptables table `nat'" }) });
+    await m.apply([R]);
+    assert.equal((await m.getStatus([R])).redirect, false);
+    broken = false;
+    await m.apply([R]);
+    assert.equal((await m.getStatus([R])).redirect, true);
+  });
+
+  it('neu gesetzt: dieselbe Regel verschwindet aus der anderen iptables-Fassung', async () => {
+    const { m, dropped } = mk({ iptables: (a) => ({ ok: !a.includes('-C'), stdout: '' }) });
+    await m.apply([R]);
+    assert.ok(dropped[0].includes('-D PREROUTING -d 192.168.2.250'));
+  });
+
+  it('Beenden: keepalived aus, liegen gebliebene Adresse weg, danach kein neuer Start', async () => {
+    const { m, calls } = mk({ ip: (a) => (a.includes('show') ? { ok: true, stdout: '2: eth0 inet 192.168.2.150/24 brd x\n2: eth0 inet 192.168.2.250/24 scope global secondary eth0' } : { ok: true, stdout: '' }) });
+    await m.apply([R]);
+    calls.length = 0;
+    await m.stop();
+    assert.ok(calls.some((c) => /kill "\$p"/.test(c)));
+    assert.ok(calls.includes('ip -4 addr del 192.168.2.250/24 dev eth0'));
+    assert.ok(!calls.some((c) => c.includes('192.168.2.150/24')));
+    calls.length = 0;
+    await m.apply([R]);
+    assert.equal(calls.length, 0);
+  });
+
+  it('Prüfskript über /bin/sh (noexec auf /run), Handshake zählt nur, wenn der Server nie auf Ping antwortete', () => {
+    const p = mk().m.plan([R]);
+    const { SH, shellPath } = require('../src/platform/shell');
+    assert.ok(p.conf.includes(`script "${SH} /run/keepalived/health.sh"`));
+    // keepalived lehnt Pfade mit einem verlinkten Ordner ab: Debian/Ubuntu (/bin → /usr/bin) und Alpine
+    assert.equal(shellPath(() => '/usr/bin'), '/usr/bin/sh');
+    assert.equal(shellPath((d) => d), '/bin/sh');
+    assert.match(p.healthScript, /\[ -e "\$seen" \] && exit 1\nlast=\$\(wg show gatecontrol0 latest-handshakes/);
+  });
+});

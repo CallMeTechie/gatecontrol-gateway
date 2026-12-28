@@ -35,6 +35,7 @@ const { createVpnStatusServer } = require('../setup/vpnHttps');
 const { createStatusPageRouter } = require('../api/routes/statusPage');
 const { createMqttRouter } = require('../api/routes/mqtt');
 const { makeReporter } = require('../features/reporter');
+const { chooseIptables, dropFromOther } = require('../platform/iptables');
 const { UpdateReporter } = require('../update/report');
 const path = require('node:path');
 
@@ -71,6 +72,9 @@ async function bootstrap(opts = {}) {
   const envPath = opts.envPath || DEFAULT_ENV_PATH;
   const config = opts.config || loadConfig(envPath);
   logger.info({ tunnelIp: config.tunnelIp, apiPort: config.apiPort, proxyPort: config.proxyPort }, 'Starting GateControl Home Gateway');
+
+  // Fassung von iptables wählen, die der Kernel kann – vor allem, was Regeln setzt (edge, Notleitung, Haus-Failover, Freigaben)
+  await chooseIptables();
 
   // Heimnetz-Module: in init() angelegt, von den übrigen Erweiterungen genutzt
   let edgeLink, egressMgr, nearMgr, scanMgr, featureMgr, uplinkMgr, dhcpMgr, platformCheck, houseMgr, vpnCert, brokerMqtt, mdnsName;
@@ -110,6 +114,7 @@ async function bootstrap(opts = {}) {
       const HUB_TUNNEL_IP = process.env.GC_HUB_TUNNEL_IP || '10.8.0.1';
       nearMgr = new NearManager({
         io: nearIO,
+        dropFromOther,
         iface: _primarySubnet?.iface || 'eth0',     // eth0 nur als Last-Resort-Fallback
         selfLanIp: _primaryLanIp(_gwIp),
         peerLanIps: [],                              // fallback only; server delivers near_peers per-route inside egress_routes

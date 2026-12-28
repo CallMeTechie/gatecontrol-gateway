@@ -7,6 +7,9 @@
 //   sudo unshare -nm node tests/live/house-live.js
 //   sudo unshare -nm env GC_LIVE_IPTABLES=iptables-legacy node tests/live/house-live.js
 //
+// Im Image des Gateways (dort reicht native/gc-iptables.sh an die gewählte Fassung weiter) je Gateway eine andere,
+// z. B. Raspberry Pi neben Synology: GC_LIVE_BACKEND_1=nft GC_LIVE_BACKEND_2=legacy
+//
 // Aufbau (RFC 5737): Heimnetz 198.51.100.0/24 auf der Brücke br0 – Heimrouter .1, Gateway 1 .20, Gateway 2 .21,
 // ein Gerät .50 mit der Router-Adresse .10 als Default; der Ersatzrouter hängt mit 192.0.2.1/24 am selben Switch
 // (Variante A), die Gateways haben dort wie bei der Notleitung je eine zweite Adresse (.254, .253).
@@ -61,6 +64,9 @@ const bin = path.join(tmp, 'bin');
 fs.mkdirSync(bin);
 if (IPT !== 'iptables') fs.symlinkSync(sh('sh', ['-c', `command -v ${IPT}`]).trim(), path.join(bin, 'iptables'));
 const PATHX = `${bin}:${process.env.PATH}`;
+/** Fassung von iptables eines Gateways (nur im Image): Variable für native/gc-iptables.sh */
+const backendOf = (ns) => process.env[`GC_LIVE_BACKEND_${String(ns).replace('hgw', '')}`] || '';
+const iptEnv = (ns) => `PATH=${PATHX} GC_IPTABLES_BACKEND=${backendOf(ns)}`;
 
 // ─── Netz ────────────────────────────────────────────────────────────────
 sh('mount', ['-t', 'sysfs', 'none', '/sys']);
@@ -122,7 +128,7 @@ function fetchFromClient() {
 function snapshot(ns) {
   // iptables: nur Regeln und eigene Ketten (leere eingebaute Tabellen dürfen bleiben – legacy lädt sie beim ersten Zugriff)
   const save = IPT === 'iptables' ? 'iptables-save' : 'iptables-legacy-save';
-  const ipt = nsx(ns, 'sh', ['-c', `${save} 2>/dev/null || true`]).split('\n').filter((l) => /^-A /.test(l) || /^:GC_/.test(l)).sort().join('\n');
+  const ipt = nsx(ns, 'sh', ['-c', `GC_IPTABLES_BACKEND=${backendOf(ns)} ${save} 2>/dev/null || true`]).split('\n').filter((l) => /^-A /.test(l) || /^:GC_/.test(l)).sort().join('\n');
   return {
     rules: nsx(ns, 'ip', ['-4', 'rule', 'show']),
     routes: nsx(ns, 'ip', ['-4', 'route', 'show', 'table', 'all']),
@@ -140,7 +146,7 @@ function startNode(k) {
   g.run = `/run/gchouse/gw${k}`;
   const p = spawn('ip', ['netns', 'exec', g.ns, process.execPath, path.join(__dirname, 'house-node.js')], {
     stdio: ['pipe', 'pipe', 'inherit'],
-    env: { ...process.env, PATH: PATHX, GC_LIVE_IFACE: 'e0', GC_LIVE_LAN_IP: g.ip, GC_LIVE_CIDR: `${LAN}.0/24`, GC_LIVE_STATE: g.state, GC_HOUSE_RUN_DIR: g.run, GC_LIVE_FAST_TICK: '1000', LOG_LEVEL: 'warn' },
+    env: { ...process.env, PATH: PATHX, GC_IPTABLES_BACKEND: backendOf(g.ns), GC_LIVE_IFACE: 'e0', GC_LIVE_LAN_IP: g.ip, GC_LIVE_CIDR: `${LAN}.0/24`, GC_LIVE_STATE: g.state, GC_HOUSE_RUN_DIR: g.run, GC_LIVE_FAST_TICK: '1000', LOG_LEVEL: 'warn' },
   });
   g.proc = p;
   g.waiting = new Map();
@@ -168,7 +174,7 @@ const keepalivedPid = (k) => { try { return Number(fs.readFileSync(path.join(GW[
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (_e) { return false; } };
 
 (async () => {
-  console.log(`keepalived: ${sh('sh', ['-c', 'keepalived --version 2>&1']).split('\n')[0] || '?'} · ${sh('sh', ['-c', `PATH=${PATHX} iptables -V`]).trim()}`);
+  console.log(`keepalived: ${sh('sh', ['-c', 'keepalived --version 2>&1']).split('\n')[0] || '?'} · ${sh('sh', ['-c', `PATH=${PATHX} iptables -V`]).trim()}${backendOf(1) ? ` · Gateway 1: ${backendOf(1)}, Gateway 2: ${backendOf(2)}` : ''}`);
   await new Promise((r) => srv.stdout.once('data', r));
   const before = { 1: snapshot('hgw1'), 2: snapshot('hgw2') };
   for (const k of Object.keys(GW)) await startNode(k);
@@ -187,10 +193,10 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (_e) {
   assert.equal((await tel(B)).telemetry.holds, false, 'genau ein Gateway hält die Adresse');
   assert.equal(nsx(nsM, 'cat', ['/proc/sys/net/ipv4/ip_forward']).trim(), '1', 'ip_forward eingeschaltet');
   assert.equal(await until('Gerät → Server über den Heimrouter', async () => { const r = await fetchFromClient(); return r === '203.0.113.1' ? r : null; }), '203.0.113.1');
-  const red = nsx(nsM, 'sh', ['-c', `PATH=${PATHX} iptables -w -n -v -x -L GC_HOUSE_OUT`]);
+  const red = nsx(nsM, 'sh', ['-c', `${iptEnv(nsM)} iptables -w -n -v -x -L GC_HOUSE_OUT`]);
   assert.ok(/^\s*[1-9]\d*\s+\d+\s+DROP/m.test(red), `ICMP-Redirects verworfen:\n${red}`);
   assert.equal(nsx(nsM, 'ip', ['-4', 'rule', 'show']).includes('7309'), false, 'normal: keine Regeln der Tabelle haus');
-  assert.equal(nsx(nsM, 'sh', ['-c', `PATH=${PATHX} iptables -w -t nat -S GC_HOUSE_NAT`]).includes('MASQUERADE'), false, 'normal: kein NAT');
+  assert.equal(nsx(nsM, 'sh', ['-c', `${iptEnv(nsM)} iptables -w -t nat -S GC_HOUSE_NAT`]).includes('MASQUERADE'), false, 'normal: kein NAT');
   console.log(`ok 1 – Gateway ${M} hält die Router-Adresse (Priorität ${GW[M].prio}), das Gerät geht über den Heimrouter, Redirects verworfen`);
 
   // 2. Festnetz weg → Notleitung aktiv → Weg über LTE mit MASQUERADE
@@ -201,7 +207,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (_e) {
   assert.equal(await until('Gerät → Server über LTE', async () => { const r = await fetchFromClient(); return r === '203.0.113.2' ? r : null; }), '203.0.113.2');
   console.log(`   Umschalten des Hauses nach ${((Date.now() - t2) / 1000).toFixed(1)} s (Takt 1 s; im Gateway ≤ 5 s nach der Notleitung)`);
   assert.ok(nsx(nsM, 'ip', ['-4', 'rule', 'show']).includes(`from ${CLIENT} iif e0 lookup 7310`), 'Regel der Tabelle haus');
-  assert.ok(nsx(nsM, 'sh', ['-c', `PATH=${PATHX} iptables -w -t nat -S GC_HOUSE_NAT`]).includes('MASQUERADE'), 'NAT im Notbetrieb');
+  assert.ok(nsx(nsM, 'sh', ['-c', `${iptEnv(nsM)} iptables -w -t nat -S GC_HOUSE_NAT`]).includes('MASQUERADE'), 'NAT im Notbetrieb');
   await until('Zähler über LTE', async () => { await send(M, { cmd: 'tick' }); const t = (await tel(M)).telemetry; return t.bytes.today > 0 && t.devBytes[0] > 0; });
   assert.ok((await tel(M)).events.some((e) => e.kind === 'house_path' && e.path === 'lte'), 'Ereignis house_path lte');
   console.log('ok 2 – Festnetz weg: das Gerät geht über den Ersatzrouter (MASQUERADE), Zähler zählen');
@@ -263,7 +269,9 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (_e) {
   try {
     for (const k of Object.keys(GW)) {
       console.error(`gw${k}:`, nsx(GW[k].ns, 'ip', ['-4', '-o', 'addr', 'show', 'dev', 'e0']).trim().replace(/\s+/g, ' '));
-      console.error(`gw${k} state:`, fs.readFileSync(path.join(GW[k].run, 'state'), 'utf8').trim());
+      try { console.error(`gw${k} state:`, fs.readFileSync(path.join(GW[k].run, 'state'), 'utf8').trim()); } catch (_e) { console.error(`gw${k}: keine Meldung von keepalived (notify.sh lief nicht)`); }
+      // lehnt keepalived die Skripte ab (enable_script_security)? Die Prüfung der Konfiguration sagt, warum
+      console.error(nsx(GW[k].ns, 'sh', ['-c', `keepalived -t -l -f ${GW[k].run}/keepalived.conf 2>&1; ls -ldL / /usr /bin /usr/bin /bin/sh ${GW[k].run}; ls -l /bin/sh; true`]));
     }
   } catch (_e) { /* Diagnose */ }
   try { for (const k of Object.keys(GW)) if (GW[k].proc) GW[k].proc.kill(); srv.kill(); } catch (_e) { /* weg */ }
