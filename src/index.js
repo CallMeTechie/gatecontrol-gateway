@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const logger = require('./core/logger');
 const wireguard = require('./core/wireguard');
-const { resolveProfile, parseEnvFile } = require('./core/config');
+const { resolveProfile, parseEnvFile, loadConfig } = require('./core/config');
 
 // Safety net: an unhandled promise rejection — e.g. an async EventEmitter
 // listener that rejects (TcpProxyManager.setRoutes failing to bind during a
@@ -57,6 +57,15 @@ function startSetupPage() {
     allowedHosts: (process.env.GC_SETUP_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
   });
   return { controller, server };
+}
+
+/** Scheitert der Start während eines Updates, sagt dieses Gateway GateControl noch selbst, warum (src/update/report.js). */
+async function reportStartFailure(err, config) {
+  let cfg = config;
+  if (!cfg) { try { cfg = loadConfig(ENV_PATH); } catch { cfg = null; } }
+  const { makeReporter } = require('./features/reporter');
+  const post = cfg && cfg.serverUrl && cfg.apiToken ? makeReporter({ serverUrl: cfg.serverUrl, apiToken: cfg.apiToken, timeoutMs: 5000 }).post : null;
+  await require('./update/report').noteStartFailure({ stateDir: STATE_DIR, err, version: require('../package.json').version, config: cfg, post });
 }
 
 let shutdownFn = null;
@@ -152,11 +161,9 @@ async function mainHome() {
     logger.info('Gateway running');
   } catch (err) {
     logger.fatal({ err: err.message, stack: err.stack }, 'Bootstrap failed — exiting');
-    if (setup) {
-      // die Seite sagt noch kurz, was los ist; der Dienst startet das Gateway neu
-      setup.controller.hooks.startFailed();
-      await new Promise((r) => setTimeout(r, 3000));
-    }
+    // die Seite sagt noch kurz, was los ist; der Dienst startet das Gateway neu
+    if (setup) setup.controller.hooks.startFailed();
+    await Promise.all([reportStartFailure(err, config), setup ? new Promise((r) => setTimeout(r, 3000)) : null]);
     process.exit(1);
   }
 

@@ -133,7 +133,27 @@ If the new container fails its health check within `GC_GW_HEALTH_CEILING` second
 
 On the next **successful** update the rollback override file is deleted, and the pinned digest is no longer in effect.
 
+The previous image is also kept under the local tag `gatecontrol-gateway:rollback`; it is used when the registry cannot be reached during the rollback.
+
 If no previous digest is available (e.g. the image was built locally and never pushed), rollback is skipped and only the failure is logged.
+
+### Bericht nach einem gescheiterten Update
+
+Scheitert ein Update, hält `update.sh` **vor** dem Rollback fest, woran es lag, in `gateway-state/update-report` (0600, höchstens 48 KB): Phase, Grund, Exit-Code, Neustarts, OOM-Kennzeichen, die letzten 80 Protokollzeilen des neuen Containers, die Ausgaben des Healthchecks, die Ausgabe von `update.sh` (ohne Fortschritt des Downloads), freier Platz und Arbeitsspeicher. Das wieder laufende Gateway sendet ihn einmal an GateControl (`POST /api/v1/gateway/update-report`, höchstens 16 000 Zeichen Protokoll).
+
+| Grund (`reason`) | Bedeutung |
+|---|---|
+| `pull_failed` | Download gescheitert, die alte Fassung läuft weiter (kein Rollback nötig, `last-pull` jetzt `ok:false`) |
+| `no_space` | kein Speicherplatz |
+| `up_failed` | Container ließ sich nicht anlegen (`docker compose up`) |
+| `start_crash` | die neue Fassung beendet sich beim Start |
+| `unhealthy` / `health_timeout` | sie läuft, wird aber nicht gesund |
+| `out_of_memory` | der Kernel hat sie wegen Speichermangel beendet |
+| `interrupted` | das Zeitlimit des Dienstes (20 Min.) lief ab |
+
+Schwärzung: `update.sh` entfernt Schlüssel, Tokens und Kennwörter, das Gateway vor dem Senden zusätzlich die Werte der eigenen `gateway.env`, den Namen des Servers, Domains in Adressen und öffentliche IP-Adressen (`src/update/redact.js`).
+
+**Wo noch eine ältere `update.sh` liegt** (Synology und Linux ohne Host-Updater, Pi beim ersten Update auf diese Fassung), leitet das Gateway den Grund aus `gateway-state/update.log` ab, soweit er dort steht. Außerdem meldet ein Gateway, das während eines Updates beim Start scheitert, seinen Fehler gleich selbst (und legt ihn in `gateway-state/start-failure.json` ab). Das wirkt auch, wenn danach eine Fassung läuft, die diesen Bericht nicht kennt.
 
 ---
 

@@ -34,6 +34,8 @@ const { VpnCertManager } = require('../vpncert/vpnCert');
 const { createVpnStatusServer } = require('../setup/vpnHttps');
 const { createStatusPageRouter } = require('../api/routes/statusPage');
 const { createMqttRouter } = require('../api/routes/mqtt');
+const { makeReporter } = require('../features/reporter');
+const { UpdateReporter } = require('../update/report');
 const path = require('node:path');
 
 const DEFAULT_ENV_PATH = process.env.GATEWAY_ENV_PATH || '/config/gateway.env';
@@ -73,6 +75,11 @@ async function bootstrap(opts = {}) {
   // Heimnetz-Module: in init() angelegt, von den übrigen Erweiterungen genutzt
   let edgeLink, egressMgr, nearMgr, scanMgr, featureMgr, uplinkMgr, dhcpMgr, platformCheck, houseMgr, vpnCert, brokerMqtt, mdnsName;
   let vpnStatus = null; // Statusseite im VPN
+  // Bericht nach einem gescheiterten Update (docs/auto-update.md)
+  const updateReporter = new UpdateReporter({
+    stateDir: config.stateDir, config, version: require('../../package.json').version, logger,
+    post: makeReporter({ serverUrl: config.serverUrl, apiToken: config.apiToken }).post,
+  });
 
   const ext = {
     // 1b. Edge-Container (optional, docs/edge.md): Gateway-Socket für den
@@ -317,6 +324,7 @@ async function bootstrap(opts = {}) {
       // every heartbeat; server persists the whole payload into
       // gateway_meta.last_health and the admin UI pulls what it needs.
       health.telemetry = collectTelemetry();
+      updateReporter.tick(); // wirft nie, wartet nicht
       // null until the name answers; an older server ignores the field
       try { health.telemetry.mdns_name = mdnsName.current(); } catch (_e) { health.telemetry.mdns_name = null; }
       health.telemetry.scan_egress_listeners = egressMgr.getStatus();

@@ -102,7 +102,8 @@ function createSetupController({
   function load() {
     let raw;
     try { raw = fs.readFileSync(envPath, 'utf8'); } catch (err) {
-      logger.warn({ path: envPath, code: err.code }, 'No readable gateway.env — setup mode');
+      if (err.code === 'ENOENT') logger.warn({ path: envPath, code: err.code }, 'No readable gateway.env — setup mode');
+      else logger.error({ path: envPath, code: err.code }, 'gateway.env exists but is not readable — setup mode. It must belong to the user of the container (root): sudo chown root:root gateway.env');
       return null;
     }
     try {

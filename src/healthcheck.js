@@ -28,8 +28,13 @@ try {
     else if (k === 'GC_API_PORT') port = Number(v) || port;
     else if (k === 'GC_PROFILE' && !profile) profile = v;
   }
-} catch {
+} catch (err) {
   ip = undefined;
+  // da, aber nicht lesbar (z. B. falscher Eigentümer): das Gateway kann nicht arbeiten. Nur „fehlt“ heißt Einrichtung.
+  if (err.code !== 'ENOENT') {
+    console.log(`gateway.env is not readable (${err.code}): it must belong to the user of the container (root)`);
+    process.exit(1);
+  }
 }
 
 let url = `http://${ip}:${port}/api/health`;
