@@ -3,7 +3,7 @@
   "testRunner": "tap",
   "tap": {
     "testFiles": ["tests/**/*.test.js"],
-    "nodeArgs": ["--test-reporter=tap", "--test-force-exit", "-r", "{{hookFile}}", "{{testFile}}"],
+    "nodeArgs": ["--test-reporter=tap", "--test-force-exit", "--test-timeout=120000", "-r", "{{hookFile}}", "{{testFile}}"],
     "forceBail": true
   },
   "coverageAnalysis": "perTest",
@@ -17,6 +17,7 @@
   ],
   "thresholds": { "high": 90, "low": 80, "break": 45 },
   "timeoutMS": 10000,
+  "dryRunTimeoutMinutes": 10,
   "concurrency": 4,
   "reporters": ["progress", "html", "clear-text"]
 }

@@ -463,6 +463,8 @@ jobs:
     # erreichen (statt der ganzen Suite mit ffmpeg/LibreOffice/OCR je Mutant). Die ganze
     # Suite läuft einmal im Probelauf; dafür bleiben die Programme unten installiert.
     # Ein Lauf dauert so wenige Minuten; das Zeitlimit fängt Hänger ab, bevor der Runner verhungert.
+    # Der Probelauf braucht sonst gut 2 Min. (Grenze 10); ein Test, der hängt, scheitert nach 2 Min. mit
+    # seinem Namen (--test-timeout) statt den ganzen Probelauf ohne Hinweis aufzuhalten.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: unit
