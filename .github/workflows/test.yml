@@ -401,6 +401,37 @@ jobs:
           sudo NO_LEGACY=1 IMAGE=gc-home-test bash tests/live/home-start.sh
           sudo IMAGE=gc-home-test bash tests/live/home-start.sh
 
+  home-start-arm64:
+    # Dasselbe auf einem echten arm64-Rechner, der Plattform des Raspberry Pi: Bau, Start, Update, Absturz, Neustart
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Home-Gateway bauen (arm64)
+        env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+        run: docker build --build-arg GH_PACKAGES_TOKEN -t gc-home-test .
+      - name: Start, Update, Neustart und Beenden
+        run: |
+          uname -m; docker run --rm --entrypoint node gc-home-test -p process.arch | grep -x arm64
+          sudo modprobe tun || true
+          sudo modprobe wireguard || true
+          sudo NO_LEGACY=1 IMAGE=gc-home-test bash tests/live/home-start.sh
+
+  image-armv7:
+    # Das Home-Image für linux/arm/v7 wie im Release unter QEMU bauen: was dort nicht geht, fällt sonst erst nach dem
+    # Bump auf. QEMU kennt nf_tables nicht – die Wahl der iptables-Fassung muss auch dann ohne Absturz enden.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Home-Gateway bauen (arm/v7)
+        env: { GH_PACKAGES_TOKEN: '${{ secrets.GH_PACKAGES_TOKEN }}' }
+        run: docker buildx build --platform linux/arm/v7 --build-arg GH_PACKAGES_TOKEN --load -t gc-home-armv7 .
+      - name: Programme und Wahl der iptables-Fassung
+        run: IMAGE=gc-home-armv7 PLATFORM=linux/arm/v7 bash tests/live/image-smoke.sh
+
   home-pair:
     # Zwei Home-Gateways im selben Heimnetz (Haus-Failover, Freigabe): zwei Raspberry Pi (iptables über nf_tables)
     # und Raspberry Pi neben Synology (legacy). Übernahme, Rückkehr, Absturz, Netzausfall, Tunnel weg. Dazu

@@ -269,9 +269,14 @@ COPY --from=rpi-host-bundle /out /opt/rpi-host-bundle
 # (src/platform/iptables.js).
 COPY --from=ipt-legacy /opt/ipt/sbin/xtables-legacy-multi /usr/local/bin/xtables-legacy-multi
 COPY --chmod=0755 native/gc-iptables.sh /usr/local/bin/gc-iptables
+# Prüfung im Bau: legacy nennt seine Version. Die nf_tables-Fassung öffnet schon für `--version` die Verbindung zum
+# Kernel; QEMU (arm/v7 im Release) kennt sie nicht. „Failed to initialize nft“ zeigt aber, dass Programm und
+# Bibliotheken geladen sind – fehlt etwas davon, steht dort ein Ladefehler, und der Bau bricht ab. Dazu die
+# Erweiterungen der Regeln, die das Gateway setzt.
 RUN for n in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do ln -sf gc-iptables "/usr/local/bin/$n" || exit 1; done \
  && iptables --version && ip6tables --version \
- && GC_IPTABLES_BACKEND=nft iptables --version && GC_IPTABLES_BACKEND=nft ip6tables --version
+ && for n in iptables ip6tables; do o="$(GC_IPTABLES_BACKEND=nft $n --version 2>&1)"; echo "$o"; case "$o" in *"(nf_tables)"*|*"Failed to initialize nft"*) ;; *) exit 1 ;; esac; done \
+ && for x in libxt_tcp libxt_udp libipt_icmp libxt_hashlimit libxt_owner libxt_MASQUERADE libxt_REDIRECT; do ls "/usr/lib/xtables/$x.so" || exit 1; done
 # nftables (apk) ist das bevorzugte Backend der Edge-Netzgrenze (docs/edge.md);
 # wo der Kernel kein nf_tables spricht (Synology DSM), greift legacy-iptables
 # mit Owner-Match (-m owner --uid-owner 61001, statisch eingebaut).

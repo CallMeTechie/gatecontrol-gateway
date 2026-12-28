@@ -327,6 +327,7 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64, linux/arm/v7]
     steps:
+      - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -342,6 +343,7 @@ jobs:
           docker pull --platform "$PLATFORM" "$IMAGE"
           # Override entrypoint — real entrypoint needs /config/gateway.env which we don't have
           docker run --rm --platform "$PLATFORM" --entrypoint node "$IMAGE" -e "console.log('ok')"
+          bash tests/live/image-smoke.sh
 
   # Raspberry-Pi-Image (pi-gen, ~45-60 min auf nativem arm64-Runner) — nur wenn
   # wirklich ein Release entstanden ist. Läuft als eigener Job hier im Release-
