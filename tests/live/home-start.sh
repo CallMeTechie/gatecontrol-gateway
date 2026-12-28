@@ -6,7 +6,8 @@
 #
 #  1. Start: gesund ohne Neustart, Tunnel mit Handshake, Server und alle Programme erreichbar
 #  2. Neustart des Containers: wieder gesund; Beenden: Tunnel und seine Dateien sind weg
-#  3. Update mit deploy/update.sh aus einer lokalen Registry, danach wieder Neustart
+#  3. Update mit deploy/update.sh aus einer lokalen Registry: erst auf eine Fassung, die beim Start abstürzt
+#     (Rollback, Grund und Protokoll kommen beim Server an), dann auf die richtige, danach wieder Neustart
 #  4. ohne read_only (eigene Compose-Datei): WG_DNS wirkt, beim Beenden kommt die alte resolv.conf zurück
 #
 # Aufruf als root: IMAGE=<Home-Image> [OLD_IMAGE=<Fassung vor dem Update>] tests/live/home-start.sh
@@ -33,7 +34,7 @@ cleanup() {
   [ -f "$DIR/docker-compose.yml" ] && docker compose -f "$DIR/docker-compose.yml" down -v -t 5 >/dev/null 2>&1
   docker rm -f -v "$P-rw" "$P-pi" "$P-hub" "$P-reg" >/dev/null 2>&1
   docker network rm "$P-lan" >/dev/null 2>&1
-  docker image rm "$REF:latest" "$P-next" >/dev/null 2>&1
+  docker image rm "$REF:latest" "$P-next" "$P-kaputt" gatecontrol-gateway:rollback >/dev/null 2>&1
   docker run --rm -v "$DIR:/d" --entrypoint sh "$IMAGE" -c 'rm -rf /d/* /d/.[!.]*' >/dev/null 2>&1
   rm -rf "$DIR"
 }
@@ -117,6 +118,22 @@ check "gesund" "$(gwc)"
 is "Handshake" handshake 0
 if pi sh -c 'ip -d link show gatecontrol0' | grep -q '^ *wireguard '; then echo "  WireGuard: Kernel"; else echo "  WireGuard: wireguard-go"; fi
 is "Verwaltungs-API durch den Tunnel" hub wget -qO- http://10.8.0.5:9876/api/health
+
+if [ -z "${OLD_IMAGE:-}" ]; then
+  echo "== Update auf eine Fassung, die beim Start abstürzt"
+  printf 'FROM %s\nUSER 0:0\nRUN printf "#!/bin/sh\\necho absichtlich kaputt >&2\\nexit 1\\n" > /usr/bin/wg-quick\n' "$IMAGE" | docker build -q -t "$P-kaputt" - >/dev/null || exit 1
+  docker tag "$P-kaputt" "$REF:latest" && docker push -q "$REF:latest" >/dev/null || exit 1
+  docker tag "$old" "$REF:latest"
+  echo '{"request_id":"home-kaputt","target_version":"9.9.9"}' >"$DIR/gateway-state/pending-update"
+  before=$(date +%s)
+  GC_GW_COMPOSE_DIR="$DIR" GATEWAY_STATE_DIR="$DIR/gateway-state" bash "$ROOT/deploy/update.sh"
+  check "zurückgerollt und gesund" "$(gwc)"
+  is "Handshake nach dem Rollback" handshake "$before"
+  is "Bericht des abgestürzten und des zurückgerollten Gateways beim Server" sh -c "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do docker exec $P-hub node -e '
+    const l = require(\"fs\").readFileSync(\"/run/reports.jsonl\", \"utf8\").trim().split(\"\\n\").map(JSON.parse).filter((r) => r.request_id === \"home-kaputt\" && r.reason === \"start_crash\" && /absichtlich kaputt/.test(r.log));
+    process.exit(l.some((r) => r.source === \"start\") && l.some((r) => r.source === \"host\" && r.rolled_back === true && r.target_version === \"9.9.9\") ? 0 : 1);' && exit 0; sleep 3; done; exit 1"
+  is "keine Schlüssel im Bericht" not docker exec "$P-hub" grep -qF -e "$GK" -e "$PSK" /run/reports.jsonl
+fi
 
 echo "== Update auf $IMAGE (deploy/update.sh)"
 # eigene Fassung mit neuem Digest, auch wenn alt = neu

@@ -1,7 +1,8 @@
 'use strict';
 
 // Falscher GateControl-Server für tests/live/home-start.sh: liefert eine volle Konfiguration (Routen,
-// Heimnetz-Funktionen) und schreibt den letzten Herzschlag nach /run/hb.json, jede Anfrage nach /run/req.log.
+// Heimnetz-Funktionen) und schreibt den letzten Herzschlag nach /run/hb.json, jede Anfrage nach /run/req.log,
+// Berichte über gescheiterte Updates nach /run/reports.jsonl.
 // Läuft im Image des Gateways, damit der Config-Hash aus derselben Bibliothek kommt.
 
 const fs = require('node:fs');
@@ -43,6 +44,7 @@ http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     fs.appendFileSync('/run/req.log', `${req.method} ${url.pathname}\n`);
     if (url.pathname.endsWith('/heartbeat')) { fs.writeFileSync('/run/hb.tmp', body); fs.renameSync('/run/hb.tmp', '/run/hb.json'); }
+    if (url.pathname.endsWith('/update-report')) fs.appendFileSync('/run/reports.jsonl', `${body}\n`);
     if (url.pathname.endsWith('/config/check') && url.searchParams.get('hash') === cfg.config_hash) { res.statusCode = 304; return res.end(); }
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname.endsWith('/config/check')) return res.end(JSON.stringify({ config_hash: cfg.config_hash }));
