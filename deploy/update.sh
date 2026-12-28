@@ -65,6 +65,13 @@ update_side() {
   fi
   log "$svc: done"
 }
+# has_service <Dienst> [docker-compose-Aufruf]: steht der Dienst in der Compose-Datei? Erst alles lesen, dann
+# suchen: `… | grep -q` beendet compose mit SIGPIPE, und mit pipefail hieße das ab und zu „nein“.
+has_service() {
+  local svc="$1" services; shift
+  services="$("$@" config --services 2>/dev/null || true)"
+  grep -qx "$svc" <<<"$services"
+}
 running_cid() { dc ps -q "$SERVICE" 2>/dev/null | head -1; }
 # Resolve a container's image RepoDigest (repo@sha256:…). RepoDigests lives on the IMAGE,
 # not the container, so resolve the container's image id first, then inspect the image.
@@ -93,12 +100,12 @@ log "container=$CID old_digest=${OLD_DIGEST:-none}"
 
 # Edge-Container im Stack? (gleiches Image, wird nach dem Gateway mitgezogen)
 EDGE=""
-if dc config --services 2>/dev/null | grep -qx "${GC_GW_EDGE_SERVICE:-edge}"; then EDGE="${GC_GW_EDGE_SERVICE:-edge}"; fi
+if has_service "${GC_GW_EDGE_SERVICE:-edge}" dc; then EDGE="${GC_GW_EDGE_SERVICE:-edge}"; fi
 
 # Funk-Sensor wlanwache (gleiches Image, docs/wlanguard.md; im Beispiel im Profil wlanwache): nur wenn
 # sein Container auf diesem Host angelegt ist (Pi mit USB-WLAN-Stick)
 WLAN=""
-if dcp "$WLAN_SERVICE" config --services 2>/dev/null | grep -qx "$WLAN_SERVICE" \
+if has_service "$WLAN_SERVICE" dcp "$WLAN_SERVICE" \
   && [ -n "$(dcp "$WLAN_SERVICE" ps -a -q "$WLAN_SERVICE" 2>/dev/null | head -1)" ]; then
   WLAN="$WLAN_SERVICE"
 fi
