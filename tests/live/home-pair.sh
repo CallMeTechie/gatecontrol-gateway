@@ -151,13 +151,14 @@ for v in 240 250; do
   echo "== 4. Halter von .$v stürzt ab (Prozess hart beendet)"
   h="$(holder "$v")" || { bad "kein Halter"; continue; }
   kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(gwc "$h")")"
-  is "Docker hat Gateway $h neu gestartet" until_ok 60 paired "$h"
+  if until_ok 60 paired "$h"; then ok "Docker hat Gateway $h neu gestartet"
+  else bad "Docker hat Gateway $h neu gestartet"; logs "$(gwc "$h")" 200 | grep '"level":60' | tail -n 1; fi
   sleep 6; is "beide bereit" until_ok 90 ready
   all_ok "nach dem Absturz"
 done
 
 echo "== 5. Halter ohne Netz, dann zurück"
-h="$(holder 240)"
+h="$(holder 240)" || { bad "kein Halter"; h=1; }
 pi "$h" ip link set eth0 down; t0=$(date +%s)
 is "Partner übernimmt die Router-Adresse" until_ok 10 holds "$((3 - h))" 240
 echo "        nach $(($(date +%s) - t0)) s"
@@ -170,7 +171,7 @@ all_ok "Netz zurück" 60
 
 echo "== 6. Tunnel des Halters weg, dann zurück"
 is "beide bereit" until_ok 90 ready
-h="$(holder 250)"
+h="$(holder 250)" || { bad "kein Halter"; h=1; }
 hub wg set gatecontrol0 peer "${PEER[h]}" remove
 is "Partner übernimmt die Freigabe" until_ok 40 holds "$((3 - h))" 250
 is "Freigabe über den Partner" until_ok 30 share_ok

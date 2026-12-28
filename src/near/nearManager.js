@@ -30,6 +30,7 @@ class NearManager {
     this.peerLanIps = peerLanIps || [];
     this.hubTunnelIp = hubTunnelIp;
     this.dropFromOther = dropFromOther; // Rest der Regel in der anderen iptables-Fassung (src/platform/iptables.js)
+    this._otherChecked = new Set();     // Umleitungen, deren Rest in der anderen Fassung schon weg ist
     this._failed = new Set();           // Umleitungen, die sich nicht setzen ließen
     this._role = 'none';
     this._lastSig = null;
@@ -68,13 +69,13 @@ class NearManager {
   async _ensureRedirect(vip, toPort) {
     const c = await this.io.exec('iptables', buildRedirectRuleArgs('-C', vip, 445, toPort));
     const key = `${vip}:${toPort}`;
+    if (!this._otherChecked.has(key)) {
+      this._otherChecked.add(key);
+      await this.dropFromOther('nat', buildRedirectRuleArgs('-D', vip, 445, toPort));
+    }
     if (c.ok) { this._failed.delete(key); return; }
     const a = await this.io.exec('iptables', buildRedirectRuleArgs('-A', vip, 445, toPort));
-    if (a.ok) {
-      this._failed.delete(key);
-      await this.dropFromOther('nat', buildRedirectRuleArgs('-D', vip, 445, toPort));
-      return;
-    }
+    if (a.ok) { this._failed.delete(key); return; }
     // ohne sie antwortet die Freigabe auf Port 445 nicht, obwohl die Adresse da ist – einmal melden
     if (!this._failed.has(key)) logger.error({ err: String(a.stderr || '').trim().slice(0, 200) }, 'near: port 445 redirect not set — the share does not answer on its address');
     this._failed.add(key);

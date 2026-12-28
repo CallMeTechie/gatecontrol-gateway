@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const logger = require('./logger');
@@ -117,6 +118,8 @@ async function resolvConfWritable(file = RESOLV_CONF) {
   catch (err) { return err.code === 'ENOENT'; }
 }
 
+function interfaceExists() { return fsSync.existsSync(`/sys/class/net/${WG_INTERFACE}`); }
+
 // Inhalt der resolv.conf, bevor applyDns() sie übernommen hat; bringDown() legt ihn zurück
 let savedResolvConf = null;
 
@@ -142,7 +145,7 @@ async function applyDns(dns, exec, resolvConf) {
  *    (Alpine 3.24) endet es mit Exit 1 „signature mismatch“.
  *  - beschreibbar: wie bisher über wg-quick, sonst hochfahren und den DNS selbst eintragen (applyDns).
  */
-async function writeConfAndBringUp(config, { exec = runCommand, dir = CONFIG_DIR, resolvConf = RESOLV_CONF } = {}) {
+async function writeConfAndBringUp(config, { exec = runCommand, dir = CONFIG_DIR, resolvConf = RESOLV_CONF, exists = interfaceExists } = {}) {
   const confPath = path.join(dir, `${WG_INTERFACE}.conf`);
   const withoutDns = { ...config, wg: { ...config.wg, dns: null } };
   const up = async (cfg) => {
@@ -151,6 +154,12 @@ async function writeConfAndBringUp(config, { exec = runCommand, dir = CONFIG_DIR
     await exec('wg-quick', ['up', confPath]);
   };
   savedResolvConf = null;
+  // Ohne Abbau beendet (Absturz, Speichermangel, docker kill) bleibt die Schnittstelle des Kernel-Treibers im Host-Netz
+  // stehen. wg-quick bräche mit „already exists“ ab, und das Gateway käme bis zum Neustart des Geräts nicht mehr hoch.
+  if (exists()) {
+    logger.warn({ interface: WG_INTERFACE }, 'WireGuard interface left over from an unclean stop — removing it');
+    try { await exec('ip', ['link', 'delete', 'dev', WG_INTERFACE]); } catch (err) { logger.warn({ err: err.message }, 'leftover WireGuard interface not removed'); }
+  }
   // Container-Profil: GC_WG_CONFIG_DIR liegt im tmpfs /run und fehlt beim Start
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   if (!config.wg.dns || !(await resolvConfWritable(resolvConf))) return up(withoutDns);

@@ -190,6 +190,13 @@ dc up -d --no-deps dhcp >/dev/null 2>&1
 is "Kea startet und vergibt Adressen" sh -c "for i in \$(seq 60); do docker compose -f '$DIR/docker-compose.yml' logs dhcp 2>&1 | grep -q DHCP4_STARTED && exit 0; sleep 2; done; exit 1"
 if [ -n "${KEEP_OUT:-}" ]; then hub cat /run/hb.json >"$KEEP_OUT.hb.json"; docker logs "$(gwc)" >"$KEEP_OUT.log" 2>&1; dc logs edge dhcp >"$KEEP_OUT.side.log" 2>&1; fi
 
+echo "== Absturz (Prozess hart beendet)"
+before=$(date +%s); sleep 1; n0="$(docker inspect -f '{{.RestartCount}}' "$(gwc)")"
+kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(gwc)")"
+is "Docker startet es neu, wieder gekoppelt" sh -c "sleep 3; for i in \$(seq 30); do docker exec $(gwc) wget -qO- -T 3 http://10.8.0.5:9876/api/health && exit 0; sleep 1; done; exit 1"
+is "ein Neustart genügt" test "$(docker inspect -f '{{.RestartCount}}' "$(gwc)")" -le $((n0 + 1))
+is "neuer Handshake" handshake "$before"
+
 echo "== Neustart und Beenden"
 before=$(date +%s); sleep 1
 docker restart -t 15 "$(gwc)" >/dev/null
