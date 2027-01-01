@@ -11,7 +11,7 @@ const path = require('node:path');
 const dns = require('node:dns');
 const { execFileSync } = require('node:child_process');
 const logger = require('../logger');
-const { lanSubnets, primaryLanIp, lanWifi, lanSubnets6, primaryLanIp6 } = require('../discovery/lanInterfaces');
+const { lanSubnets, primaryLanIp, lanWifi, lanSubnets6, lanAddresses, primaryLanIp6 } = require('../discovery/lanInterfaces');
 const { catalogue } = require('../discovery/categories');
 const { collectStorage } = require('./storage');
 
@@ -251,6 +251,9 @@ function collectTelemetry() {
     // subnets of the LAN — null / [] without ULA; an older server ignores both.
     lan_ip6: primaryLanIp6(),
     lan_subnets6: lanSubnets6(),
+    // every address of this host in the home network (cable and WLAN at once, backup line, house failover): all of
+    // them lead to what runs here. An older server ignores it.
+    lan_addresses: lanAddresses(),
 
     // LAN discovery (Phase 2: capability flag now set — /api/lan-scan exists).
     lan_discovery: true,

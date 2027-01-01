@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isUlaIpv6, lanSubnets6, primaryLanIp6, primaryLanIp, lanSubnets } = require('../src/discovery/lanInterfaces');
+const { isUlaIpv6, lanSubnets6, primaryLanIp6, primaryLanIp, lanSubnets, lanAddresses, excludeAddresses } = require('../src/discovery/lanInterfaces');
 
 const v6 = (address, bits, extra = {}) => ({ address, family: 'IPv6', internal: false, cidr: `${address}/${bits}`, scopeid: 0, ...extra });
 
@@ -59,4 +59,23 @@ test('a dual-stack LAN reports both families', () => {
   assert.equal(primaryLanIp('192.168.1.1', dual), '192.168.1.5');
   assert.equal(primaryLanIp6(dual), 'fd00:1::5');
   assert.deepEqual(lanSubnets6(dual), [{ iface: 'eth0', cidr: 'fd00:1::/64' }]);
+});
+
+test('lan_addresses: every own address in the home network, each once, at most 16', () => {
+  const v4 = (address) => ({ address, family: 'IPv4', internal: false, netmask: '255.255.255.0', cidr: `${address}/24` });
+  const ifaces = {
+    lo: [{ ...v4('127.0.0.1'), internal: true }],
+    eth0: [v4('192.168.1.20'), v6('FD12:3456:789A:1:0:0:0:5', 64), v6('fe80::1', 64), v6('2a02:8070::5', 64), v4('203.0.113.5')],
+    wlan0: [v4('192.168.1.21'), v4('192.168.1.20')],
+    gatecontrol0: [v4('10.8.0.9')],
+    docker0: [v4('172.17.0.1')],
+  };
+  assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', 'fd12:3456:789a:1::5', '192.168.1.21']);
+  try {
+    // the backup line: not the LAN, but an address of this host
+    excludeAddresses(['192.168.1.21']);
+    assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', 'fd12:3456:789a:1::5', '192.168.1.21']);
+  } finally { excludeAddresses([]); }
+  assert.equal(lanAddresses({ eth0: Array.from({ length: 30 }, (_, i) => v4(`192.168.1.${i + 1}`)) }).length, 16);
+  assert.deepEqual([lanAddresses({}), lanAddresses({ eth0: null, eth1: [null, {}, { address: 5 }] })], [[], []]);
 });
