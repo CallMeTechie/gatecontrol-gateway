@@ -15,6 +15,7 @@ const AI_ANSWER_MAX = 256 * 1024;
 //   POST /api/netwatch/scan     { ports?: true }  – „Jetzt scannen“ (Phase 3a)
 //   POST /api/inetq/speedtest   {}                – „Jetzt messen“ (Phase 3a)
 //   GET  /api/dns/log?limit&mac                   – Einzelprotokoll (nur mit logQueries)
+//   POST /api/dns/recent        { mac }           – zuletzt gesperrte Namen dieses Geräts (nur mit features.dns.recent)
 //   POST /api/dns/test          { domain, mac? }  – Was würde passieren?
 //   POST /api/cache/sync        {}                – Vorrat jetzt abgleichen (auch während eines Laufs: Download ab, neu abgleichen; Zurückgezogenes wird gelöscht)
 //   POST /api/cache/clear       {}                – Zwischenspeicher leeren
@@ -85,6 +86,14 @@ function createFeaturesRouter({ featureMgr }) {
     const b = req.body || {};
     if (typeof b.domain !== 'string') return res.status(400).json({ error: 'invalid_domain' });
     const r = featureMgr.dns.test(b.domain, b.mac);
+    if (r.error) return res.status(400).json(r);
+    return res.json(r);
+  });
+  // Die MAC steht im Body, nicht in der Adresse: nichts davon landet in einem Zugriffsprotokoll.
+  router.post('/dns/recent', (req, res) => {
+    if (!dnsOn()) return res.status(503).json({ error: 'feature_disabled' });
+    if (featureMgr.dns.cfg.recent !== true) return res.status(403).json({ error: 'recent_disabled' });
+    const r = featureMgr.dns.recentBlocked((req.body || {}).mac);
     if (r.error) return res.status(400).json(r);
     return res.json(r);
   });

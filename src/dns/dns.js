@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const logger = require('../logger');
 const { FeatureStatus, loop } = require('../features/status');
 const { normalizeMac } = require('../features/macs');
-const { cleanDomain, Policy, Resolver, MAX_LOG, Upstream, DnsStats, ListManager, ResponseCache, wire } = require('../dnsfilter-core');
+const { cleanDomain, Policy, Resolver, MAX_LOG, Upstream, DnsStats, ListManager, ResponseCache, Grants, RecentBlocked, wire } = require('../dnsfilter-core');
 const { NeighborCache } = require('./neighbors');
 const { DnsListener, lanListenAddresses } = require('./server');
 const { VpnNamesForwarder } = require('./vpnNames');
@@ -46,7 +46,7 @@ class DnsFilter {
   constructor({
     reporter, stateDir, serverUrl = null, routerIp = () => null, tunnelIp = null, allowedIps = '', vpnForwarder = null,
     port = 53, addresses = null, neighbors = new NeighborCache(), lists = null, upstreamFactory = null,
-    now = Date.now, localSuffixes = readSearchDomains(), reportMs = REPORT_MS, listenMs = LISTEN_MS, listsMs = LISTS_MS,
+    now = Date.now, mono = undefined, localSuffixes = readSearchDomains(), reportMs = REPORT_MS, listenMs = LISTEN_MS, listsMs = LISTS_MS,
   }) {
     Object.assign(this, { reporter, stateDir, routerIp, now, neighbors });
     this.serverHost = hostOf(serverUrl);
@@ -55,6 +55,8 @@ class DnsFilter {
     this.cfg = { enabled: false };
     this.stats = new DnsStats({ now });
     this.cache = new ResponseCache({ now });
+    this.grants = new Grants({ now, mono });
+    this.recent = new RecentBlocked({ mono });
     this.lists = lists || new ListManager({ stateDir, now, logger, onChange: () => this._rebuildPolicy() });
     if (lists) lists.onChange = () => this._rebuildPolicy();
     this.upstreamFactory = upstreamFactory || ((up) => new Upstream({ upstream: up, routerIp }));
@@ -72,6 +74,7 @@ class DnsFilter {
       },
       neighbors,
       stats: this.stats,
+      recent: { note: (...a) => { if (this.cfg.recent === true) this.recent.note(...a); } },
       now,
       cache: this.cache,
       blockResponse: () => this.cfg.blockResponse || 'zero',
@@ -89,6 +92,7 @@ class DnsFilter {
     this.listenLoop = loop(() => this._reconcile(), () => listenMs);
     this.listsLoop = loop(() => this._refreshLists(), () => listsMs);
     this.reportLoop = loop(() => this.report(), () => reportMs);
+    this.recentLoop = loop(() => this.recent.prune(), () => LISTEN_MS);
   }
 
   /**
@@ -129,6 +133,7 @@ class DnsFilter {
       lists: this.lists.lists,
       extraAllow: this.serverHost ? [this.serverHost] : [],
       localSuffixes: this.localSuffixes,
+      grants: this.grants,
       zones: this.vpnZones.length ? { names: this.vpnZones, forward: v.forward } : null,
     });
   }
@@ -143,6 +148,8 @@ class DnsFilter {
       return;
     }
     if (!cfg.logQueries) this.resolver.clearLog();
+    if (!cfg.recent) this.recent.clear();
+    this.grants.set(cfg.grants);
     const key = JSON.stringify(cfg.upstream);
     if (key !== this.upstreamKey) {
       if (this.upstream) this.upstream.close();
@@ -156,7 +163,7 @@ class DnsFilter {
       this.vpnKey = zk;
       logger.info({ zones: this.vpnZones, forward: !!(cfg.vpnNames && cfg.vpnNames.forward), routed: this.vpnForwarder.reachable(cfg.vpnNames ? cfg.vpnNames.server : null) }, 'dns: vpn names');
     }
-    const used = new Set(cfg.profiles.flatMap((p) => p.lists));
+    const used = new Set([...cfg.profiles.flatMap((p) => p.lists), ...(cfg.danger || [])]);
     try { await this.lists.setWanted(cfg.lists, used); } catch (err) { logger.warn({ err: err.message }, 'dns: lists'); }
     this._rebuildPolicy();
     if (!was) {
@@ -164,6 +171,7 @@ class DnsFilter {
       this.listenLoop.start(0);
       this.listsLoop.start(5_000);
       this.reportLoop.start(REPORT_MS);
+      this.recentLoop.start(LISTEN_MS);
     } else {
       this.listsLoop.start(1_000);
     }
@@ -173,6 +181,9 @@ class DnsFilter {
     this.listenLoop.stop();
     this.listsLoop.stop();
     this.reportLoop.stop();
+    this.recentLoop.stop();
+    this.recent.clear();
+    this.grants.clear();
     this.listener.close();
     if (this.upstream) this.upstream.close();
     this.upstream = null;
@@ -189,6 +200,7 @@ class DnsFilter {
       this.listenLoop.stop();
       this.listsLoop.stop();
       this.reportLoop.stop();
+      this.recentLoop.stop();
       this.listener.close();
       if (this.upstream) this.upstream.close();
     }
@@ -234,7 +246,16 @@ class DnsFilter {
     if (r.list) out.list = r.list;
     if (r.category) out.category = r.category;
     if (r.safeSearch) out.safeSearch = r.safeSearch;
+    // true/false; null = Liste (noch) nicht geladen
+    if (this.cfg.danger) out.danger = this.policy.dangerous(d);
     return out;
+  }
+
+  /** POST /api/dns/recent → zuletzt gesperrte Namen dieses einen Geräts, neueste zuerst. */
+  recentBlocked(mac) {
+    const m = normalizeMac(mac);
+    if (!m) return { error: 'invalid_mac' };
+    return { entries: this.recent.read(m).map((e) => ({ ...e, danger: this.policy.dangerous(e.name) })) };
   }
 
   /** GET /api/dns/log → neueste zuerst. */

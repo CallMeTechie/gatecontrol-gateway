@@ -54,7 +54,7 @@ const logger = require('../logger');
 //   „Fernwartung per SSH“ mit dem GateControl-Schlüssel (features.ssh, telemetry.features.ssh, docs/deployment/raspberry-pi.md)
 // wlanguard-sensor (nur gemeldet, solange ein USB-WLAN-Stick erkannt bzw. der Funk-Sensor eingeschaltet ist):
 //   Stufe 2, Funk-Sensor „wlanwache“ (features.wlanguard.sensor, telemetry.features.wlanguard.sensor)
-const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'radio-diag', 'radio-channel', 'radio-netmap', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard']);
+const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'radio-diag', 'radio-channel', 'radio-netmap', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard', 'dns-grants']);
 // DNS-Einstellung und Zeitzone überstehen den Neustart: Zeigt der Router auch
 // den Gateway-Host auf den Filter, braucht schon der erste Config-Pull ihn.
 const BOOT_FILE = 'features-boot.json';
@@ -69,6 +69,16 @@ const noopWlan = { apply() {}, stop() {}, telemetry: () => ({ enabled: false }) 
 const noopSensor = { apply() {}, stop() {}, telemetry: () => null, capable: () => false };
 const noopSsh = { apply() {}, stop() {}, telemetry: () => null, capable: () => false };
 const noopAi = { ...noop, cfg: { enabled: false }, requestPull: () => 'disabled', cancelPull: () => 'disabled', removeModel: async () => 'disabled', canChat: () => 'disabled', status: async () => null };
+
+/**
+ * Ohne Freigaben auf Zeit: Welche Seite jemand erlaubt hat, gehört nicht auf die Platte, und vor dem ersten
+ * Config-Pull kann die Uhr noch falsch gehen. Der Pull bringt sie mit ihrer Restzeit wieder.
+ */
+function bootDns(raw) {
+  const copy = { ...raw };
+  delete copy.grants;
+  return copy;
+}
 
 /** Eigene private LAN-Subnetze mit der eigenen Adresse darin. */
 function privateSubnets(defaultGatewayIp) {
@@ -126,7 +136,7 @@ class FeatureManager {
     try { this.ssh.apply(f.received && raw ? raw.ssh : undefined); } catch (e) { logger.warn({ err: e.message }, 'ssh: apply failed'); }
     if (this.stateDir) {
       const on = f.dns.enabled && raw && raw.dns;
-      writeJson(this.stateDir, BOOT_FILE, { timezone: f.timezone, dns: on ? raw.dns : null, internal_dns: on && f.dns.vpnNames ? raw.internal_dns : null });
+      writeJson(this.stateDir, BOOT_FILE, { timezone: f.timezone, dns: on ? bootDns(raw.dns) : null, internal_dns: on && f.dns.vpnNames ? raw.internal_dns : null });
     }
     logger.info({
       netwatch: f.netwatch.enabled, portscan: f.netwatch.portscan, inetq: f.inetq.enabled,
