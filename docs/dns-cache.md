@@ -75,17 +75,19 @@ TC-Bit zurück; TCP (auch mehrere Anfragen je Verbindung) liefert alles.
 
 ```js
 features.dns.grants = [{ macs: [...], pattern: 'example.com', from, until, overDeny?, overDanger? }]
-features.dns.danger = ['malware']   // Listen mit gefährlichen Seiten, müssen in `lists` stehen
+features.dns.danger = ['malware']   // Listen mit gefährlichen Seiten, gehören auch in `lists`
 features.dns.recent = true          // zuletzt gesperrte Namen je Gerät merken
 ```
 
-- **Gilt** für die Domain samt Unterseiten, nur für die genannten Geräte, von `from` bis `until`
-  (höchstens 36 Stunden). Platzhalter (`*.…`) und einzelne Endungen gibt es nicht; welche Domains
+- **Gilt** für die Domain samt Unterseiten, nur für die genannten Geräte, bis `until`
+  (höchstens 36 Stunden nach `from`; liegt `from` in der Zukunft, gilt sie ab sofort, weil die Uhr
+  falsch gehen kann). Platzhalter (`*.…`) und einzelne Endungen gibt es nicht; welche Domains
   erlaubt werden dürfen (keine öffentlichen Endungen wie `co.uk`), prüft der Server.
 - **Pausen und Zeiten bleiben stärker.** Deshalb steht eine Freigabe nicht in `allow`.
 - **Gefährliche Seiten:** Steht ein Name auf einer Liste aus `danger`, gilt die Freigabe für ihn
   nicht, auch nicht als Unterseite und auch wenn das Profil die Liste nicht nutzt. Ist die Liste
-  nicht geladen, zählt das wie gefährlich. Nur `overDanger` hebt das auf.
+  nicht geladen, unbekannt oder fehlt `danger`, zählt das wie gefährlich. Nur `danger: []` heißt, dass
+  es keine solchen Listen gibt. Nur `overDanger` hebt das auf.
 - **Ende:** zum angegebenen Zeitpunkt, und nie später als `until − from` nach dem ersten Sehen
   (monotone Uhr), auch wenn die Uhr zurückgestellt wird. Antworten haben höchstens 60 s TTL.
 - **Neustart:** Freigaben stehen nicht in `features-boot.json`; der erste Config-Pull bringt sie.

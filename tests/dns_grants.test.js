@@ -116,6 +116,34 @@ describe('dns grants: dangerous names', () => {
     assert.equal(t.ask('shop.example').action, 'block');
   });
 
+  it('a danger list this gateway cannot use, or none named at all: in doubt it stays blocked', async () => {
+    const bad = {
+      'not among the lists': { lists: { ads: L('ads') } },
+      'http only': { lists: { ads: L('ads'), malware: { ...L('malware'), url: 'http://lists.example/m.txt' } } },
+      'a format of a newer server': { lists: { ads: L('ads'), malware: { ...L('malware'), format: 'rpz' } } },
+      'two, one unknown': { danger: ['malware', 'newlist'] },
+      'no field': { danger: undefined },
+      'a text': { danger: 'malware' },
+      'no ids': { danger: [7] },
+    };
+    for (const [what, o] of Object.entries(bad)) {
+      const t = await setup({ grants: [grant('shop.example')], skip: o.lists ? ['malware'] : [], ...o });
+      assert.equal(t.ask('shop.example').action, 'block', what);
+      assert.equal(t.policy.dangerous('shop.example'), null, what);
+    }
+    const none = await setup({ grants: [grant('shop.example')], danger: [] });
+    assert.equal(none.ask('evil.shop.example').reason, 'grant', 'said explicitly: there are none');
+  });
+
+  it('the TTL follows the grant that gives the right, not the longer one beside it', async () => {
+    const t = await setup({ grants: [grant('shop.example'), grant('evil.shop.example', { ms: 5000, overDanger: true }), grant('never.example'), grant('x.never.example', { ms: 7000, overDeny: true })] });
+    assert.equal(t.ask('evil.shop.example').maxTtl, 5);
+    assert.equal(t.ask('x.never.example').maxTtl, 7);
+    assert.equal(t.ask('shop.example').maxTtl, 60);
+    t.pass(5000);
+    assert.equal(t.ask('evil.shop.example').action, 'block');
+  });
+
   it('only overDanger opens it', async () => {
     const t = await setup({ grants: [grant('phish.example', { overDanger: true })], profile: { lists: ['malware'] } });
     assert.equal(t.ask('phish.example').reason, 'grant');
@@ -144,6 +172,21 @@ describe('dns grants: the end', () => {
     assert.equal(t.ask('shop.example').action, 'block');
   });
 
+  it('left out for a while and sent again after the clock was set back: no second hour', async () => {
+    const t = await setup({ grants: [grant('shop.example')] });
+    t.pass(HOUR - 1);
+    t.clock.now -= 5 * HOUR;
+    t.g.set([]);
+    t.g.clear();
+    t.g.set(t.cfg.grants);
+    assert.equal(t.ask('shop.example').action, 'allow');
+    t.pass(1);
+    assert.equal(t.ask('shop.example').action, 'block');
+    t.pass(37 * HOUR);
+    t.g.set([]);
+    assert.equal(t.g.ends.size, 0, 'not kept for ever');
+  });
+
   it('a clock set forward ends it', async () => {
     const t = await setup({ grants: [grant('shop.example')] });
     t.clock.now += HOUR;
@@ -168,9 +211,9 @@ describe('dns grants: the end', () => {
 
   it('domain and subdomain granted: the longer one counts, rights add up', async () => {
     const t = await setup({ grants: [grant('shop.example', { ms: 60_000, overDeny: true }), grant('pay.shop.example')] });
-    assert.deepEqual(t.g.find('pay.shop.example', KID), { leftMs: HOUR, overDeny: true, overDanger: false });
+    assert.deepEqual(t.g.find('pay.shop.example', KID), { leftMs: HOUR, denyMs: 60_000, dangerMs: 0 });
     t.pass(60_000);
-    assert.equal(t.g.find('pay.shop.example', KID).overDeny, false);
+    assert.equal(t.g.find('pay.shop.example', KID).denyMs, 0);
     assert.equal(t.g.find('shop.example', KID), null);
     assert.equal(t.g.anyFor('x.pay.shop.example'), true);
     assert.equal(t.g.anyFor('shop.example'), false);
@@ -187,10 +230,12 @@ describe('dns grants: config', () => {
       ],
     });
     assert.deepEqual(c.grants, [{ macs: [KID], pattern: 'shop.example', from: Date.parse('2026-11-02T15:00:00Z'), until: Date.parse('2026-11-02T16:00:00Z'), overDeny: false, overDanger: false }]);
-    assert.deepEqual(c.danger, ['malware']);
+    assert.deepEqual(c.danger, ['malware', 'constructor', 'gone', '?'], 'an unknown one stays: not loaded counts as dangerous');
+    for (const danger of [undefined, null, 'malware', { malware: true }]) assert.equal(normalizeDns({ danger }).danger, null);
+    assert.deepEqual(normalizeDns({ danger: [] }).danger, []);
     assert.equal(c.recent, false);
     const none = normalizeDns({ enabled: true });
-    assert.deepEqual([none.grants, none.danger, none.recent], [[], [], false], 'an older server');
+    assert.deepEqual([none.grants, none.danger, none.recent], [[], null, false], 'an older server');
   });
 
   it('the capability is reported', () => assert.ok(CAPABILITIES.includes('dns-grants')));
@@ -305,7 +350,7 @@ describe('dns grants: recently blocked', () => {
     const policy = new Policy(cfg, { lists: await lists() });
     const r = new Resolver({ getPolicy: () => policy, upstream: {} });
     assert.ok(await r.handle(wire.buildQuery({ id: 1, name: 'shop.example', qtype: 1 }), { ip: '192.0.2.1' }));
-    assert.equal(policy.dangerous('phish.example'), false);
+    assert.equal(policy.dangerous('phish.example'), null, 'nobody said which lists are dangerous');
   });
 });
 

@@ -13,8 +13,10 @@
 // Das Ende hängt nicht allein an der Uhr: Beim ersten Sehen wird die Restzeit
 // (höchstens until − from) auf die monotone Uhr übertragen. Wird die Uhr
 // zurückgestellt oder ging sie beim Start falsch, läuft eine Freigabe deshalb
-// nie länger als die Dauer, für die sie gegeben wurde. Die Grants leben länger
-// als eine Policy (die bei jeder Änderung neu entsteht).
+// nie länger als die Dauer, für die sie gegeben wurde. `from` in der Zukunft
+// zählt deshalb wie „ab jetzt“. Die Grants leben länger als eine Policy (die
+// bei jeder Änderung neu entsteht), und ein Ende bleibt noch gemerkt, wenn die
+// Freigabe zwischendurch fehlte.
 //
 // RecentBlocked: die zuletzt von einer Liste gesperrten Namen je Client, nur
 // im Speicher, wenige und kurz. Lesen geht nur für einen genannten Client.
@@ -22,6 +24,8 @@
 const { cleanDomain } = require('./domainSet');
 
 const MAX_GRANTS = 2048;
+const KEEP_END_MS = 36 * 3600_000;
+const MAX_ENDS = 8192;
 const RECENT_MAX = 30;
 const RECENT_MS = 10 * 60_000;
 const RECENT_CLIENTS = 1024;
@@ -38,7 +42,7 @@ class Grants {
   /** Alle laufenden Freigaben ersetzen; bekannte behalten ihr Ende. */
   set(entries) {
     const byClient = new Map();
-    const ends = new Map();
+    const ends = new Map([...this.ends].filter(([, end]) => end + KEEP_END_MS > this.mono()).slice(-MAX_ENDS));
     const now = this.now();
     const mono = this.mono();
     for (const e of (Array.isArray(entries) ? entries : []).slice(0, MAX_GRANTS)) {
@@ -46,7 +50,7 @@ class Grants {
       if (!name || !Number.isFinite(e.from) || !Number.isFinite(e.until) || e.until <= e.from) continue;
       for (const key of new Set([...(e.macs || []), ...(e.clients || [])])) {
         const id = `${key}|${name}|${e.from}|${e.until}`;
-        const end = this.ends.has(id) ? this.ends.get(id) : mono + Math.min(e.until - now, e.until - e.from);
+        const end = ends.has(id) ? ends.get(id) : mono + Math.min(e.until - now, e.until - e.from);
         ends.set(id, end);
         if (!byClient.has(key)) byClient.set(key, new Map());
         const names = byClient.get(key);
@@ -58,11 +62,12 @@ class Grants {
     this.ends = ends;
   }
 
-  clear() { this.byClient = new Map(); this.ends = new Map(); }
+  clear() { this.byClient = new Map(); }
 
   /**
-   * Die laufende Freigabe eines Namens für einen Client → { leftMs, overDeny, overDanger } | null.
-   * Mehrere (Domain und Unterseite): Die Rechte gelten zusammen, `leftMs` ist die längste Restzeit.
+   * Die laufende Freigabe eines Namens für einen Client → { leftMs, denyMs, dangerMs } | null: wie lange noch,
+   * wie lange noch auch gegen `deny` und wie lange noch auch gegen `danger` (0 = gar nicht). Mehrere (Domain und
+   * Unterseite): je Recht die längste Restzeit.
    */
   find(name, key, now = this.now()) {
     const names = key ? this.byClient.get(key) : undefined;
@@ -74,10 +79,10 @@ class Grants {
       for (const g of names.get(s) || []) {
         const leftMs = Math.min(g.until - now, g.end - mono);
         if (leftMs <= 0) continue;
-        out = out || { leftMs: 0, overDeny: false, overDanger: false };
+        out = out || { leftMs: 0, denyMs: 0, dangerMs: 0 };
         out.leftMs = Math.max(out.leftMs, leftMs);
-        out.overDeny = out.overDeny || g.overDeny;
-        out.overDanger = out.overDanger || g.overDanger;
+        if (g.overDeny) out.denyMs = Math.max(out.denyMs, leftMs);
+        if (g.overDanger) out.dangerMs = Math.max(out.dangerMs, leftMs);
       }
       const i = s.indexOf('.');
       if (i === -1) return out;

@@ -161,7 +161,8 @@ function normalizeDns(raw) {
     // „Seite auf Zeit erlauben“ (Fähigkeit dns-grants): Freigaben, Listen mit gefährlichen Seiten,
     // zuletzt gesperrte Namen je Gerät merken
     grants: normalizeGrants(d.grants),
-    danger: [...new Set(arr(d.danger, LIMITS.lists).filter((l) => typeof l === 'string' && Object.hasOwn(lists, l)))],
+    // (eine unbekannte Kennung bleibt stehen: nicht geladen zählt wie gefährlich; fehlt das Feld: null = unbekannt)
+    danger: Array.isArray(d.danger) ? [...new Set(d.danger.map((l) => (typeof l === 'string' && LIST_ID_RE.test(l) ? l : '?')))].slice(0, LIMITS.lists) : null,
     recent: d.recent === true,
     blockResponse: d.blockResponse === 'nxdomain' ? 'nxdomain' : 'zero',
     // Haus-Failover (docs/house-failover.md „IPv6“): Geräte, die nur IPv4 bekommen (keine AAAA-/HTTPS-Antworten) –

@@ -163,7 +163,7 @@ class DnsFilter {
       this.vpnKey = zk;
       logger.info({ zones: this.vpnZones, forward: !!(cfg.vpnNames && cfg.vpnNames.forward), routed: this.vpnForwarder.reachable(cfg.vpnNames ? cfg.vpnNames.server : null) }, 'dns: vpn names');
     }
-    const used = new Set([...cfg.profiles.flatMap((p) => p.lists), ...cfg.danger]);
+    const used = new Set([...cfg.profiles.flatMap((p) => p.lists), ...(cfg.danger || [])]);
     try { await this.lists.setWanted(cfg.lists, used); } catch (err) { logger.warn({ err: err.message }, 'dns: lists'); }
     this._rebuildPolicy();
     if (!was) {
@@ -247,7 +247,7 @@ class DnsFilter {
     if (r.category) out.category = r.category;
     if (r.safeSearch) out.safeSearch = r.safeSearch;
     // true/false; null = Liste (noch) nicht geladen
-    if (this.cfg.danger && this.cfg.danger.length) out.danger = this.policy.dangerous(d);
+    if (this.cfg.danger) out.danger = this.policy.dangerous(d);
     return out;
   }
 

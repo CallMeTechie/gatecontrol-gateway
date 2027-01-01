@@ -72,7 +72,8 @@ class Policy {
     this.cfg = cfg;
     this.lists = lists;
     this.grants = grants;
-    this.danger = Array.isArray(cfg.danger) ? cfg.danger : [];
+    // Listen mit gefährlichen Seiten; nicht angegeben = unbekannt, nur [] heißt „es gibt keine“
+    this.danger = Array.isArray(cfg.danger) ? cfg.danger : null;
     const zoneNames = zones && Array.isArray(zones.names) ? zones.names.map((z) => cleanDomain(z)).filter(Boolean) : [];
     this.zones = zoneNames.length ? { set: new PatternSet(zoneNames), forward: zones.forward === true } : null;
     this.alwaysAllow = new PatternSet([...cfg.alwaysAllow, ...extraAllow]);
@@ -122,9 +123,10 @@ class Policy {
 
   /**
    * Steht der Name auf einer Liste aus `danger` – auch wenn das Profil sie nicht nutzt?
-   * null: nicht zu sagen (eine davon ist nicht geladen und keine andere trifft).
+   * null: nicht zu sagen (`danger` fehlt, oder eine davon ist nicht geladen und keine andere trifft).
    */
   dangerous(name) {
+    if (!this.danger) return null;
     if (!this.danger.length) return false;
     const h = suffixes(name).map(hash53);
     let unknown = false;
@@ -155,7 +157,8 @@ class Policy {
     if (this.pausedUntil(mac, now)) return res('block', 'paused');
     if (!profile) return res('allow', 'no_profile');
     const grant = this.grants ? this.grants.find(name, mac, now) : null;
-    if (!(grant && grant.overDeny) && profile.denySet.matches(name)) return res('block', 'profile_deny');
+    const denied = profile.denySet.matches(name);
+    if (denied && !(grant && grant.denyMs > 0)) return res('block', 'profile_deny');
     if (profile.schedules.length && !this.extendedUntil(mac, now)) {
       const date = new Date(now);
       for (const s of profile.schedules) {
@@ -168,8 +171,9 @@ class Policy {
       }
     }
     // nicht zu prüfen zählt wie gefährlich: dann entscheiden die Listen wie ohne Freigabe
-    if (grant && (grant.overDanger || this.dangerous(name) === false)) {
-      return res('allow', 'grant', { maxTtl: Math.min(GRANT_TTL, Math.max(1, Math.ceil(grant.leftMs / 1000))), ...(safe ? { safeSearch: safe } : {}) });
+    if (grant) {
+      const leftMs = Math.min(grant.leftMs, denied ? grant.denyMs : Infinity, this.dangerous(name) === false ? Infinity : grant.dangerMs);
+      if (leftMs > 0) return res('allow', 'grant', { maxTtl: Math.min(GRANT_TTL, Math.ceil(leftMs / 1000)), ...(safe ? { safeSearch: safe } : {}) });
     }
     if (profile.lists.length) {
       let h = null;
