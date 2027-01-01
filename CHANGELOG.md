@@ -5,6 +5,9 @@
 ### Added
 - **Alle Adressen im Heimnetz** (Telemetrie `lan_addresses`, [docs/netzwerk-internet.md](docs/netzwerk-internet.md)): Hängt ein Gateway an Kabel und WLAN zugleich, kennt der Server jetzt beide Adressen, nicht nur `lan_ip`. Ein älterer Server ignoriert das Feld.
 
+### Security
+- **Abhängigkeiten aktualisiert:** `ws` 8.23.4 (vorher 8.23.1; GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234, GHSA-8862-65x6-997w, GHSA-25qv-j4h4-x525), nur für die Entwicklung `js-yaml` 4.3.3 (vorher 4.3.2; GHSA-2xrw-5p2q-h55j)
+
 ### Fixed
 - **Haus-Failover, Umleitung der Freigaben und Datenlimit der Notleitung gehen auch auf Kerneln ohne x_tables** ([docs/platform-check.md](docs/platform-check.md) „iptables: nf_tables oder legacy“), z. B. Raspberry Pi OS ab Kernel 6.18. Das Image hatte nur iptables-legacy: das Haus-Failover ließ sich nicht einrichten, die Freigabe antwortete nicht auf Port 445, das Limit der Notleitung griff nur teilweise. Jetzt liegen beide Fassungen im Image (+1,9 MB); das Gateway prüft beim Start mit echten Regeln, welche der Kernel kann, richtet sich nach den Regeln des Hosts (Docker) und räumt eigene Reste der anderen auf. `GC_IPTABLES=nft|legacy` erzwingt eine. Kann der Kernel keine, sagt es der Selbsttest (`routing`), statt „geht“ zu melden
 - **Prüf- und Meldeskripte von keepalived laufen jetzt in Docker.** `/run` ist dort mit `noexec` eingehängt; die Skripte starteten nie, die Prüfung galt als bestanden. Folge: Ein Gateway ohne Tunnel gab die Adresse einer Freigabe nicht ab, und der Partner im Haus-Failover stand dauerhaft auf „startet“. Sie laufen jetzt über die Shell
