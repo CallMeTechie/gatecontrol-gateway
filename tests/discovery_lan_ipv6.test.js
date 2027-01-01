@@ -70,12 +70,15 @@ test('lan_addresses: every own address in the home network, each once, at most 1
     gatecontrol0: [v4('10.8.0.9')],
     docker0: [v4('172.17.0.1')],
   };
-  assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', 'fd12:3456:789a:1::5', '192.168.1.21']);
+  assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', '192.168.1.21', 'fd12:3456:789a:1::5']);
   try {
     // the backup line: not the LAN, but an address of this host
     excludeAddresses(['192.168.1.21']);
-    assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', 'fd12:3456:789a:1::5', '192.168.1.21']);
+    assert.deepEqual(lanAddresses(ifaces), ['192.168.1.20', '192.168.1.21', 'fd12:3456:789a:1::5']);
   } finally { excludeAddresses([]); }
   assert.equal(lanAddresses({ eth0: Array.from({ length: 30 }, (_, i) => v4(`192.168.1.${i + 1}`)) }).length, 16);
+  // IPv4 is never pushed out by many IPv6 addresses
+  const many = lanAddresses({ eth0: [...Array.from({ length: 20 }, (_, i) => v6(`fd00::${i + 1}`, 64)), v4('192.168.1.9')] });
+  assert.deepEqual([many.length, many[0]], [16, '192.168.1.9']);
   assert.deepEqual([lanAddresses({}), lanAddresses({ eth0: null, eth1: [null, {}, { address: 5 }] })], [[], []]);
 });

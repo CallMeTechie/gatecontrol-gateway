@@ -256,7 +256,7 @@ function primaryLanIp6(ifaces = os.networkInterfaces()) {
 
 const LAN_ADDRESSES_MAX = 16;
 /**
- * Every address this host has in the home network, private IPv4 and ULA, in interface order, at most 16 — reported as
+ * Every address this host has in the home network, private IPv4 first, then ULA, in interface order, at most 16 — reported as
  * `lan_addresses`. A Pi on cable and WLAN has two, and each of them leads to what runs here. Unlike lan_ip also the ones that
  * do not count as the LAN (excludeAddresses): the backup line and the router address of the house failover lead here as well.
  * `ifaces` is injectable for tests.
@@ -271,7 +271,8 @@ function lanAddresses(ifaces = os.networkInterfaces()) {
       else if (isUlaIpv6(addr.address)) out.add(_v6String(_v6Groups(addr.address)));
     }
   }
-  return [...out].slice(0, LAN_ADDRESSES_MAX);
+  const all = [...out];
+  return [...all.filter((a) => !a.includes(':')), ...all.filter((a) => a.includes(':'))].slice(0, LAN_ADDRESSES_MAX);
 }
 
 module.exports = {

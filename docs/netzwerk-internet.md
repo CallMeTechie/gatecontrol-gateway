@@ -223,7 +223,7 @@ Im Heartbeat zusätzlich:
   private IPv6-Adresse (ULA, `fc00::/7`) und die ULA-Subnetze des LAN – für
   Heimnetze ohne IPv4, neben `lan_ip`/`lan_subnets`. Ohne ULA `null` / `[]`.
 - `lan_addresses: ["192.168.1.20", "192.168.1.21", …]`: alle Adressen des Gateways
-  im Heimnetz (private IPv4 und ULA, höchstens 16), etwa bei Kabel und WLAN
+  im Heimnetz (private IPv4 zuerst, dann ULA, höchstens 16), etwa bei Kabel und WLAN
   zugleich. Auch die zweite Adresse der Notleitung und die Router-Adresse des
   Haus-Failovers stehen darin, denn sie führen ebenfalls hierher. Nicht dabei:
   Tunnel, Docker, Link-Local und öffentliche Adressen.
