@@ -10,6 +10,9 @@
 // ändern sich beim Aufrufer). Fehlt `upstream.zone` oder will die Policy es so:
 // NXDOMAIN. Scheitert der eigene Resolver: SERVFAIL, kein Ausweichen.
 //
+// `recent` (RecentBlocked, Standard: keiner) merkt sich je Client die zuletzt
+// von einer Liste gesperrten Namen.
+//
 // Wer der Client ist, wird eingesteckt:
 //   neighbors.macFor(ip)  – Gateway: MAC zur Absender-Adresse
 //   clientFor(ip)         – allgemein: Schlüssel zur Client-Adresse (oder null)
@@ -38,9 +41,9 @@ function isLoopback(ip) {
 class Resolver {
   constructor({
     getPolicy, upstream, neighbors, stats, now = Date.now, cache = new ResponseCache({ now }), blockResponse = () => 'zero', logEnabled = () => false,
-    clientFor = null, ecsClient = false,
+    clientFor = null, ecsClient = false, recent = null,
   }) {
-    Object.assign(this, { getPolicy, upstream, neighbors, stats, now, cache, blockResponse, logEnabled, clientFor, ecsClient });
+    Object.assign(this, { getPolicy, upstream, neighbors, stats, now, cache, blockResponse, logEnabled, clientFor, ecsClient, recent });
     this.inflight = new Map();
     this.log = [];
   }
@@ -112,6 +115,7 @@ class Resolver {
     } catch (_err) {
       out = wire.buildResponse(q, { rcode: RCODE.SERVFAIL });
     }
+    if (d.maxTtl) out = wire.capTtl(out, d.maxTtl);
     const maxUdp = udp ? (q.edns ? Math.min(q.edns.udpSize, 4096) : 512) : 0;
     if (maxUdp && out.length > maxUdp) {
       const meta = wire.parseResponse(out);
@@ -119,6 +123,7 @@ class Resolver {
     }
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
     const blocked = d.action === 'block';
+    if (this.recent && blocked && d.reason === 'list') this.recent.note(mac, q.name, d.list);
     if (this.stats) this.stats.record({ profileId: d.profileId, mac, blocked, cached, ms, domain: blocked ? q.name : null });
     this._log({
       at: now, mac, ip, name: q.name, type: wire.typeName(q.qtype), action: d.action, reason: d.reason,

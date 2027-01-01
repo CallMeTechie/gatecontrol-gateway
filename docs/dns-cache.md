@@ -31,12 +31,14 @@ Capabilities (Port 53 deckt das vorhandene `NET_BIND_SERVICE` ab).
    2. `alwaysAllow` (+ Host der `serverUrl`) → erlaubt
    3. Profil-`allow` → erlaubt (auch in Pause und Zeiten)
    4. Pause der MAC → gesperrt (`reason: 'paused'`)
-   5. Profil-`deny` → gesperrt
+   5. Profil-`deny` → gesperrt (außer Freigabe auf Zeit mit `overDeny`)
    6. aktive Zeit-Regel (außer Verlängerung der MAC): `allowAlways` der Regel
       erlaubt, `block: 'all'` sperrt alles, `block: 'categories'` die Domains
       der genannten Kategorien
-   7. Listen des Profils (Adblock-Ausnahmen `@@||…^` heben die Sperre derselben Liste auf)
-   8. sonst erlaubt; mit `safeSearch` Umschreibung der Suchmaschinen
+   7. Freigabe auf Zeit für dieses Gerät → erlaubt (`reason: 'grant'`), siehe
+      „Seite auf Zeit erlauben“
+   8. Listen des Profils (Adblock-Ausnahmen `@@||…^` heben die Sperre derselben Liste auf)
+   9. sonst erlaubt; mit `safeSearch` Umschreibung der Suchmaschinen
 3. **Antwort:** gesperrt → `A 0.0.0.0` / `AAAA ::` (TTL 60), andere Typen
    leer (NOERROR); mit EDNS zusätzlich Extended DNS Error 15 „Blocked“.
    Intern umschaltbar auf NXDOMAIN (`blockResponse: 'nxdomain'`).
@@ -68,6 +70,27 @@ Capabilities (Port 53 deckt das vorhandene `NET_BIND_SERVICE` ab).
 
 UDP-Antworten über 512 Bytes (bzw. der EDNS-Größe des Clients) gehen mit
 TC-Bit zurück; TCP (auch mehrere Anfragen je Verbindung) liefert alles.
+
+### Seite auf Zeit erlauben (`features.dns.grants`, Fähigkeit `dns-grants`)
+
+```js
+features.dns.grants = [{ macs: [...], pattern: 'example.com', from, until, overDeny?, overDanger? }]
+features.dns.danger = ['malware']   // Listen mit gefährlichen Seiten, müssen in `lists` stehen
+features.dns.recent = true          // zuletzt gesperrte Namen je Gerät merken
+```
+
+- **Gilt** für die Domain samt Unterseiten, nur für die genannten Geräte, von `from` bis `until`
+  (höchstens 36 Stunden). Platzhalter (`*.…`) und einzelne Endungen gibt es nicht; welche Domains
+  erlaubt werden dürfen (keine öffentlichen Endungen wie `co.uk`), prüft der Server.
+- **Pausen und Zeiten bleiben stärker.** Deshalb steht eine Freigabe nicht in `allow`.
+- **Gefährliche Seiten:** Steht ein Name auf einer Liste aus `danger`, gilt die Freigabe für ihn
+  nicht, auch nicht als Unterseite und auch wenn das Profil die Liste nicht nutzt. Ist die Liste
+  nicht geladen, zählt das wie gefährlich. Nur `overDanger` hebt das auf.
+- **Ende:** zum angegebenen Zeitpunkt, und nie später als `until − from` nach dem ersten Sehen
+  (monotone Uhr), auch wenn die Uhr zurückgestellt wird. Antworten haben höchstens 60 s TTL.
+- **Neustart:** Freigaben stehen nicht in `features-boot.json`; der erste Config-Pull bringt sie.
+- **Zuletzt gesperrt:** höchstens 30 Namen je Gerät, 10 Minuten, nur Treffer von Listen, nur im
+  Arbeitsspeicher. `POST /api/dns/recent` gibt sie nur für ein genanntes Gerät heraus.
 
 ### Namen im VPN (`features.internal_dns`)
 
@@ -225,10 +248,11 @@ dazu `telemetry.features.dns` (an/aus, Lauf/Erfolg/Fehler der Listen, `state`, `
 ### Management-API (über den Tunnel, `X-Gateway-Token`)
 
 - `GET /api/dns/log?limit=1…2000&mac=aa:bb:…` → `{ entries: [{ at, mac, ip, name, type, action, reason, profileId, list, category, cached, via, ms }] }`, neueste zuerst; 403 `{ error: 'log_disabled' }` ohne `logQueries`, 503 `feature_disabled` wenn aus.
-- `POST /api/dns/test { domain, mac? }` → `{ domain, profileId, action: 'allow'|'block', reason, list?, category?, safeSearch? }`; 400 `invalid_domain`/`invalid_mac`.
+- `POST /api/dns/test { domain, mac? }` → `{ domain, profileId, action: 'allow'|'block', reason, list?, category?, safeSearch?, danger? }`; 400 `invalid_domain`/`invalid_mac`. `danger` nur mit `features.dns.danger`: `true`, `false` oder `null` (Liste nicht geladen).
+- `POST /api/dns/recent { mac }` → `{ entries: [{ name, agoMs, list, danger }] }`, neueste zuerst; 403 `{ error: 'recent_disabled' }` ohne `recent`, 400 `invalid_mac`.
 
 `reason` ∈ `local`, `always_allow`, `profile_allow`, `paused`, `no_profile`,
-`profile_deny`, `schedule`, `schedule_category`, `list`, `canary`, `default`.
+`profile_deny`, `schedule`, `schedule_category`, `grant`, `list`, `canary`, `default`.
 
 ### Grenzen der Eingaben
 

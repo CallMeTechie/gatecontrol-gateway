@@ -14,16 +14,19 @@
 //   2. alwaysAllow (Server-Host u. ä.)                                     → erlaubt
 //   3. Profil-allow                                                        → erlaubt (auch in Pause/Zeit)
 //   4. Pause der MAC                                                       → gesperrt
-//   5. Profil-deny                                                         → gesperrt
+//   5. Profil-deny (außer Freigabe auf Zeit mit `overDeny`)                → gesperrt
 //   6. aktive Zeiten (außer Verlängerung der MAC; allowAlways der Zeit)    → gesperrt
-//   7. Listen des Profils (Adblock-Ausnahmen einer Liste heben deren Sperre auf)
-//   8. sonst erlaubt (ggf. mit sicherer Suche)
+//   7. Freigabe auf Zeit (`grants`, grants.js; nicht für Namen auf Listen
+//      aus `danger`, außer mit `overDanger`)                               → erlaubt
+//   8. Listen des Profils (Adblock-Ausnahmen einer Liste heben deren Sperre auf)
+//   9. sonst erlaubt (ggf. mit sicherer Suche)
 // Ortszeit = Prozess-Zeitzone (TZ bzw. features.timezone).
 
 const { PatternSet, suffixes, hash53, cleanDomain } = require('./domainSet');
 const { safeSearchTarget } = require('./safeSearch');
 
 const CANARY = 'use-application-dns.net'; // Firefox: kein eigenes DoH, wenn hier NXDOMAIN kommt
+const GRANT_TTL = 60; // Antworten einer Freigabe gelten im Gerät nicht lange über ihr Ende hinaus
 const LOCAL_SUFFIXES = ['local', 'lan', 'home', 'home.arpa', 'internal', 'localdomain', 'localhost', 'fritz.box', 'speedport.ip', 'box.lan'];
 const PRIVATE_REVERSE = [
   '10.in-addr.arpa', '168.192.in-addr.arpa', '254.169.in-addr.arpa',
@@ -63,10 +66,13 @@ class Policy {
    * @param zones eigene Zonen { names: [zone], forward }: Namen darin gehen an den
    *   eigenen Resolver des Aufrufers (`upstream.zone`, forward = true) oder bekommen
    *   NXDOMAIN (forward = false). Ohne Angabe gibt es keine – alles wie zuvor.
+   * @param grants laufende Freigaben auf Zeit (Grants); ohne Angabe gibt es keine
    */
-  constructor(cfg, { lists = new Map(), extraAllow = [], localSuffixes = [], zones = null } = {}) {
+  constructor(cfg, { lists = new Map(), extraAllow = [], localSuffixes = [], zones = null, grants = null } = {}) {
     this.cfg = cfg;
     this.lists = lists;
+    this.grants = grants;
+    this.danger = Array.isArray(cfg.danger) ? cfg.danger : [];
     const zoneNames = zones && Array.isArray(zones.names) ? zones.names.map((z) => cleanDomain(z)).filter(Boolean) : [];
     this.zones = zoneNames.length ? { set: new PatternSet(zoneNames), forward: zones.forward === true } : null;
     this.alwaysAllow = new PatternSet([...cfg.alwaysAllow, ...extraAllow]);
@@ -115,7 +121,24 @@ class Policy {
   }
 
   /**
-   * → { profileId, action: 'allow'|'block', reason, list?, category?, safeSearch?, local?, nxdomain?, zone? }
+   * Steht der Name auf einer Liste aus `danger` – auch wenn das Profil sie nicht nutzt?
+   * null: nicht zu sagen (eine davon ist nicht geladen und keine andere trifft).
+   */
+  dangerous(name) {
+    if (!this.danger.length) return false;
+    const h = suffixes(name).map(hash53);
+    let unknown = false;
+    for (const id of this.danger) {
+      const l = this.lists.get(id);
+      if (!l) unknown = true;
+      else if (l.matchHashes(h)) return true;
+    }
+    return unknown ? null : false;
+  }
+
+  /**
+   * → { profileId, action: 'allow'|'block', reason, list?, category?, safeSearch?, local?, nxdomain?, zone?, maxTtl? }
+   *   maxTtl: Antwort höchstens so viele Sekunden gültig (Freigabe auf Zeit)
    *   zone: 'forward' (eigener Resolver) | 'nxdomain' (selbst beantworten)
    */
   decide(name, mac, now = Date.now()) {
@@ -131,7 +154,8 @@ class Policy {
     if (profile && profile.allowSet.matches(name)) return allow('profile_allow');
     if (this.pausedUntil(mac, now)) return res('block', 'paused');
     if (!profile) return res('allow', 'no_profile');
-    if (profile.denySet.matches(name)) return res('block', 'profile_deny');
+    const grant = this.grants ? this.grants.find(name, mac, now) : null;
+    if (!(grant && grant.overDeny) && profile.denySet.matches(name)) return res('block', 'profile_deny');
     if (profile.schedules.length && !this.extendedUntil(mac, now)) {
       const date = new Date(now);
       for (const s of profile.schedules) {
@@ -142,6 +166,10 @@ class Policy {
           if (set && set.matches(name)) return res('block', 'schedule_category', { category: c });
         }
       }
+    }
+    // nicht zu prüfen zählt wie gefährlich: dann entscheiden die Listen wie ohne Freigabe
+    if (grant && (grant.overDanger || this.dangerous(name) === false)) {
+      return res('allow', 'grant', { maxTtl: Math.min(GRANT_TTL, Math.max(1, Math.ceil(grant.leftMs / 1000))), ...(safe ? { safeSearch: safe } : {}) });
     }
     if (profile.lists.length) {
       let h = null;
