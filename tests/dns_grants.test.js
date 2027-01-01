@@ -135,6 +135,16 @@ describe('dns grants: dangerous names', () => {
     assert.equal(none.ask('evil.shop.example').reason, 'grant', 'said explicitly: there are none');
   });
 
+  it('always blocked and dangerous: a grant without overDanger leaves it always blocked', async () => {
+    const o = { profile: { lists: ['ads'], deny: ['phish.example'] } };
+    for (const more of [{}, { skip: ['malware'] }, { danger: undefined }]) {
+      assert.equal((await setup({ ...o, ...more })).ask('phish.example').reason, 'profile_deny');
+      assert.equal((await setup({ ...o, ...more, grants: [grant('phish.example', { overDeny: true })] })).ask('phish.example').reason, 'profile_deny', JSON.stringify(more));
+      assert.equal((await setup({ ...o, ...more, grants: [grant('phish.example', { overDanger: true })] })).ask('phish.example').reason, 'profile_deny');
+      assert.equal((await setup({ ...o, ...more, grants: [grant('phish.example', { overDeny: true, overDanger: true })] })).ask('phish.example').reason, 'grant');
+    }
+  });
+
   it('the TTL follows the grant that gives the right, not the longer one beside it', async () => {
     const t = await setup({ grants: [grant('shop.example'), grant('evil.shop.example', { ms: 5000, overDanger: true }), grant('never.example'), grant('x.never.example', { ms: 7000, overDeny: true })] });
     assert.equal(t.ask('evil.shop.example').maxTtl, 5);
@@ -322,6 +332,20 @@ describe('dns grants: recently blocked', () => {
     clock.now += HOUR; clock.mono += HOUR;
     assert.equal((await ask('pay.shop.example')).ip, '0.0.0.0');
     f.stop();
+  });
+
+  it('a config that arrives while a list is being loaded does not throw the list away', async () => {
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const fetch = async (_u, dest) => { await gate; fs.writeFileSync(dest, 'phish.example\n'); return { status: 200, bytes: 14, sha256: 'x', etag: null, lastModified: null }; };
+    const m = new ListManager({ stateDir: tmp(), fetch, rand: () => 0 });
+    await m.setWanted({ malware: { ...L('malware'), sha256: null } }, new Set(['malware']));
+    const loading = m.refreshDue();
+    await new Promise((r) => setImmediate(r));
+    await m.setWanted({ malware: { ...L('malware'), sha256: null } }, new Set(['malware']));
+    go();
+    await loading;
+    assert.ok(m.lists.has('malware'));
   });
 
   it('two devices ask the same name at the same time: each gets its own answer', async () => {

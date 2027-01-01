@@ -158,7 +158,10 @@ class Policy {
     if (!profile) return res('allow', 'no_profile');
     const grant = this.grants ? this.grants.find(name, mac, now) : null;
     const denied = profile.denySet.matches(name);
-    if (denied && !(grant && grant.denyMs > 0)) return res('block', 'profile_deny');
+    // Wie lange die Freigabe diesen Namen noch öffnet: gegen `deny` und gegen Gefahr braucht sie das Recht dazu. Nicht
+    // zu prüfen zählt wie gefährlich. 0 = sie öffnet ihn nicht, dann gilt alles wie ohne sie.
+    const openMs = grant ? Math.min(grant.leftMs, denied ? grant.denyMs : Infinity, this.dangerous(name) === false ? Infinity : grant.dangerMs) : 0;
+    if (denied && openMs <= 0) return res('block', 'profile_deny');
     if (profile.schedules.length && !this.extendedUntil(mac, now)) {
       const date = new Date(now);
       for (const s of profile.schedules) {
@@ -170,11 +173,7 @@ class Policy {
         }
       }
     }
-    // nicht zu prüfen zählt wie gefährlich: dann entscheiden die Listen wie ohne Freigabe
-    if (grant) {
-      const leftMs = Math.min(grant.leftMs, denied ? grant.denyMs : Infinity, this.dangerous(name) === false ? Infinity : grant.dangerMs);
-      if (leftMs > 0) return res('allow', 'grant', { maxTtl: Math.min(GRANT_TTL, Math.ceil(leftMs / 1000)), ...(safe ? { safeSearch: safe } : {}) });
-    }
+    if (openMs > 0) return res('allow', 'grant', { maxTtl: Math.min(GRANT_TTL, Math.ceil(openMs / 1000)), ...(safe ? { safeSearch: safe } : {}) });
     if (profile.lists.length) {
       let h = null;
       for (const id of profile.lists) {

@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- **DNS-Filter: eine Seite auf Zeit erlauben** ([docs/dns-cache.md](docs/dns-cache.md) „Seite auf Zeit erlauben“, Fähigkeit `dns-grants`): `features.dns.grants` gibt eine Domain samt Unterseiten für einzelne Geräte bis zu einem Zeitpunkt frei. Pausen und Zeiten bleiben stärker, Seiten auf Listen aus `features.dns.danger` bleiben gesperrt. Mit `features.dns.recent` merkt sich das Gateway je Gerät die zuletzt gesperrten Namen, höchstens 30 und 10 Minuten, nur im Arbeitsspeicher (`POST /api/dns/recent`). Ohne diese Felder (älterer Server) bleibt alles wie bisher. Filter-Kern für den Server: `Grants`, `RecentBlocked`, `Policy.dangerous()`, `Resolver`-Option `recent`.
+- **DNS-Filter: eine Seite auf Zeit erlauben** ([docs/dns-cache.md](docs/dns-cache.md) „Seite auf Zeit erlauben“, Fähigkeit `dns-grants`): `features.dns.grants` gibt eine Domain samt Unterseiten für einzelne Geräte bis zu einem Zeitpunkt frei. Pausen und Zeiten bleiben stärker, Seiten auf Listen aus `features.dns.danger` bleiben gesperrt. Mit `features.dns.recent` merkt sich das Gateway je Gerät die zuletzt gesperrten Namen, höchstens 30 und 10 Minuten, nur im Arbeitsspeicher (`POST /api/dns/recent`). Ohne diese Felder (älterer Server) bleibt alles wie bisher. Filter-Kern für den Server: `Grants`, `RecentBlocked`, `Policy.dangerous()`, `Resolver`-Option `recent`. Eine Liste, die gerade lädt, geht nicht mehr verloren, wenn währenddessen neue Einstellungen kommen.
 - **Alle Adressen im Heimnetz** (Telemetrie `lan_addresses`, [docs/netzwerk-internet.md](docs/netzwerk-internet.md)): Hängt ein Gateway an Kabel und WLAN zugleich, kennt der Server jetzt beide Adressen, nicht nur `lan_ip`. Ein älterer Server ignoriert das Feld.
 
 ### Security
