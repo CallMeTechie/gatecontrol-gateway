@@ -44,6 +44,7 @@ test('collectTelemetry exposes lan_ip6 / lan_subnets6 — unique local addresses
   const { isUlaIpv6 } = require('../src/discovery/lanInterfaces');
   const t = collectTelemetry();
   assert.ok('lan_ip6' in t && Array.isArray(t.lan_subnets6));
+  assert.ok(Array.isArray(t.lan_addresses) && (t.lan_ip === null || t.lan_addresses.includes(t.lan_ip)));
   if (t.lan_ip6 !== null) assert.ok(isUlaIpv6(t.lan_ip6), t.lan_ip6);
   for (const s of t.lan_subnets6) {
     assert.equal(typeof s.iface, 'string');

@@ -254,8 +254,29 @@ function primaryLanIp6(ifaces = os.networkInterfaces()) {
   return e ? _v6String(_v6Groups(e.address)) : null;
 }
 
+const LAN_ADDRESSES_MAX = 16;
+/**
+ * Every address this host has in the home network, private IPv4 first, then ULA, in interface order, at most 16 — reported as
+ * `lan_addresses`. A Pi on cable and WLAN has two, and each of them leads to what runs here. Unlike lan_ip also the ones that
+ * do not count as the LAN (excludeAddresses): the backup line and the router address of the house failover lead here as well.
+ * `ifaces` is injectable for tests.
+ */
+function lanAddresses(ifaces = os.networkInterfaces()) {
+  const out = new Set();
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!isPhysicalLan(name)) continue;
+    for (const addr of (addrs || [])) {
+      if (!addr || addr.internal || typeof addr.address !== 'string') continue;
+      if ((addr.family === 'IPv4' || addr.family === 4) && _isPrivateIpv4(addr.address)) out.add(addr.address);
+      else if (isUlaIpv6(addr.address)) out.add(_v6String(_v6Groups(addr.address)));
+    }
+  }
+  const all = [...out];
+  return [...all.filter((a) => !a.includes(':')), ...all.filter((a) => a.includes(':'))].slice(0, LAN_ADDRESSES_MAX);
+}
+
 module.exports = {
-  lanSubnets, primaryLanIp, lanWifi, isPhysicalLan, netmaskToPrefix, networkAddress, ipInCidr,
+  lanSubnets, lanAddresses, primaryLanIp, lanWifi, isPhysicalLan, netmaskToPrefix, networkAddress, ipInCidr,
   isPrivateIpv4: _isPrivateIpv4,
   isUlaIpv6, lanSubnets6, primaryLanIp6, excludeAddresses,
 };
