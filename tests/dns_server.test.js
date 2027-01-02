@@ -34,6 +34,19 @@ async function freePort() {
   s.close();
   return p;
 }
+/**
+ * Der Listener braucht denselben Port für UDP und TCP. freePort sieht nur UDP, und bis er lauscht, kann ein Test, der
+ * gleichzeitig läuft, den Port haben. Dann ein anderer, höchstens zehnmal. Jeder andere Zustand geht zurück wie er ist.
+ */
+async function onFreePort(make) {
+  for (let i = 1; ; i++) {
+    const port = await freePort();
+    const listener = make(port);
+    const { state } = await listener.reconcile();
+    if (state !== 'port_busy' || i === 10) return { listener, port, state };
+    listener.close();
+  }
+}
 
 const ask = (port, name, qtype = wire.TYPE.A, { tcp = false, edns = null, id = 4242 } = {}) => {
   const q = wire.buildQuery({ id, name, qtype, edns });
@@ -168,10 +181,9 @@ describe('dns: listener + resolver over real UDP/TCP', () => {
     });
     stats = new DnsStats();
     resolver = new Resolver({ getPolicy: () => policy, upstream, stats, neighbors: { macFor: async () => mac }, logEnabled: () => true });
-    port = await freePort();
-    listener = new DnsListener({ handle: (m, o) => resolver.handle(m, { ...o, ip: mac ? '192.168.1.50' : o.ip }), port, addresses: () => [{ address: '127.0.0.1', family: 4 }] });
-    const st = await listener.reconcile();
-    assert.equal(st.state, 'running');
+    const on = await onFreePort((p) => new DnsListener({ handle: (m, o) => resolver.handle(m, { ...o, ip: mac ? '192.168.1.50' : o.ip }), port: p, addresses: () => [{ address: '127.0.0.1', family: 4 }] }));
+    ({ listener, port } = on);
+    assert.equal(on.state, 'running');
   });
   after(async () => { listener.close(); upstream.close(); await doh.close(); await router.close(); });
 
@@ -279,15 +291,20 @@ describe('dns: listener + resolver over real UDP/TCP', () => {
   });
 
   it('port busy → state port_busy, nothing forced; frees up later', async () => {
-    const blocker = dgram.createSocket('udp4');
-    const p2 = await freePort();
-    await new Promise((r) => blocker.bind(p2, '127.0.0.1', r));
-    const l2 = new DnsListener({ handle: async () => null, port: p2, addresses: () => [{ address: '127.0.0.1', family: 4 }] });
+    const on = (port) => new DnsListener({ handle: async () => null, port, addresses: () => [{ address: '127.0.0.1', family: 4 }] });
+    // ein Port, auf dem ein Listener gerade wirklich lauscht: für den zweiten ist er sicher belegt
+    const first = await onFreePort(on);
+    assert.equal(first.state, 'running');
+    const l2 = on(first.port);
     assert.equal((await l2.reconcile()).state, 'port_busy');
-    blocker.close();
-    assert.equal((await l2.reconcile()).state, 'running');
+    assert.equal((await first.listener.reconcile()).state, 'running', 'the other one keeps it');
+    first.listener.close();
+    // frei geworden; nur wenn ihn inzwischen ein fremder Test hat, kurz warten
+    let st = (await l2.reconcile()).state;
+    for (let i = 0; i < 20 && st === 'port_busy'; i++) { await new Promise((r) => setTimeout(r, 100)); st = (await l2.reconcile()).state; }
+    assert.equal(st, 'running');
     l2.close();
-    const l3 = new DnsListener({ handle: async () => null, port: p2, addresses: () => [] });
+    const l3 = new DnsListener({ handle: async () => null, port: first.port, addresses: () => [] });
     assert.equal((await l3.reconcile()).state, 'no_address');
   });
 
