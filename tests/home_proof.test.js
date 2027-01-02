@@ -35,18 +35,20 @@ function make(o = {}) {
   return p;
 }
 
-/** Wie die App: Fingerabdruck prüfen, dann die Zahl senden. → { status, body } | { error } */
+/** Wie die App: Es zählt genau dieses Zertifikat, am Fingerabdruck erkannt, nicht Name oder Aussteller. */
+const pinned = (pin = tls.sha256) => ({
+  ca: tls.cert,
+  checkServerIdentity: (_host, cert) => (crypto.createHash('sha256').update(cert.raw).digest('hex') === pin ? undefined : new Error('pin')),
+});
+/** Erst der Fingerabdruck, dann die Zahl. → { status, body } | { error } */
 function send(url, body, { headers = { 'X-GateControl-Proof': '1' }, method = 'POST', pin = tls.sha256 } = {}) {
   return new Promise((resolve) => {
     const u = new URL(url);
     const data = typeof body === 'string' ? body : JSON.stringify(body);
-    const req = https.request({ host: u.hostname, port: u.port, path: u.pathname, method, headers: { 'Content-Length': Buffer.byteLength(data), ...headers }, rejectUnauthorized: false, agent: false }, (res) => {
+    const req = https.request({ host: u.hostname, port: u.port, path: u.pathname, method, headers: { 'Content-Length': Buffer.byteLength(data), ...headers }, ...pinned(pin), agent: false }, (res) => {
       let s = '';
       res.on('data', (c) => { s += c; }).on('end', () => resolve({ status: res.statusCode, body: s ? JSON.parse(s) : null, headers: res.headers }));
     });
-    req.on('socket', (s) => s.on('secureConnect', () => {
-      if (crypto.createHash('sha256').update(s.getPeerCertificate().raw).digest('hex') !== pin) req.destroy(new Error('pin'));
-    }));
     req.on('error', (e) => resolve({ error: e.code || e.message }));
     req.end(data);
   });
@@ -161,6 +163,20 @@ describe('home proof', () => {
     assert.equal((await send(url, { nonce: n })).status, 200, 'the number is still good');
   });
 
+  it('another certificate than the one the server named: the number is not sent', async () => {
+    make();
+    const n = nonce();
+    const o = await p.open(hashOf(n));
+    assert.deepEqual(await send(o.urls[0], { nonce: n }, { pin: 'f'.repeat(64) }), { error: 'pin' });
+    const other = makeSelfSigned({ commonName: 'Test' });
+    p.stop();
+    make({ tls: other });
+    const wrong = await p.open(hashOf(n));
+    assert.ok((await send(wrong.urls[0], { nonce: n })).error, 'not the trusted one');
+    assert.deepEqual(posts, []);
+    assert.equal(p.pending.size, 1, 'the number never arrived');
+  });
+
   it('ten tries a minute for one address, then 429; a minute later again', async () => {
     make();
     const o = await p.open(hashOf(nonce()));
@@ -207,7 +223,7 @@ describe('home proof', () => {
     const t = Date.now();
     const code = await new Promise((resolve) => {
       const u = new URL(o.urls[0]);
-      const req = https.request({ host: u.hostname, port: u.port, path: u.pathname, method: 'POST', headers: { 'X-GateControl-Proof': '1', 'Content-Length': 100 }, rejectUnauthorized: false, agent: false }, (res) => { res.resume(); resolve(res.statusCode); });
+      const req = https.request({ host: u.hostname, port: u.port, path: u.pathname, method: 'POST', headers: { 'X-GateControl-Proof': '1', 'Content-Length': 100 }, ...pinned(), agent: false }, (res) => { res.resume(); resolve(res.statusCode); });
       req.on('error', (e) => resolve(e.code));
       req.write('{');
     });
