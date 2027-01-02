@@ -75,4 +75,22 @@ class NeighborCache {
   }
 }
 
-module.exports = { NeighborCache, parseNeighbors, plainIp };
+/**
+ * Alle MACs, unter denen eine Adresse gerade bekannt ist, frisch gelesen und über alle Schnittstellen. Anders als
+ * NeighborCache: nie ein alter Stand, und zwei verschiedene sind zwei. null = nicht lesbar.
+ */
+async function freshMacs(ips, { exec = execText } = {}) {
+  let arr;
+  try { arr = JSON.parse((await exec('ip', ['-j', 'neigh', 'show'])) || '[]'); } catch (_e) { return null; }
+  if (!Array.isArray(arr)) return null;
+  const out = new Map(ips.map((ip) => [plainIp(ip), new Set()]));
+  for (const e of arr) {
+    const set = e && typeof e.dst === 'string' ? out.get(plainIp(e.dst)) : null;
+    const mac = set ? normalizeMac(e.lladdr || '') : null;
+    const states = Array.isArray(e && e.state) ? e.state : [e && e.state];
+    if (mac && !states.includes('FAILED') && !states.includes('INCOMPLETE')) set.add(mac);
+  }
+  return out;
+}
+
+module.exports = { freshMacs, NeighborCache, parseNeighbors, plainIp };

@@ -17,7 +17,7 @@ const AI_ANSWER_MAX = 256 * 1024;
 //   GET  /api/dns/log?limit&mac                   – Einzelprotokoll (nur mit logQueries)
 //   POST /api/dns/recent        { mac }           – zuletzt gesperrte Namen dieses Geräts (nur mit features.dns.recent)
 //   POST /api/dns/test          { domain, mac? }  – Was würde passieren?
-//   POST /api/home-proof/open   { hash }          – Empfänger für den Nachweis „zu Hause“ öffnen (höchstens 60 s, docs/home-proof.md)
+//   POST /api/home-proof/open   { hash, drop? }   – Empfänger für den Nachweis „zu Hause“ öffnen (höchstens 60 s, docs/home-proof.md)
 //   POST /api/cache/sync        {}                – Vorrat jetzt abgleichen (auch während eines Laufs: Download ab, neu abgleichen; Zurückgezogenes wird gelöscht)
 //   POST /api/cache/clear       {}                – Zwischenspeicher leeren
 //   POST /api/print/discover    { retrust? }      – Drucker/Scanner neu suchen (Phase 3c); retrust: geändertes Zertifikat bestätigen
@@ -100,7 +100,7 @@ function createFeaturesRouter({ featureMgr }) {
   });
 
   router.post('/home-proof/open', async (req, res) => {
-    const r = featureMgr.homeproof ? await featureMgr.homeproof.open((req.body || {}).hash) : { error: 'disabled' };
+    const r = featureMgr.homeproof ? await featureMgr.homeproof.open((req.body || {}).hash, (req.body || {}).drop) : { error: 'disabled' };
     if (!r.error) return res.json(r);
     return res.status(r.error === 'invalid' ? 400 : 503).json(r);
   });

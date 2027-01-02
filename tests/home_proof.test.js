@@ -14,7 +14,7 @@ const path = require('node:path');
 const express = require('express');
 const { HomeProof, LIMITS, PROOF_PATH, REPORT_PATH } = require('../src/homeproof/homeproof');
 const { makeSelfSigned } = require('../src/cache/selfsigned');
-const { NeighborCache } = require('../src/dns/neighbors');
+const { freshMacs } = require('../src/dns/neighbors');
 const { createFeaturesRouter } = require('../src/api/routes/features');
 const { CAPABILITIES } = require('../src/features/manager');
 
@@ -30,7 +30,7 @@ function make(o = {}) {
   p = new HomeProof({
     reporter: { post: async (to, body) => { posts.push([to, body]); return typeof reply === 'function' ? reply() : reply; } },
     stateDir: '/nirgends', tls, ports: [0], addresses: () => [{ address: HOME, family: 4 }],
-    neighbors: { macFor: async (ip) => table[ip] || null }, mono: () => clock, ...o,
+    macsOf: async (ips) => (table ? new Map(ips.map((ip) => [ip, new Set(table[ip] || [])])) : null), mono: () => clock, ...o,
   });
   return p;
 }
@@ -56,7 +56,7 @@ function send(url, body, { headers = { 'X-GateControl-Proof': '1' }, method = 'P
 const listens = (port) => new Promise((r) => { const s = net.connect(port, HOME); s.on('connect', () => { s.destroy(); r(true); }).on('error', () => r(false)); });
 
 before(() => { tls = makeSelfSigned({ commonName: 'Test' }); });
-beforeEach(() => { posts = []; reply = { ok: true, status: 200 }; table = { [HOME]: MAC }; clock = 1000; });
+beforeEach(() => { posts = []; reply = { ok: true, status: 200 }; table = { [HOME]: [MAC] }; clock = 1000; });
 afterEach(() => { if (p) p.stop(); p = null; });
 
 describe('home proof', () => {
@@ -109,9 +109,9 @@ describe('home proof', () => {
   it('a device behind another router, and the router itself', async () => {
     make({ routerIp: () => '192.168.1.1' });
     const ask = async () => { const n = nonce(); const o = await p.open(hashOf(n)); return (await send(o.urls[0], { nonce: n })).body; };
-    table = { '192.168.1.1': ROUTER };
+    table = { '192.168.1.1': [ROUTER] };
     assert.deepEqual(await ask(), { ok: false, code: 'behind_router' }, 'no neighbour');
-    table = { '192.168.1.1': ROUTER, [HOME]: ROUTER };
+    table = { '192.168.1.1': [ROUTER], [HOME]: [ROUTER] };
     assert.deepEqual(await ask(), { ok: false, code: 'behind_router' }, 'the MAC of the router');
     assert.deepEqual(posts, []);
   });
@@ -119,7 +119,8 @@ describe('home proof', () => {
   it('asks the neighbour table anew each time: an address that went to another device', async () => {
     let mac = MAC;
     let asked = 0;
-    make({ neighbors: new NeighborCache({ minRefreshMs: 0, maxAgeMs: 0, exec: async () => { asked += 1; return JSON.stringify([{ dst: HOME, lladdr: mac, state: ['REACHABLE'] }]); } }) });
+    const exec = async () => { asked += 1; if (!mac) throw new Error('ip'); return JSON.stringify([].concat(mac).map((m, i) => ({ dst: HOME, dev: `eth${i}`, lladdr: m, state: [i ? 'STALE' : 'REACHABLE'] }))); };
+    make({ macsOf: (ips) => freshMacs(ips, { exec }) });
     for (const m of [MAC, 'aa:bb:cc:00:00:02']) {
       mac = m;
       const n = nonce();
@@ -128,6 +129,26 @@ describe('home proof', () => {
       assert.equal(posts.at(-1)[1].mac, m);
     }
     assert.equal(asked, 2);
+    // not readable: never what was there before; two different ones, on two interfaces: nobody knows which
+    for (const bad of [null, [MAC, 'aa:bb:cc:00:00:02']]) {
+      mac = bad;
+      const n = nonce();
+      const o = await p.open(hashOf(n));
+      const r = await send(o.urls[0], { nonce: n });
+      assert.deepEqual([r.status, r.body.code, posts.length], [409, 'unsure', 2]);
+    }
+    mac = [MAC, MAC]; // the same device over both
+    const n = nonce();
+    const o = await p.open(hashOf(n));
+    assert.equal((await send(o.urls[0], { nonce: n })).status, 200);
+  });
+
+  it('what the table says: interfaces, states, spelling', async () => {
+    const said = (v) => freshMacs(['192.168.1.9', '::ffff:192.168.1.8'], { exec: async () => (typeof v === 'string' ? v : JSON.stringify(v)) });
+    const m = await said([{ dst: '192.168.1.9', lladdr: 'AA-BB-CC-00-00-01', state: ['STALE'] }, { dst: '192.168.1.9', lladdr: ROUTER, state: ['FAILED'] }, { dst: '192.168.1.9', state: ['INCOMPLETE'] }, null, { dst: 7 }, { dst: '192.168.1.8', lladdr: ROUTER, state: 'REACHABLE' }]);
+    assert.deepEqual([[...m.get('192.168.1.9')], [...m.get('192.168.1.8')]], [[MAC], [ROUTER]]);
+    assert.equal((await said('')).get('192.168.1.9').size, 0);
+    for (const bad of ['{', '{}', 'null']) assert.equal(await said(bad), null, bad);
   });
 
   it('what the server says about it', async () => {
@@ -195,6 +216,10 @@ describe('home proof', () => {
     const all = await Promise.all(Array.from({ length: LIMITS.open }, () => p.open(hashOf(nonce()))));
     assert.equal(new Set(all.map((o) => o.urls[0])).size, 1, 'one receiver for all');
     assert.deepEqual(await p.open(hashOf(nonce())), { error: 'busy' });
+    // a newer number of the same sign-in takes the place of the one before
+    const old = [...p.pending.keys()][0];
+    assert.ok((await p.open(hashOf(nonce()), old)).urls);
+    assert.ok(!p.pending.has(old) && p.pending.size === LIMITS.open);
   });
 
   it('the port of the cache is left alone, a taken one skipped; none free, no LAN address', async () => {
@@ -215,6 +240,24 @@ describe('home proof', () => {
     p.stop();
     make({ addresses: () => [] });
     assert.deepEqual(await p.open(hashOf(nonce())), { error: 'no_address' });
+  });
+
+  it('one device gets four connections and leaves the others their places; silent ones end', { timeout: 20_000 }, async () => {
+    make({ ports: [0] });
+    const n = nonce();
+    const o = await p.open(hashOf(n));
+    const port = Number(new URL(o.urls[0]).port);
+    const open = [];
+    const t = Date.now();
+    for (let i = 0; i < 6; i++) open.push(new Promise((r) => { const s = net.connect({ port, host: HOME }); s.on('error', () => {}).on('close', () => r(Date.now() - t)); s.resume(); }));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(p.sockets.get(HOME), LIMITS.connectionsPerAddress);
+    const over = await Promise.all(open);
+    assert.equal(over.filter((ms) => ms < 1000).length, 2, 'the fifth and sixth at once');
+    assert.ok(over.every((ms) => ms < 8_000), String(over));
+    for (let i = 0; i < 50 && p.sockets.size; i++) await new Promise((r) => setTimeout(r, 20)); // both ends have to notice
+    assert.equal(p.sockets.size, 0);
+    assert.equal((await send(o.urls[0], { nonce: n })).status, 200);
   });
 
   it('a slow or silent connection is ended', { timeout: 20_000 }, async () => {

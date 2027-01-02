@@ -13,14 +13,14 @@ const https = require('node:https');
 const path = require('node:path');
 const logger = require('../logger');
 const { loadOrCreate } = require('../cache/selfsigned');
-const { NeighborCache, plainIp } = require('../dns/neighbors');
+const { freshMacs, plainIp } = require('../dns/neighbors');
 const { lanListenAddresses } = require('../dns/server');
 
 const REPORT_PATH = '/api/v1/gateway/home-proof';
 const PROOF_PATH = '/home-proof';
 const HEADER = 'x-gatecontrol-proof';
 const PORTS = Object.freeze([8444, 8445, 8446]);
-const LIMITS = Object.freeze({ ttlMs: 60_000, open: 32, body: 256, connections: 16, perAddress: 10, windowMs: 60_000, requestMs: 5_000, addresses: 256 });
+const LIMITS = Object.freeze({ ttlMs: 60_000, open: 32, body: 256, connections: 32, connectionsPerAddress: 4, perAddress: 10, windowMs: 60_000, requestMs: 5_000, addresses: 256 });
 const HASH_RE = /^[0-9a-f]{64}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{43}$/; // 32 Byte, base64url
 
@@ -29,9 +29,9 @@ const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 class HomeProof {
   constructor({
     reporter, stateDir, tunnelIp = null, routerIp = () => null, reservedPort = () => null, ports = PORTS,
-    addresses = null, neighbors = new NeighborCache({ minRefreshMs: 0, maxAgeMs: 0 }), tls = null, mono = () => performance.now(), ttlMs = LIMITS.ttlMs,
+    addresses = null, macsOf = freshMacs, tls = null, mono = () => performance.now(), ttlMs = LIMITS.ttlMs,
   }) {
-    Object.assign(this, { reporter, stateDir, routerIp, reservedPort, ports, neighbors, mono, ttlMs });
+    Object.assign(this, { reporter, stateDir, routerIp, reservedPort, ports, macsOf, mono, ttlMs });
     this.tlsOverride = tls;
     this.tls = null;
     const exclude = tunnelIp ? [tunnelIp] : [];
@@ -39,6 +39,7 @@ class HomeProof {
     this.pending = new Map();  // sha256 der Zahl → Ende (monotone Uhr)
     this.tries = new Map();    // Adresse → { n, until }
     this.servers = new Map();  // Adresse → https.Server
+    this.sockets = new Map();  // Adresse des Geräts → offene Verbindungen
     this.port = null;
     this.timer = null;
     this.opening = null;
@@ -51,12 +52,13 @@ class HomeProof {
   }
 
   /**
-   * Der Server erwartet gleich eine Zahl mit diesem SHA-256.
+   * Der Server erwartet gleich eine Zahl mit diesem SHA-256. `drop`: eine frühere desselben Zugangs, die nicht mehr gilt.
    * → { urls, tlsSha256, seconds } | { error: 'invalid' | 'busy' | 'no_address' | 'port_busy' }
    */
-  async open(hash) {
+  async open(hash, drop = null) {
     if (typeof hash !== 'string' || !HASH_RE.test(hash)) return { error: 'invalid' };
     this._prune();
+    if (typeof drop === 'string') this.pending.delete(drop);
     if (!this.pending.has(hash) && this.pending.size >= LIMITS.open) return { error: 'busy' };
     this.pending.set(hash, this.mono() + this.ttlMs);
     this._arm();
@@ -107,7 +109,7 @@ class HomeProof {
 
   _bind(address, port) {
     return new Promise((resolve, reject) => {
-      const srv = https.createServer({ key: this._tls().key, cert: this._tls().cert, minVersion: 'TLSv1.2', maxHeaderSize: 4096 }, (req, res) => {
+      const srv = https.createServer({ key: this._tls().key, cert: this._tls().cert, minVersion: 'TLSv1.2', maxHeaderSize: 4096, handshakeTimeout: LIMITS.requestMs }, (req, res) => {
         this._handle(req, res).catch((err) => {
           logger.warn({ err: err.code || err.message }, 'home proof: request');
           if (!res.headersSent) this._answer(res, 500, 'error'); else res.destroy();
@@ -118,7 +120,16 @@ class HomeProof {
       srv.requestTimeout = LIMITS.requestMs;
       srv.connectionsCheckingInterval = 1_000;
       srv.maxRequestsPerSocket = 1;
-      srv.on('connection', (s) => { s.setTimeout(20_000, () => s.destroy()); s.on('error', () => {}); });
+      srv.on('connection', (s) => {
+        s.on('error', () => {});
+        // ein Gerät soll nicht alle Plätze belegen können
+        const ip = plainIp(s.remoteAddress);
+        const n = (this.sockets.get(ip) || 0) + 1;
+        if (n > LIMITS.connectionsPerAddress) { s.destroy(); return; }
+        this.sockets.set(ip, n);
+        s.once('close', () => { const left = this.sockets.get(ip) - 1; if (left > 0) this.sockets.set(ip, left); else this.sockets.delete(ip); });
+        s.setTimeout(20_000, () => s.destroy());
+      });
       srv.on('tlsClientError', (_e, s) => s.destroy());
       srv.once('error', reject);
       srv.listen({ host: address, port, exclusive: true }, () => {
@@ -160,10 +171,14 @@ class HomeProof {
     this.pending.delete(hash);
     this._arm();
     if (until === undefined || until <= this.mono()) return this._answer(res, 403, 'unknown');
-    const mac = await this.neighbors.macFor(ip);
-    if (!mac) return this._answer(res, 409, 'behind_router');
+    // Nur was die Nachbartabelle jetzt und eindeutig sagt: Lässt sie sich nicht lesen oder steht die Adresse mit zwei
+    // MACs darin (Kabel und WLAN im selben Netz, ein alter Eintrag), lieber kein Nachweis als einer für das falsche Gerät.
     const router = this.routerIp();
-    if (router && (ip === plainIp(router) || mac === await this.neighbors.macFor(router))) return this._answer(res, 409, 'behind_router');
+    const table = await this.macsOf(router ? [ip, router] : [ip]);
+    const macs = table ? [...table.get(ip)] : null;
+    if (!macs || macs.length > 1) return this._answer(res, 409, 'unsure');
+    if (!macs.length || (router && (ip === plainIp(router) || table.get(plainIp(router)).has(macs[0])))) return this._answer(res, 409, 'behind_router');
+    const mac = macs[0];
     const r = await this.reporter.post(REPORT_PATH, { hash, mac, ip });
     if (r.ok) return this._answer(res, 200);
     return this._answer(res, r.status === 403 || r.status === 404 ? 403 : 502, r.status === 403 || r.status === 404 ? 'unknown' : 'server');
