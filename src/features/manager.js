@@ -12,6 +12,7 @@ const { readJson, writeJson } = require('./persist');
 const { normalizeDns } = require('../dns/config');
 const { normalizeInternalDns } = require('../dns/vpnNames');
 const { DnsFilter } = require('../dns/dns');
+const { HomeProof } = require('../homeproof/homeproof');
 const { HomeCache } = require('../cache/cache');
 const { PrintService } = require('../print/print');
 const { RadioService } = require('../radio/radio');
@@ -49,12 +50,13 @@ const logger = require('../logger');
 // transcode: Videos per Grafik-Hardware in H.264 8 Bit umwandeln, Dienst umwandeln (features.transcode, docs/transcode.md)
 // cache-withdraw: Zwischenspeicher löscht vom Server zurückgezogene Blobs sofort; POST /api/cache/sync auch während eines Laufs (202, bricht den Download ab und gleicht neu ab; docs/dns-cache.md)
 // speed-volume: Speedtests halten features.inetq.speedVolume ein (Tagesbudget im State-Verzeichnis, Deckel je Richtung)
+// home-proof: Empfänger für den Nachweis „zu Hause, an diesem Gerät“, offen nur auf Anforderung des Servers (POST /api/home-proof/open, docs/home-proof.md)
 // wlanguard: WLAN-Wächter Stufe 1, Ausfall-Wächter für die gewählten Geräte (features.wlanguard, docs/wlanguard.md)
 // ssh-remote (nur gemeldet, wo das Gateway es anwenden kann: Pi-Image mit gatecontrol-ssh.path, Proxmox-LXC nativ):
 //   „Fernwartung per SSH“ mit dem GateControl-Schlüssel (features.ssh, telemetry.features.ssh, docs/deployment/raspberry-pi.md)
 // wlanguard-sensor (nur gemeldet, solange ein USB-WLAN-Stick erkannt bzw. der Funk-Sensor eingeschaltet ist):
 //   Stufe 2, Funk-Sensor „wlanwache“ (features.wlanguard.sensor, telemetry.features.wlanguard.sensor)
-const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'radio-diag', 'radio-channel', 'radio-netmap', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard', 'dns-grants']);
+const CAPABILITIES = Object.freeze(['netwatch', 'inetq', 'presence', 'ups', 'dns', 'cache', 'storage', 'timezone', 'print', 'print-convert', 'print-ocr', 'print-office', 'print-media', 'radio', 'radio-stacks', 'radio-stick-assign', 'radio-touchlink', 'radio-firmware', 'radio-diag', 'radio-channel', 'radio-netmap', 'ai', 'cameras', 'ipv6-lan', 'speed-volume', 'dns-vpn-names', 'udp-routes', 'z2m-thermostat-ext', 'radio-contacts', 'transcode', 'cache-withdraw', 'wlanguard', 'dns-grants', 'home-proof']);
 // DNS-Einstellung und Zeitzone überstehen den Neustart: Zeigt der Router auch
 // den Gateway-Host auf den Filter, braucht schon der erste Config-Pull ihn.
 const BOOT_FILE = 'features-boot.json';
@@ -67,6 +69,7 @@ const noopCameras = { ...noop, cfg: { enabled: false } };
 const noopTranscode = { ...noop, cfg: { enabled: false } };
 const noopWlan = { apply() {}, stop() {}, telemetry: () => ({ enabled: false }) };
 const noopSensor = { apply() {}, stop() {}, telemetry: () => null, capable: () => false };
+const noopProof = { stop() {}, open: async () => ({ error: 'disabled' }), featureTelemetry: () => ({ enabled: false }) };
 const noopSsh = { apply() {}, stop() {}, telemetry: () => null, capable: () => false };
 const noopAi = { ...noop, cfg: { enabled: false }, requestPull: () => 'disabled', cancelPull: () => 'disabled', removeModel: async () => 'disabled', canChat: () => 'disabled', status: async () => null };
 
@@ -88,8 +91,8 @@ function privateSubnets(defaultGatewayIp) {
 }
 
 class FeatureManager {
-  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, wlanguard = noopWlan, wlansensor = noopSensor, ssh = noopSsh, stateDir = null }) {
-    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, ssh, stateDir });
+  constructor({ netwatch, inetq, presence, ups, dns = noop, cache = noop, print = noopPrint, radio = noopRadio, ai = noopAi, cameras = noopCameras, transcode = noopTranscode, wlanguard = noopWlan, wlansensor = noopSensor, ssh = noopSsh, homeproof = noopProof, stateDir = null }) {
+    Object.assign(this, { netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, ssh, homeproof, stateDir });
     this.features = normalizeFeatures(undefined);
     this.chain = Promise.resolve(); // DNS/Zwischenspeicher nacheinander anwenden
   }
@@ -156,7 +159,7 @@ class FeatureManager {
   }
 
   stop() {
-    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode, this.wlanguard, this.wlansensor, this.ssh]) {
+    for (const x of [this.netwatch, this.inetq, this.presence, this.ups, this.dns, this.cache, this.print, this.radio, this.ai, this.cameras, this.transcode, this.wlanguard, this.wlansensor, this.ssh, this.homeproof]) {
       try { x.stop(); } catch (_e) { /* best effort */ }
     }
   }
@@ -184,6 +187,7 @@ class FeatureManager {
         cameras: this.cameras.featureTelemetry(),
         transcode: this.transcode.featureTelemetry(),
         wlanguard: { ...this.wlanguard.telemetry(), sensor: this.wlansensor.telemetry() },
+        homeproof: this.homeproof.featureTelemetry(),
         ...(ssh ? { ssh } : {}),
       },
       ups: this.ups.telemetry(),
@@ -220,6 +224,11 @@ function createFeatureManager({ config, defaultGatewayIp }) {
   const cache = new HomeCache({
     reporter, serverUrl: config.serverUrl, apiToken: config.apiToken, stateDir: config.stateDir, tunnelIp: config.tunnelIp,
   });
+  // Nachweis „zu Hause, an diesem Gerät“: lauscht nur, solange der Server eine Zahl erwartet; nie auf dem Port des Zwischenspeichers
+  const homeproof = new HomeProof({
+    reporter, stateDir: config.stateDir, tunnelIp: config.tunnelIp, routerIp: defaultGatewayIp,
+    reservedPort: () => (cache.cfg.enabled ? cache.cfg.port : null),
+  });
   const print = new PrintService({
     reporter, serverUrl: config.serverUrl, apiToken: config.apiToken, stateDir: config.stateDir, getSubnets,
   });
@@ -235,7 +244,7 @@ function createFeatureManager({ config, defaultGatewayIp }) {
   const wlansensor = new SensorLink({ reporter, stateDir: config.stateDir, hostProfile: readHostProfile(config.stateDir) });
   // Fernwartung per SSH: nur Wunsch und Zustand – anwenden tut gatecontrol-ssh auf dem Host (Pi) bzw. im LXC
   const ssh = new RemoteSsh({ stateDir: config.stateDir, hostProfile: readHostProfile(config.stateDir), tunnelIp: config.tunnelIp });
-  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, ssh, stateDir: config.stateDir });
+  return new FeatureManager({ netwatch, inetq, presence, ups, dns, cache, print, radio, ai, cameras, transcode, wlanguard, wlansensor, ssh, homeproof, stateDir: config.stateDir });
 }
 
 module.exports = { FeatureManager, createFeatureManager, privateSubnets, CAPABILITIES };
